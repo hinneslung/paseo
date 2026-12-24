@@ -1,5 +1,7 @@
 import { Redirect, Stack, useLocalSearchParams } from "expo-router";
 import { useHostRuntimeBootstrapState } from "@/app/_layout";
+import { getVscodeRuntimeConfig } from "@/desktop/vscode/host";
+import { resolvePinnedBridgeServerId } from "@/desktop/vscode/initial-target";
 import { HostRouteProvider } from "@/navigation/host-route-context";
 import { resolveStartupRoute } from "@/navigation/host-runtime-bootstrap";
 import { ThemedStack } from "@/navigation/themed-stack";
@@ -28,6 +30,7 @@ function KnownHostRoute() {
     route: { kind: "host", serverId: routeServerId },
     startupBlocker: bootstrapState.startupBlocker,
     hostRegistryStatus,
+    pinnedServerId: resolvePinnedBridgeServerId(hosts, getVscodeRuntimeConfig()?.endpoint),
     hosts,
   });
 

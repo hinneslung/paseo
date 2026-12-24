@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import * as platform from "@/constants/platform";
 import MarkdownIt from "markdown-it";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -273,7 +274,8 @@ describe("classifyForResolution", () => {
     });
   });
 
-  it("keeps inline-code paths with directory components as direct file targets", () => {
+  it("opens inline-code paths with directory components directly in VS Code", () => {
+    const runtime = vi.spyOn(platform, "getIsVscode").mockReturnValueOnce(true);
     const result = classifyForResolution(
       {
         href: ".github/workflows/ci.yml",
@@ -283,6 +285,7 @@ describe("classifyForResolution", () => {
       CONTEXT,
     );
 
+    runtime.mockRestore();
     expect(result).toEqual({
       kind: "resolved",
       value: {

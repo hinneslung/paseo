@@ -362,6 +362,17 @@ describe("resolveVscodeStartupAction", () => {
       expected: { kind: "wait", status: "opening", detail: null },
     },
     {
+      name: "recovers when a replacement client confirms an open whose reply was lost",
+      folders: ["/repo/app"],
+      hosts: [host({ workspaces: [workspace("workspace-main", "project-app", "/repo/app")] })],
+      hasConnectedHost: true,
+      autoOpen: { status: "error", folder: "/repo/app", message: "Daemon client closed" },
+      expected: {
+        kind: "redirect",
+        match: { serverId: "server-1", workspaceId: "workspace-main" },
+      },
+    },
+    {
       name: "surfaces an error for the current folder",
       folders: ["/repo/app"],
       hosts: [],

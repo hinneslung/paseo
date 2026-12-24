@@ -79,6 +79,7 @@ vi.mock("react-native-unistyles", async () => {
 });
 
 vi.mock("@/constants/platform", () => ({
+  getIsVscode: () => false,
   getIsElectron: () => false,
   getIsElectronMac: () => false,
   isNative: false,

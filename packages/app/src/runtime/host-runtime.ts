@@ -71,7 +71,7 @@ import { shouldUseDesktopDaemon, shouldUseVscodeDaemon } from "@/desktop/daemon/
 import { isWeb } from "@/constants/platform";
 import { connectToDaemon, getConnectionHelloRejection } from "@/utils/test-daemon-connection";
 import { isPasswordRefusal } from "@/hosts/host-refusal";
-import { resolveConnectionCredentials } from "@/desktop/vscode/connection";
+import { pinnedBridgeHosts, resolveConnectionCredentials } from "@/desktop/vscode/connection";
 import { getOrCreateClientId } from "@/utils/client-id";
 import { z } from "zod";
 import { readValidatedString } from "@/storage/validated-storage";
@@ -844,7 +844,7 @@ export interface AdoptServerIdInput {
   client: DaemonClient;
 }
 
-export type AdoptServerIdResult = "rekeyed" | "moved" | "rejected";
+export type AdoptServerIdResult = "moved" | "rejected";
 
 export class HostRuntimeController {
   private host: HostProfile;
@@ -1985,8 +1985,25 @@ export class HostRuntimeController {
     const { client, connection } = input;
     this.unsubscribeClientHandlers =
       this.deps.mountClientHandlers?.({ client, host: this.host, connection }) ?? null;
+    const bridgeIdentity =
+      connection.type === "directTcpBridge" ? client.getLastServerInfoMessage()?.serverId : null;
     this.unsubscribeClientStatus = client.subscribeConnectionStatus((state) => {
       if (this.activeClient !== client) return;
+      if (
+        bridgeIdentity &&
+        state.status === "connected" &&
+        client.getLastServerInfoMessage()?.serverId !== bridgeIdentity
+      ) {
+        // Don't resume the old daemon's subscriptions against its replacement.
+        // A fresh probe moves just this endpoint and mounts new session handlers.
+        this.connectionLastProbedAt.delete(connection.id);
+        void this.failActiveConnection({
+          client,
+          connection,
+          error: new Error("VS Code daemon identity changed"),
+        }).then(() => (this.started ? this.runProbeCycleNow() : undefined));
+        return;
+      }
       const clientRejection =
         client.helloRejection ??
         (client.authFailureReason
@@ -2514,15 +2531,8 @@ export class HostRuntimeStore {
     if (!profile) {
       return "rejected";
     }
-    const destinationExists = this.hosts.some((host) => host.serverId === adoption.serverId);
-    if (profile.connections.length <= 1 && !destinationExists) {
-      const rekeyed = this.reconcileServerId(
-        adoption.previousServerId,
-        adoption.serverId,
-        adoption.hostname ?? undefined,
-      );
-      return rekeyed ? "rekeyed" : "rejected";
-    }
+    // Real daemon identities own separate workspace caches. Never rekey the
+    // previous daemon's replicas when a different daemon takes its address.
     const next = moveHostConnectionToServer({
       profiles: this.hosts,
       fromServerId: adoption.previousServerId,
@@ -3136,7 +3146,8 @@ export class HostRuntimeStore {
   ): void {
     this.replicaCache.setHosts(hosts.map((host) => host.serverId));
     projectIconCache.setHosts(hosts.map((host) => host.serverId));
-    const nextIds = new Set(hosts.map((host) => host.serverId));
+    const activeHosts = pinnedBridgeHosts(hosts, getVscodeRuntimeConfig()?.endpoint);
+    const nextIds = new Set(activeHosts.map((host) => host.serverId));
     for (const [serverId, controller] of this.controllers) {
       if (nextIds.has(serverId)) {
         continue;
@@ -3159,7 +3170,7 @@ export class HostRuntimeStore {
       this.emit(serverId);
     }
 
-    for (const host of hosts) {
+    for (const host of activeHosts) {
       const initialConnection = options?.initialConnectionByServerId?.get(host.serverId);
       const existing = this.controllers.get(host.serverId);
       if (existing) {

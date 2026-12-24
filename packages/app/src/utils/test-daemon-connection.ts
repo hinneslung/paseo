@@ -24,6 +24,7 @@ import {
   buildDesktopDaemonTransportUrl,
   createDesktopDaemonTransportFactory,
 } from "@/desktop/daemon/desktop-daemon-transport";
+import { resolveConnectionCredentials } from "@/desktop/vscode/connection";
 import type { DesktopDaemonTransportTarget } from "@/desktop/daemon/desktop-daemon";
 
 export interface DaemonProbeClient {
@@ -175,10 +176,6 @@ export function getConnectionAuthFailureReason(error: unknown): DaemonAuthFailur
   if (error instanceof DaemonConnectionTestError) return error.authFailureReason;
   return getDaemonAuthFailureReason(error);
 }
-
-import { resolveConnectionCredentials } from "@/desktop/vscode/connection";
-
-export { resolveConnectionCredentials };
 
 export async function buildClientConfig(
   connection: HostConnection,

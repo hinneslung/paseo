@@ -1,3 +1,4 @@
+import { getIsVscode } from "@/constants/platform";
 import {
   classifyAssistantFileLink,
   isFileLookingAssistantToken,
@@ -272,7 +273,7 @@ export function shouldResolveDirectFileThroughSuggestions(input: {
     return false;
   }
 
-  return !getAmbiguousSuggestionQuery(input.target, normalizedRoot).includes("/");
+  return !getIsVscode() || !getAmbiguousSuggestionQuery(input.target, normalizedRoot).includes("/");
 }
 
 function isAbsoluteInlineCodeToken(token: string): boolean {

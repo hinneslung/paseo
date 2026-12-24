@@ -3541,6 +3541,80 @@ describe("HostRuntimeStore", () => {
     );
   });
 
+  it("probes only the pinned VS Code bridge and moves it on a live identity change", async () => {
+    const endpoint = "127.0.0.1:6767";
+    const bridge: HostConnection = { id: "bridge:" + endpoint, type: "directTcpBridge", endpoint };
+    const other: HostConnection = {
+      id: "bridge:localhost:7777",
+      type: "directTcpBridge",
+      endpoint: "localhost:7777",
+    };
+    const registry = [
+      makeHost({
+        serverId: "srv_old",
+        connections: [other, bridge],
+        preferredConnectionId: other.id,
+      }),
+      makeHost({
+        serverId: "srv_destination",
+        connections: [directA],
+        preferredConnectionId: directA.id,
+        password: "preserve",
+      }),
+    ];
+    async function verifyReplacement() {
+      const first = makeConnectedProbeClient(5);
+      let reported = "srv_old";
+      const info = first.getLastServerInfoMessage();
+      if (!info) throw new Error("Missing handshake");
+      vi.spyOn(first, "getLastServerInfoMessage").mockImplementation(() => ({
+        ...info,
+        serverId: reported,
+      }));
+      const probed: string[] = [];
+      const store = new HostRuntimeStore({
+        storage: createMemoryHostRuntimeStorage({ [REGISTRY_KEY]: JSON.stringify(registry) }),
+        deps: {
+          createClient: () => {
+            throw new Error("Expected probe reuse");
+          },
+          getClientId: async () => "cid_runtime",
+          connectToDaemon: async ({ connection, host }) => {
+            probed.push(connection.id);
+            return {
+              client: (probed.length === 1
+                ? first
+                : makeConnectedProbeClient(5)) as unknown as DaemonClient,
+              serverId: connection.id === bridge.id ? reported : host.serverId,
+              hostname: "test",
+            };
+          },
+        },
+      });
+      try {
+        await store.boot();
+        await store.runProbeCycleNow("srv_old");
+        expect(probed).toEqual([bridge.id]);
+        expect(store.getSnapshot("srv_old")?.connectionStatus).toBe("online");
+        reported = "srv_destination";
+        first.daemonRestartsAs("0.22.4");
+        await vi.waitFor(() =>
+          expect(store.getSnapshot("srv_destination")?.connectionStatus).toBe("online"),
+        );
+        expect(probed).toEqual([bridge.id, bridge.id]);
+        expect(store.getSnapshot("srv_old")).toBeNull();
+        expect(store.getHosts()).toMatchObject([
+          { serverId: "srv_old", connections: [other] },
+          { serverId: "srv_destination", connections: [directA, bridge], password: "preserve" },
+        ]);
+      } finally {
+        store.syncHosts([]);
+        store.dispose();
+      }
+    }
+    await withGlobalWindow({ paseoVscode: { endpoint }, paseoDesktop: {} }, verifyReplacement);
+  });
+
   it("re-keys a stale stored VS Code bridge host to the daemon-reported server id", async () => {
     await withGlobalWindow(
       {

@@ -383,6 +383,16 @@ describe("resolveStartupRoute", () => {
     ).toEqual({ kind: "render" });
   });
 
+  it("re-enters the pinned host after a bridge moves, even if the previous host still exists", () => {
+    expect(
+      resolveStartupRoute({
+        ...baseHostInput,
+        hosts: [{ serverId: "server-saved" }, { serverId: "replacement" }],
+        pinnedServerId: "replacement",
+      }),
+    ).toEqual({ kind: "redirect", href: "/h/replacement" });
+  });
+
   it("sends removed host routes to the new workspace screen for a saved host instead of welcome", () => {
     expect(
       resolveStartupRoute({

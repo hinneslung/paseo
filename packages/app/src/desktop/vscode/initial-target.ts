@@ -293,6 +293,14 @@ export function resolveVscodeStartupAction(
     input.autoOpen.status === "error" &&
     isAutoOpenFolder(input.autoOpen, folderPath.normalized)
   ) {
+    // A reconnect can lose the RPC reply after openProject created the workspace.
+    // A confirmed directory entry lets us finish without a second creation request.
+    if (input.hasConnectedHost) {
+      const confirmed = resolveVscodeWorkspaceMatchState(input);
+      if (confirmed.status === "ready" && confirmed.match) {
+        return { kind: "redirect", match: confirmed.match };
+      }
+    }
     return { kind: "error", message: input.autoOpen.message ?? "Couldn't open this folder." };
   }
 

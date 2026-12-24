@@ -119,6 +119,7 @@ export interface ResolveIndexStartupRouteInput extends ResolveStartupRouteBaseIn
 
 export interface ResolveHostStartupRouteInput extends ResolveStartupRouteBaseInput {
   route: HostStartupRouteTarget;
+  pinnedServerId?: string | null;
 }
 
 export type ResolveStartupRouteInput = ResolveIndexStartupRouteInput | ResolveHostStartupRouteInput;
@@ -225,6 +226,9 @@ function resolveReadyIndexStartupRoute(input: ResolveIndexStartupRouteInput): St
 }
 
 function resolveReadyHostStartupRoute(input: ResolveHostStartupRouteInput): StartupRouteDecision {
+  if (input.pinnedServerId && input.route.serverId !== input.pinnedServerId) {
+    return { kind: "redirect", href: buildHostRootRoute(input.pinnedServerId) };
+  }
   if (hostExists(input.hosts, input.route.serverId)) {
     return { kind: "render" };
   }
