@@ -11,6 +11,7 @@ import {
   CHAT_OUTLINE_GUTTER_INSET,
   CHAT_OUTLINE_MIN_PANEL_WIDTH,
 } from "@/agent-stream/chat-outline/geometry";
+import { getIsVscode } from "@/constants/platform";
 import { resolveContentMaxWidth, useSettings } from "@/hooks/use-settings";
 import { useSessionStore } from "@/stores/session-store";
 import { CHAT_COLUMN_BASE_GUTTER, resolveChatColumnGutters } from "./gutters";
@@ -81,7 +82,8 @@ export function ChatColumnRailSurface({ serverId, children }: ChatColumnRailSurf
     const update = (width: number) => {
       // Retained inactive tabs sit under `display: none` and report 0; ignore them.
       if (width <= 0) return;
-      const next = width < CHAT_OUTLINE_MIN_PANEL_WIDTH;
+      // The VS Code panel is narrower than the desktop threshold; keep the outline.
+      const next = !getIsVscode() && width < CHAT_OUTLINE_MIN_PANEL_WIDTH;
       setIsBelow((current) => (current === next ? current : next));
     };
     update(node.getBoundingClientRect().width);

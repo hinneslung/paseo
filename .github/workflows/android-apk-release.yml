@@ -8,6 +8,7 @@ on:
       - "v*"
       - "!v*-nightly.*"
       - "android-v*"
+      - "!vscode-v*"
   workflow_dispatch:
     inputs:
       tag:

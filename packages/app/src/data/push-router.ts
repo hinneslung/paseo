@@ -23,6 +23,7 @@ import {
   providersSnapshotQueryKey,
   providersSnapshotQueryRoot,
 } from "@/data/providers-snapshot";
+import { terminalBelongsToWorkspace } from "@/screens/workspace/terminals/state";
 import { normalizeWorkspacePath } from "@/utils/workspace-identity";
 
 type ProvidersSnapshotUpdateMessage = Extract<
@@ -491,8 +492,8 @@ function applyTerminalsChanged(input: {
       continue;
     }
 
-    const matchingTerminals = input.message.payload.terminals.filter(
-      (terminal) => terminal.workspaceId === route.workspaceId,
+    const matchingTerminals = input.message.payload.terminals.filter((terminal) =>
+      terminalBelongsToWorkspace({ terminal, workspaceId: route.workspaceId }),
     );
 
     input.queryClient.setQueryData<ListTerminalsPayload>(query.queryKey, (current) => ({

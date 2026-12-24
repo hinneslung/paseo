@@ -113,6 +113,8 @@ export interface ResolveIndexStartupRouteInput extends ResolveStartupRouteBaseIn
   isWaitingForHost: boolean;
   /** Setup may still open over the empty home; see `useIsSetupDecisionPending`. */
   isWaitingForSetup: boolean;
+  /** A missing pinned endpoint must never fall through to another saved host. */
+  pinnedServerId?: string | null;
 }
 
 export interface ResolveHostStartupRouteInput extends ResolveStartupRouteBaseInput {
@@ -180,6 +182,12 @@ function resolveReadyIndexStartupRoute(input: ResolveIndexStartupRouteInput): St
 
   if (!input.isWorkspaceSelectionLoaded) {
     return { kind: "splash" };
+  }
+
+  if (input.pinnedServerId !== undefined) {
+    return input.pinnedServerId
+      ? { kind: "redirect", href: buildHostRootRoute(input.pinnedServerId) }
+      : { kind: "splash" };
   }
 
   if (

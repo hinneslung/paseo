@@ -40,8 +40,19 @@ import { replicaPayloadBytes } from "./replica-cache/payload-bytes";
 import type { ReplicaRow, ReplicaRowSize, ReplicaRowStore } from "./replica-cache/row-store";
 
 import { subscriptionFixture } from "./subscription-fixture";
+import { resolveConnectionCredentials } from "@/desktop/vscode/connection";
 import type { HostConfirmationRequest } from "./host-confirmation";
 
+it("does not give a VS Code bridge its host profile password", () => {
+  const connection: HostConnection = {
+    id: "bridge:127.0.0.1:6767",
+    type: "directTcpBridge",
+    endpoint: "127.0.0.1:6767",
+  };
+  const host = makeHost({ password: "renderer-owned-secret", connections: [connection] });
+
+  expect(resolveConnectionCredentials(connection, host.password)).not.toHaveProperty("password");
+});
 class FakeDaemonClient {
   supportsBackgroundWorkspaces(): boolean {
     return false;
@@ -689,6 +700,20 @@ function onceHostListMatches(store: HostRuntimeStore, predicate: () => boolean):
   });
 }
 
+function onceFirstHostIs(store: HostRuntimeStore, serverId: string): Promise<void> {
+  return onceHostListMatches(store, () => store.getHosts()[0]?.serverId === serverId);
+}
+
+function onceOnlyHostHasConnection(store: HostRuntimeStore, connectionId: string): Promise<void> {
+  return onceHostListMatches(store, () => {
+    const hosts = store.getHosts();
+    return (
+      hosts.length === 1 &&
+      hosts[0]?.connections.some((connection) => connection.id === connectionId) === true
+    );
+  });
+}
+
 function onceHostSnapshotMatches(
   store: HostRuntimeStore,
   serverId: string,
@@ -704,6 +729,24 @@ function onceHostSnapshotMatches(
   });
 }
 
+async function withGlobalWindow<T>(value: unknown, run: () => Promise<T>): Promise<T> {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    writable: true,
+    value,
+  });
+  try {
+    return await run();
+  } finally {
+    if (descriptor) {
+      Object.defineProperty(globalThis, "window", descriptor);
+    } else {
+      Reflect.deleteProperty(globalThis, "window");
+    }
+  }
+}
+
 class BrowserClientLifecycle {
   public active: Array<{ serverId: string; connectionId: string }> = [];
 
@@ -717,6 +760,30 @@ class BrowserClientLifecycle {
 }
 
 describe("HostRuntimeController", () => {
+  it("exposes direct TCP bridge connections as the active connection", async () => {
+    const bridge: HostConnection = {
+      id: "bridge:127.0.0.1:6767",
+      type: "directTcpBridge",
+      endpoint: "127.0.0.1:6767",
+    };
+    const clients: FakeDaemonClient[] = [];
+    const controller = new HostRuntimeController({
+      host: makeHost({
+        connections: [bridge],
+        preferredConnectionId: bridge.id,
+      }),
+      deps: makeDeps({ [bridge.id]: 12 }, clients),
+    });
+
+    await controller.start({ autoProbe: false });
+
+    expect(controller.getSnapshot().activeConnection).toEqual({
+      type: "directTcpBridge",
+      endpoint: "127.0.0.1:6767",
+      display: "127.0.0.1:6767",
+    });
+    expect(controller.getSnapshot().connectionStatus).toBe("online");
+  });
   it("publishes an old host and mounts observations through the client interface", async () => {
     const host = makeHost();
     const client = new FakeDaemonClient();
@@ -1471,6 +1538,42 @@ describe("HostRuntimeController", () => {
     expect(controller.getSnapshot().connectionStatus).toBe("connecting");
     expect(controller.getSnapshot().activeConnectionId).toBeNull();
     expect(controller.getSnapshot().probeByConnectionId.get("direct:localhost:6767")).toEqual({
+      status: "unavailable",
+      latencyMs: null,
+    });
+    expect(mismatchedClient.isDisposed()).toBe(true);
+  });
+
+  it("rejects a mismatched bridge probe when reconciliation does not re-key the host", async () => {
+    const bridge: HostConnection = {
+      id: "bridge:127.0.0.1:6767",
+      type: "directTcpBridge",
+      endpoint: "127.0.0.1:6767",
+    };
+    const mismatchedClient = makeConnectedProbeClient(8);
+    const controller = new HostRuntimeController({
+      host: makeHost({
+        serverId: "srv_stale",
+        connections: [bridge],
+        preferredConnectionId: bridge.id,
+      }),
+      deps: {
+        createClient: () => {
+          throw new Error("should not create active client");
+        },
+        connectToDaemon: async () => ({
+          client: mismatchedClient as unknown as DaemonClient,
+          serverId: "srv_current",
+          hostname: "current host",
+        }),
+        getClientId: async () => "cid_test_runtime",
+      },
+      onAdoptServerId: () => "rejected",
+    });
+
+    await controller.start({ autoProbe: false });
+
+    expect(controller.getSnapshot().probeByConnectionId.get(bridge.id)).toEqual({
       status: "unavailable",
       latencyMs: null,
     });
@@ -3329,6 +3432,405 @@ async function readRegistry(storage: HostRuntimeStorage): Promise<unknown> {
 }
 
 describe("HostRuntimeStore", () => {
+  it("retries the pinned endpoint after late startup and releases its native listener", async () => {
+    const endpoint = "127.0.0.1:6789";
+    let notify: (payload: unknown) => void = () => {};
+    const unsubscribe = vi.fn();
+    const on = (event: string, handler: (payload: unknown) => void) => {
+      expect(event).toBe("local-daemon-transport-reauthenticated");
+      notify = handler;
+      return unsubscribe;
+    };
+    await withGlobalWindow(
+      { paseoVscode: { endpoint }, paseoDesktop: { events: { on } } },
+      async () => {
+        const connect = vi
+          .fn()
+          .mockRejectedValueOnce(new Error("503"))
+          .mockResolvedValue({
+            client: makeConnectedProbeClient(5),
+            serverId: "late",
+            hostname: "late",
+          });
+        const store = new HostRuntimeStore({
+          storage: createMemoryHostRuntimeStorage(),
+          deps: {
+            createClient: () => new FakeDaemonClient() as unknown as DaemonClient,
+            connectToDaemon: connect,
+            getClientId: async () => "cid_test_runtime",
+          },
+        });
+        try {
+          await store.boot();
+          expect(store.getHosts()).toEqual([]);
+          notify({ endpoint: "127.0.0.1:9999" });
+          expect(connect).toHaveBeenCalledTimes(1);
+          notify({ endpoint });
+          function expectLateHost() {
+            expect(store.getHosts()[0]?.serverId).toBe("late");
+          }
+          await vi.waitFor(expectLateHost);
+          expect(connect).toHaveBeenCalledTimes(2);
+          const probe = vi.spyOn(store, "runProbeCycleNow").mockResolvedValue(undefined);
+          notify({ endpoint });
+          expect(probe).toHaveBeenCalledWith("late", { clearRefusals: true });
+        } finally {
+          store.syncHosts([]);
+          store.dispose();
+        }
+        expect(unsubscribe).toHaveBeenCalledOnce();
+      },
+    );
+  });
+
+  it("bootstraps a passwordless VS Code bridge connection from runtime config", async () => {
+    await withGlobalWindow(
+      {
+        paseoVscode: {
+          endpoint: "127.0.0.1:6767",
+          hasPassword: true,
+          bridgeProtocol: 1,
+          workspaceFolders: [],
+        },
+        paseoDesktop: {},
+      },
+      async () => {
+        const seenConnections: HostConnection[] = [];
+        const store = new HostRuntimeStore({
+          storage: createMemoryHostRuntimeStorage(),
+          deps: {
+            createClient: () => new FakeDaemonClient() as unknown as DaemonClient,
+            connectToDaemon: async ({ connection }) => {
+              seenConnections.push(connection);
+              return {
+                client: makeConnectedProbeClient(5) as unknown as DaemonClient,
+                serverId: "srv_vscode",
+                hostname: "vscode-host",
+              };
+            },
+            getClientId: async () => "cid_test_runtime",
+          },
+        });
+
+        await store.boot();
+
+        expect(seenConnections).toEqual([
+          {
+            id: "bridge:127.0.0.1:6767",
+            type: "directTcpBridge",
+            endpoint: "127.0.0.1:6767",
+          },
+        ]);
+        expect(store.getHosts()).toMatchObject([
+          {
+            serverId: "srv_vscode",
+            label: "vscode-host",
+            connections: [
+              {
+                id: "bridge:127.0.0.1:6767",
+                type: "directTcpBridge",
+                endpoint: "127.0.0.1:6767",
+              },
+            ],
+          },
+        ]);
+        expect(store.getHosts()[0]?.connections[0]).not.toHaveProperty("password");
+
+        store.syncHosts([]);
+      },
+    );
+  });
+
+  it("re-keys a stale stored VS Code bridge host to the daemon-reported server id", async () => {
+    await withGlobalWindow(
+      {
+        paseoVscode: {
+          endpoint: "127.0.0.1:6767",
+          hasPassword: true,
+          bridgeProtocol: 1,
+          workspaceFolders: [],
+        },
+        paseoDesktop: {},
+      },
+      async () => {
+        const bridge: HostConnection = {
+          id: "bridge:127.0.0.1:6767",
+          type: "directTcpBridge",
+          endpoint: "127.0.0.1:6767",
+        };
+        const store = new HostRuntimeStore({
+          deps: {
+            createClient: () => new FakeDaemonClient() as unknown as DaemonClient,
+            connectToDaemon: async () => ({
+              client: makeConnectedProbeClient(5) as unknown as DaemonClient,
+              serverId: "srv_machine_b",
+              hostname: "machine-b",
+            }),
+            getClientId: async () => "cid_test_runtime",
+          },
+          storage: createMemoryHostRuntimeStorage({
+            "@paseo:daemon-registry": JSON.stringify([
+              makeHost({
+                serverId: "srv_machine_a",
+                label: "machine-a",
+                connections: [bridge],
+                preferredConnectionId: bridge.id,
+              }),
+            ]),
+          }),
+        });
+
+        await store.boot();
+        await onceFirstHostIs(store, "srv_machine_b");
+
+        try {
+          await store.runProbeCycleNow("srv_machine_b");
+          expect(store.getHosts()).toHaveLength(1);
+          expect(store.getHosts()).toMatchObject([
+            { serverId: "srv_machine_b", label: "machine-b" },
+          ]);
+          expect(store.getSnapshot("srv_machine_a")).toBeNull();
+          expect(store.getSnapshot("srv_machine_b")?.connectionStatus).toBe("online");
+        } finally {
+          store.syncHosts([]);
+        }
+      },
+    );
+  });
+
+  it("moves a bridge-only stale host into an existing destination profile", async () => {
+    await withGlobalWindow(
+      {
+        paseoVscode: {
+          endpoint: "127.0.0.1:6767",
+          hasPassword: true,
+          bridgeProtocol: 1,
+          workspaceFolders: [],
+        },
+        paseoDesktop: {},
+      },
+      async () => {
+        const bridge: HostConnection = {
+          id: "bridge:127.0.0.1:6767",
+          type: "directTcpBridge",
+          endpoint: "127.0.0.1:6767",
+        };
+        const targetDirect: HostConnection = {
+          id: "direct:machine-b:6767",
+          type: "directTcp",
+          endpoint: "machine-b:6767",
+        };
+        const store = new HostRuntimeStore({
+          deps: {
+            createClient: () => new FakeDaemonClient() as unknown as DaemonClient,
+            connectToDaemon: async ({ connection }) => ({
+              client: makeConnectedProbeClient(
+                connection.id === bridge.id ? 5 : 10,
+              ) as unknown as DaemonClient,
+              serverId: "srv_machine_b",
+              hostname: "machine-b",
+            }),
+            getClientId: async () => "cid_test_runtime",
+          },
+          storage: createMemoryHostRuntimeStorage({
+            "@paseo:daemon-registry": JSON.stringify([
+              makeHost({
+                serverId: "srv_machine_a",
+                label: "machine-a",
+                connections: [bridge],
+                preferredConnectionId: bridge.id,
+              }),
+              makeHost({
+                serverId: "srv_machine_b",
+                label: "custom machine-b",
+                connections: [targetDirect],
+                preferredConnectionId: targetDirect.id,
+              }),
+            ]),
+          }),
+        });
+
+        try {
+          await store.boot();
+          await onceOnlyHostHasConnection(store, bridge.id);
+
+          expect(store.getHosts()).toMatchObject([
+            {
+              serverId: "srv_machine_b",
+              label: "custom machine-b",
+              connections: [targetDirect, bridge],
+              preferredConnectionId: targetDirect.id,
+            },
+          ]);
+          expect(store.getSnapshot("srv_machine_a")).toBeNull();
+          expect(store.getSnapshot("srv_machine_b")?.connectionStatus).toBe("online");
+        } finally {
+          store.syncHosts([]);
+        }
+      },
+    );
+  });
+
+  it.each([
+    { first: "direct", existingTarget: false },
+    { first: "bridge", existingTarget: false },
+    { first: "direct", existingTarget: true },
+    { first: "bridge", existingTarget: true },
+  ])(
+    "moves only the bridge with $first connecting first and existing target $existingTarget",
+    async ({ first, existingTarget }) => {
+      useHostRuntimeClock();
+      const direct: HostConnection = {
+        id: "direct:machine-a:6767",
+        type: "directTcp",
+        endpoint: "machine-a:6767",
+      };
+      const bridge: HostConnection = {
+        id: "bridge:127.0.0.1:6767",
+        type: "directTcpBridge",
+        endpoint: "127.0.0.1:6767",
+      };
+      const targetDirect: HostConnection = {
+        id: "direct:machine-b:6767",
+        type: "directTcp",
+        endpoint: "machine-b:6767",
+      };
+      const clientA = makeConnectedProbeClient(5);
+      const clientB = makeConnectedProbeClient(10);
+      // Moving the bridge invalidates any outstanding source probes. A new probe
+      // opens its own client and must not share the stale probe's socket.
+      let directProbes = 0;
+      const staleClient = makeConnectedProbeClient(5);
+      const directReply =
+        createDeferred<Awaited<ReturnType<HostRuntimeControllerDeps["connectToDaemon"]>>>();
+      const bridgeReply =
+        createDeferred<Awaited<ReturnType<HostRuntimeControllerDeps["connectToDaemon"]>>>();
+      const responseA = {
+        client: clientA as unknown as DaemonClient,
+        serverId: "srv_machine_a",
+        hostname: "machine-a",
+      };
+      const responseB = {
+        client: clientB as unknown as DaemonClient,
+        serverId: "srv_machine_b",
+        hostname: "machine-b",
+      };
+      const targetLabel = existingTarget ? "custom machine-b" : "machine-b";
+      const targetConnections = existingTarget ? [targetDirect, bridge] : [bridge];
+      const targetPreferredConnectionId = existingTarget ? targetDirect.id : bridge.id;
+      const hosts = [
+        makeHost({
+          serverId: "srv_machine_a",
+          label: "machine-a",
+          connections: [direct, bridge],
+          preferredConnectionId: bridge.id,
+        }),
+      ];
+      if (existingTarget) {
+        hosts.push(
+          makeHost({
+            serverId: "srv_machine_b",
+            label: targetLabel,
+            connections: [targetDirect],
+            preferredConnectionId: targetDirect.id,
+          }),
+        );
+      }
+      const storage = createMemoryHostRuntimeStorage({
+        "@paseo:e2e": "1",
+        "@paseo:daemon-registry": JSON.stringify(hosts),
+      });
+      const store = new HostRuntimeStore({
+        storage,
+        deps: {
+          createClient: () => {
+            throw new Error("The already connected probe client should be reused");
+          },
+          connectToDaemon: async ({ connection }) => {
+            if (connection.id === direct.id) {
+              directProbes++;
+              if (first === "bridge" && directProbes === 1) {
+                await directReply.promise;
+                return { ...responseA, client: staleClient as unknown as DaemonClient };
+              }
+              return directReply.promise;
+            }
+            if (connection.id === bridge.id) {
+              return bridgeReply.promise;
+            }
+            return {
+              client: makeConnectedProbeClient(15) as unknown as DaemonClient,
+              serverId: "srv_machine_b",
+              hostname: "machine-b",
+            };
+          },
+          getClientId: async () => "cid_test_runtime",
+        },
+      });
+
+      try {
+        await store.boot();
+        if (existingTarget) {
+          await onceHostSnapshotMatches(
+            store,
+            "srv_machine_b",
+            (snapshot) => snapshot?.connectionStatus === "online",
+          );
+        }
+        const cycle = store.runProbeCycleNow("srv_machine_a");
+        if (first === "direct") {
+          directReply.resolve(responseA);
+          await onceHostSnapshotMatches(
+            store,
+            "srv_machine_a",
+            (snapshot) => snapshot?.connectionStatus === "online",
+          );
+          bridgeReply.resolve(responseB);
+        } else {
+          bridgeReply.resolve(responseB);
+          await onceHostListMatches(store, () => store.getHosts()[0]?.connections.length === 1);
+          directReply.resolve(responseA);
+        }
+        await cycle;
+        expect(store.getHosts().map((host) => host.serverId)).toEqual([
+          "srv_machine_a",
+          "srv_machine_b",
+        ]);
+        await onceHostSnapshotMatches(
+          store,
+          "srv_machine_a",
+          (snapshot) => snapshot?.connectionStatus === "online",
+        );
+        await onceHostSnapshotMatches(
+          store,
+          "srv_machine_b",
+          (snapshot) => snapshot?.connectionStatus === "online",
+        );
+        await store.runProbeCycleNow("srv_machine_b");
+
+        const adoptedHosts = store.getHosts();
+        expect(adoptedHosts[0]?.label).toBe("machine-a");
+        expect(adoptedHosts[0]?.connections).toEqual([{ ...direct, useTls: false }]);
+        expect(adoptedHosts[0]?.preferredConnectionId).toBe(direct.id);
+        expect(adoptedHosts[1]?.label).toBe(targetLabel);
+        expect(adoptedHosts[1]?.connections.map((connection) => connection.id)).toEqual(
+          targetConnections.map((connection) => connection.id),
+        );
+        expect(adoptedHosts[1]?.preferredConnectionId).toBe(targetPreferredConnectionId);
+        expect(store.getClient("srv_machine_a")).toBe(clientA);
+        expect(store.getClient("srv_machine_b")).toBe(clientB);
+        expect(clientA.isDisposed()).toBe(false);
+        expect(clientB.isDisposed()).toBe(false);
+        if (first === "bridge") expect(staleClient.isDisposed()).toBe(true);
+        expect(await storage.getItem("@paseo:daemon-registry")).toBe(JSON.stringify(adoptedHosts));
+      } finally {
+        directReply.resolve(responseA);
+        bridgeReply.resolve(responseB);
+        store.syncHosts([]);
+      }
+    },
+  );
+
   function gatewayRecoveryFixture() {
     const parent = new FakeDaemonClient();
     parent.connectedHosts = true;

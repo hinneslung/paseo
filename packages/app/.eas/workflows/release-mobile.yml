@@ -8,6 +8,7 @@ on:
       - "!v*-beta.*"
       # Nightlies never push a version tag. This keeps a stray one out of production.
       - "!v*-nightly.*"
+      - "!vscode-v*"
   workflow_dispatch: {}
 
 jobs:

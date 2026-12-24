@@ -69,6 +69,10 @@ import { recordRenderProfileReasons, RenderProfile } from "@/utils/render-profil
 import { isNative } from "@/constants/platform";
 import { useCenterChromeLayout } from "@/shell-layout/provider";
 import { useWorkspaceScreenModel } from "@/workspace/context";
+import {
+  getWorkspaceSurfaceConfig,
+  shouldRenderWorkspaceExplorer,
+} from "@/workspace/surface-capabilities";
 
 interface SplitContainerProps {
   layout: WorkspaceLayout;
@@ -221,8 +225,13 @@ export function SplitContainer({
   const explorerPane = explorerSidebarPaneId
     ? collectAllPanes(layout.root).find((pane) => pane.id === explorerSidebarPaneId)
     : null;
+  const renderExplorerSidebarDock = shouldRenderWorkspaceExplorer({
+    config: getWorkspaceSurfaceConfig(),
+    explorerPaneVisible: Boolean(explorerPane && !explorerPane.hidden),
+    focusModeEnabled: focusModeEnabled === true,
+  });
   const mainColumnWindowChromeCorners =
-    !compact && !focusModeEnabled && explorerPane && !explorerPane.hidden
+    !compact && renderExplorerSidebarDock
       ? removeWindowChromeCorner(inheritedWindowChromeCorners, "top-right")
       : inheritedWindowChromeCorners;
   const mainColumnStyle = styles.mainColumn;

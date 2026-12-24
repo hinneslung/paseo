@@ -38,6 +38,7 @@ import {
   createRemoteSshHostConnection,
   findReplacedRelayKey,
   forgetUnreadableHost,
+  moveHostConnectionToServer,
   pinRelayProtectedSecurityInProfiles,
   readHostRegistry,
   upsertHostConnectionInProfiles,
@@ -66,10 +67,11 @@ import { resolveAppVersion } from "@/utils/app-version";
 import { resolveAppClientIdentity } from "@/devices/client-info";
 import { ConnectionOfferSchema, type ConnectionOffer } from "@getpaseo/protocol/connection-offer";
 import { HostConfirmations, type HostConfirmationRequest } from "./host-confirmation";
-import { shouldUseDesktopDaemon } from "@/desktop/daemon/desktop-daemon";
+import { shouldUseDesktopDaemon, shouldUseVscodeDaemon } from "@/desktop/daemon/desktop-daemon";
 import { isWeb } from "@/constants/platform";
 import { connectToDaemon, getConnectionHelloRejection } from "@/utils/test-daemon-connection";
 import { isPasswordRefusal } from "@/hosts/host-refusal";
+import { resolveConnectionCredentials } from "@/desktop/vscode/connection";
 import { getOrCreateClientId } from "@/utils/client-id";
 import { z } from "zod";
 import { readValidatedString } from "@/storage/validated-storage";
@@ -85,6 +87,8 @@ import {
   buildDesktopDaemonTransportUrl,
   createDesktopDaemonTransportFactory,
 } from "@/desktop/daemon/desktop-daemon-transport";
+import { startVscodeBridge } from "@/desktop/vscode/bootstrap";
+import { getVscodeRuntimeConfig } from "@/desktop/vscode/host";
 import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
 import {
   archiveProviderSubagentsOptimistic,
@@ -162,6 +166,7 @@ export type ConnectionLinkImport =
 export type ActiveConnection =
   | { type: "routed"; endpoint: string; display: string }
   | { type: "directTcp"; endpoint: string; display: string }
+  | { type: "directTcpBridge"; endpoint: string; display: string }
   | { type: "directSocket"; endpoint: string; display: "socket" }
   | { type: "directPipe"; endpoint: string; display: "pipe" }
   | { type: "remoteSsh"; endpoint: string; display: string }
@@ -329,6 +334,13 @@ function toActiveConnection(connection: HostConnection): ActiveConnection {
   if (connection.type === "directTcp") {
     return {
       type: "directTcp",
+      endpoint: connection.endpoint,
+      display: connection.endpoint,
+    };
+  }
+  if (connection.type === "directTcpBridge") {
+    return {
+      type: "directTcpBridge",
       endpoint: connection.endpoint,
       display: connection.endpoint,
     };
@@ -694,7 +706,7 @@ function createDefaultDeps(
         logger: createHostLogger(() => host.serverId),
         providerSnapshots: "wire",
         createPluginClientBundleStore: createHostPluginClientBundleStore,
-        ...(host.password ? { password: host.password } : {}),
+        ...resolveConnectionCredentials(connection, host.password),
       } satisfies Omit<DaemonClientConfig, "url">;
       if (connection.type === "routed") {
         return new DaemonClient({
@@ -707,15 +719,24 @@ function createDefaultDeps(
           ),
         });
       }
-      if (connection.type === "directSocket" || connection.type === "directPipe") {
+      if (
+        connection.type === "directSocket" ||
+        connection.type === "directPipe" ||
+        connection.type === "directTcpBridge"
+      ) {
         return new DaemonClient({
           ...base,
           ...(desktopTransportFactory ? { transportFactory: desktopTransportFactory } : {}),
-          url: buildDesktopDaemonTransportUrl({
-            transportType: connection.type === "directSocket" ? "socket" : "pipe",
-            transportPath: connection.path,
-            ...(host.serverId ? { serverId: host.serverId } : {}),
-          }),
+          url: buildDesktopDaemonTransportUrl(
+            connection.type === "directTcpBridge"
+              ? { transportType: "tcp" as const, endpoint: connection.endpoint }
+              : {
+                  transportType:
+                    connection.type === "directSocket" ? ("socket" as const) : ("pipe" as const),
+                  transportPath: connection.path,
+                  ...(host.serverId ? { serverId: host.serverId } : {}),
+                },
+          ),
         });
       }
       if (connection.type === "remoteSsh") {
@@ -780,7 +801,7 @@ function createDefaultDeps(
       }
       return connectToDaemon(connection, {
         ...(host.serverId ? { serverId: host.serverId } : {}),
-        ...(host.password ? { password: host.password } : {}),
+        ...resolveConnectionCredentials(connection, host.password),
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
         capabilities: appCapabilities,
         trace: createPerformanceTrace({ host: host.serverId, connection: connection.id }),
@@ -815,9 +836,20 @@ function createDefaultDeps(
   };
 }
 
+export interface AdoptServerIdInput {
+  previousServerId: string;
+  serverId: string;
+  hostname: string | null;
+  connection: HostConnection;
+  client: DaemonClient;
+}
+
+export type AdoptServerIdResult = "rekeyed" | "moved" | "rejected";
+
 export class HostRuntimeController {
   private host: HostProfile;
   private deps: HostRuntimeControllerDeps;
+  private onAdoptServerId: ((input: AdoptServerIdInput) => AdoptServerIdResult) | null;
   private onReconcileServerId: ((oldId: string, newId: string) => void) | null;
   private onRelayProtectedSecurityNegotiated: ((input: RelaySecurityPin) => void) | null;
   private connectionMachineState: HostRuntimeConnectionMachineState;
@@ -847,11 +879,13 @@ export class HostRuntimeController {
   constructor(input: {
     host: HostProfile;
     deps?: HostRuntimeControllerDeps;
+    onAdoptServerId?: (input: AdoptServerIdInput) => AdoptServerIdResult;
     onReconcileServerId?: (oldId: string, newId: string) => void;
     onRelayProtectedSecurityNegotiated?: (input: RelaySecurityPin) => void;
   }) {
     this.host = input.host;
     this.deps = input.deps ?? createDefaultDeps();
+    this.onAdoptServerId = input.onAdoptServerId ?? null;
     this.onReconcileServerId = input.onReconcileServerId ?? null;
     this.onRelayProtectedSecurityNegotiated = input.onRelayProtectedSecurityNegotiated ?? null;
     this.connectionMachineState = {
@@ -946,9 +980,12 @@ export class HostRuntimeController {
     });
   }
 
-  updateHost(host: HostProfile): Promise<void> {
+  updateHost(
+    host: HostProfile,
+    adopted?: HostRuntimeStartOptions["initialConnection"],
+  ): Promise<void> {
     const updateVersion = ++this.hostUpdateVersion;
-    const run = this.performUpdateHost(host, updateVersion).finally(() => {
+    const run = this.performUpdateHost(host, updateVersion, adopted).finally(() => {
       if (this.hostUpdateInFlight === run) {
         this.hostUpdateInFlight = null;
       }
@@ -963,7 +1000,11 @@ export class HostRuntimeController {
     }
   }
 
-  private async performUpdateHost(host: HostProfile, updateVersion: number): Promise<void> {
+  private async performUpdateHost(
+    host: HostProfile,
+    updateVersion: number,
+    adopted?: HostRuntimeStartOptions["initialConnection"],
+  ): Promise<void> {
     const passwordChanged = this.host.password !== host.password;
     const connectionsChanged = !equal(this.host.connections, host.connections);
     const preferredChanged =
@@ -982,6 +1023,10 @@ export class HostRuntimeController {
     const previousActiveConnection = findConnectionById(this.host, activeConnectionId);
     this.host = host;
     this.trackConnectionFirstSeen();
+    if (adopted) {
+      await this.switchToConnection(adopted);
+      return;
+    }
     const nextActiveConnection = findConnectionById(this.host, activeConnectionId);
     if (activeConnectionId && previousActiveConnection && !nextActiveConnection) {
       this.switchRequestVersion += 1;
@@ -1341,19 +1386,16 @@ export class HostRuntimeController {
             if (activeClient) {
               connectedClient = activeClient;
             } else {
-              const { client, serverId } = await this.deps.connectToDaemon({
+              const { client, serverId, hostname } = await this.deps.connectToDaemon({
                 host: this.host,
                 connection,
               });
+              if (!this.isCurrentProbeRequest(requestVersion)) {
+                await client.close().catch(() => undefined);
+                return;
+              }
               if (serverId !== this.host.serverId) {
-                if (isPlaceholderServerId(this.host.serverId) && this.onReconcileServerId) {
-                  this.onReconcileServerId(this.host.serverId, serverId);
-                } else {
-                  await client.close().catch(() => undefined);
-                  throw new Error(
-                    `Connection resolved to ${serverId}, expected ${this.host.serverId}.`,
-                  );
-                }
+                await this.settleServerIdMismatch({ serverId, hostname, connection, client });
               }
               connectedClient = client;
               shouldCloseClient = true;
@@ -1847,6 +1889,36 @@ export class HostRuntimeController {
     }
   }
 
+  private async settleServerIdMismatch(input: {
+    serverId: string;
+    hostname: string | null;
+    connection: HostConnection;
+    client: DaemonClient;
+  }): Promise<void> {
+    if (isPlaceholderServerId(this.host.serverId) && this.onReconcileServerId) {
+      this.onReconcileServerId(this.host.serverId, input.serverId);
+      return;
+    }
+    const canAdoptServerId = input.connection.type === "directTcpBridge";
+    const adoption =
+      canAdoptServerId && this.onAdoptServerId
+        ? this.onAdoptServerId({
+            previousServerId: this.host.serverId,
+            serverId: input.serverId,
+            hostname: input.hostname,
+            connection: input.connection,
+            client: input.client,
+          })
+        : "rejected";
+    if (input.serverId === this.host.serverId) {
+      return;
+    }
+    if (adoption !== "moved") {
+      await input.client.close().catch(() => undefined);
+    }
+    throw new Error(`Connection resolved to ${input.serverId}, expected ${this.host.serverId}.`);
+  }
+
   private async switchToConnectionMakeBeforeBreak(input: {
     connection: HostConnection;
     clientId: string;
@@ -2008,8 +2080,8 @@ export class HostRuntimeController {
     });
   }
 
-  adoptReconciledServerId(newServerId: string): void {
-    this.host = { ...this.host, serverId: newServerId };
+  adoptReconciledServerId(newServerId: string, label?: string): void {
+    this.host = { ...this.host, serverId: newServerId, label: label ?? this.host.label };
     this.snapshot = { ...this.snapshot, serverId: newServerId };
     for (const listener of this.listeners) {
       listener();
@@ -2159,6 +2231,7 @@ export class HostRuntimeStore {
   private readonly revokePushNotifications: typeof revokePushNotifications;
   private readonly onHostTrustReset: (serverId: string) => void;
   private readonly agentArchiveReconciler: AgentArchiveReconciler;
+  private disposeVscodeBridge?: () => void;
   private readonly beforeUnloadCleanup: (() => void) | null;
 
   constructor(input?: {
@@ -2250,6 +2323,11 @@ export class HostRuntimeStore {
       return;
     }
 
+    if (shouldUseVscodeDaemon()) {
+      await this.bootstrapVscodeDaemon();
+      return;
+    }
+
     const initialHint = this.deps.readInitialConnectionHint
       ? this.deps.readInitialConnectionHint()
       : readInitialDaemonConnectionHint();
@@ -2335,6 +2413,25 @@ export class HostRuntimeStore {
     }
   }
 
+  private async bootstrapVscodeDaemon(): Promise<void> {
+    const endpoint = getVscodeRuntimeConfig()?.endpoint?.trim();
+    if (!endpoint) {
+      return;
+    }
+
+    let normalizedEndpoint: string;
+    try {
+      normalizedEndpoint = normalizeHostPort(endpoint);
+    } catch (error) {
+      console.warn("[HostRuntime] VS Code daemon endpoint is invalid", { endpoint, error });
+      return;
+    }
+
+    const bridge = startVscodeBridge(this, normalizedEndpoint);
+    this.disposeVscodeBridge = bridge.dispose;
+    await bridge.ready;
+  }
+
   private bootstrapConfiguredOverride(endpoint: string): void {
     const connection = connectionFromListen(endpoint);
     if (!connection) {
@@ -2412,6 +2509,44 @@ export class HostRuntimeStore {
     }
   }
 
+  private adoptServerId(adoption: AdoptServerIdInput): AdoptServerIdResult {
+    const profile = this.hosts.find((host) => host.serverId === adoption.previousServerId);
+    if (!profile) {
+      return "rejected";
+    }
+    const destinationExists = this.hosts.some((host) => host.serverId === adoption.serverId);
+    if (profile.connections.length <= 1 && !destinationExists) {
+      const rekeyed = this.reconcileServerId(
+        adoption.previousServerId,
+        adoption.serverId,
+        adoption.hostname ?? undefined,
+      );
+      return rekeyed ? "rekeyed" : "rejected";
+    }
+    const next = moveHostConnectionToServer({
+      profiles: this.hosts,
+      fromServerId: adoption.previousServerId,
+      serverId: adoption.serverId,
+      label: adoption.hostname ?? undefined,
+      connection: adoption.connection,
+    });
+    if (next === this.hosts) {
+      return "rejected";
+    }
+    this.setHostsAndSync(next, {
+      initialConnectionByServerId: new Map([
+        [
+          adoption.serverId,
+          { connectionId: adoption.connection.id, existingClient: adoption.client },
+        ],
+      ]),
+    });
+    void this.persistHosts().catch((error) =>
+      console.error("[HostRuntime] Failed to persist host registry", error),
+    );
+    return "moved";
+  }
+
   /**
    * Creates the host's directory and timeline replicas and restores its cached directory, so a
    * route waiting on the cache always gets an answer.
@@ -2440,16 +2575,16 @@ export class HostRuntimeStore {
     return directory;
   }
 
-  reconcileServerId(oldServerId: string, newServerId: string): void {
+  reconcileServerId(oldServerId: string, newServerId: string, reportedLabel?: string): boolean {
     if (oldServerId === newServerId) {
-      return;
+      return false;
     }
     const controller = this.controllers.get(oldServerId);
     if (!controller) {
-      return;
+      return false;
     }
     if (this.controllers.has(newServerId)) {
-      return;
+      return false;
     }
 
     rekeyMap(this.controllers, oldServerId, newServerId);
@@ -2463,7 +2598,7 @@ export class HostRuntimeStore {
     this.timelineReplicaByServer.delete(oldServerId);
     this.agentArchiveReconciler.clearForServer(oldServerId);
     const directory = this.startDirectory(newServerId, controller);
-    controller.adoptReconciledServerId(newServerId);
+    controller.adoptReconciledServerId(newServerId, reportedLabel?.trim() || undefined);
     const snapshot = controller.getSnapshot();
     this.clearHostReplica(oldServerId);
     this.syncSessionReplica(newServerId, snapshot);
@@ -2488,7 +2623,12 @@ export class HostRuntimeStore {
 
     this.hosts = this.hosts.map((host) =>
       host.serverId === oldServerId
-        ? { ...host, serverId: newServerId, updatedAt: new Date().toISOString() }
+        ? {
+            ...host,
+            serverId: newServerId,
+            label: reportedLabel?.trim() || host.label,
+            updatedAt: new Date().toISOString(),
+          }
         : host,
     );
     this.emitHostList();
@@ -2496,6 +2636,7 @@ export class HostRuntimeStore {
     void this.persistHosts().catch((error) =>
       console.error("[HostRuntime] Failed to persist host registry", error),
     );
+    return true;
   }
 
   async upsertDirectConnection(input: {
@@ -3022,6 +3163,18 @@ export class HostRuntimeStore {
       const initialConnection = options?.initialConnectionByServerId?.get(host.serverId);
       const existing = this.controllers.get(host.serverId);
       if (existing) {
+        const adoptingBridge =
+          initialConnection &&
+          host.connections.some(
+            (c) => c.type === "directTcpBridge" && c.id === initialConnection.connectionId,
+          );
+        if (adoptingBridge) {
+          // Hand off the connected client before the profile update starts another probe.
+          void existing
+            .updateHost(host, initialConnection)
+            .catch(() => initialConnection.existingClient.close().catch(() => undefined));
+          continue;
+        }
         void existing.updateHost(host);
         if (initialConnection) {
           void existing.activateConnection(initialConnection).catch(() => {
@@ -3033,6 +3186,7 @@ export class HostRuntimeStore {
       const controller = new HostRuntimeController({
         host,
         deps: this.deps,
+        onAdoptServerId: (adoption) => this.adoptServerId(adoption),
         onReconcileServerId: (oldId, newId) => this.reconcileServerId(oldId, newId),
         onRelayProtectedSecurityNegotiated: (pin) => void this.pinRelayProtectedSecurity(pin),
       });
@@ -3327,6 +3481,7 @@ export class HostRuntimeStore {
   }
 
   dispose(): void {
+    this.disposeVscodeBridge?.();
     this.beforeUnloadCleanup?.();
     this.agentArchiveReconciler.dispose();
   }

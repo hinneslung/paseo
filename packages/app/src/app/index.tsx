@@ -14,6 +14,9 @@ import {
 } from "@/stores/navigation-active-workspace-store";
 import { shouldUseDesktopDaemon } from "@/desktop/daemon/desktop-daemon";
 
+import { getVscodeRuntimeConfig } from "@/desktop/vscode/host";
+import { resolvePinnedBridgeServerId } from "@/desktop/vscode/initial-target";
+
 const isDesktop = shouldUseDesktopDaemon();
 
 export default function Index() {
@@ -38,6 +41,7 @@ export default function Index() {
     hostRegistryStatus,
     hosts,
     anyOnlineHostServerId,
+    pinnedServerId: resolvePinnedBridgeServerId(hosts, getVscodeRuntimeConfig()?.endpoint),
     workspaceSelection,
     workspaceSelectionStatus: resolveWorkspaceSelectionStatus({
       hasHydratedWorkspaces: hasHydratedWorkspaceSelectionHost,

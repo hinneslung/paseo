@@ -8,6 +8,7 @@ on:
       - "!v*-nightly.*"
       - "app-v*"
       - "!app-v*-beta.*"
+      - "!vscode-v*"
   workflow_dispatch:
 
 jobs:

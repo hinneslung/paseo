@@ -146,6 +146,7 @@ function routeOfHostConnection(connection: HostConnection): Route {
     case "directPipe":
       return { type: connection.type, path: connection.path };
     case "directTcp":
+    case "directTcpBridge":
       return { type: "directTcp", endpoint: connection.endpoint };
     case "relay":
       return { type: "relay", endpoint: connection.relayEndpoint };
@@ -167,6 +168,8 @@ function routeOfActiveConnection(connection: ActiveConnection): Route {
     case "relay":
     case "remoteSsh":
       return { type: connection.type, endpoint: connection.endpoint };
+    case "directTcpBridge":
+      return { type: "directTcp", endpoint: connection.endpoint };
   }
 }
 

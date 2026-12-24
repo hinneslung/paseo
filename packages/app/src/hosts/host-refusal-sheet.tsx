@@ -15,7 +15,7 @@ import { Button } from "@/components/ui/button";
 import { Field, FormTextInput } from "@/components/ui/form-field";
 import { iconButtonChromeGlyphSize } from "@/components/ui/icon-button-chrome";
 import { useIsCompactFormFactor } from "@/constants/layout";
-import { getIsElectron, isWeb } from "@/constants/platform";
+import { getIsElectron, getIsVscode, isWeb } from "@/constants/platform";
 import {
   getHostRefusalActionLabel,
   isPasswordRefusal,
@@ -76,6 +76,7 @@ export function HostRefusalSheetHost() {
   const dismissedEpisodes = useHostRefusalSheetStore((state) => state.dismissedEpisodes);
   const { pending: pendingConfirmation } = useHostConfirmation();
 
+  const hosts = useHosts();
   const activeServerId = getActiveRefusalHostServerId(activeScopes);
   const activeSnapshot = useHostRuntimeSnapshot(activeServerId ?? "");
   const manualSnapshot = useHostRuntimeSnapshot(manualOpen?.serverId ?? "");
@@ -96,6 +97,20 @@ export function HostRefusalSheetHost() {
   });
 
   if (!target) return null;
+  // The native prompt is shared by all views. Keep the header warning
+  // available for manual retry without opening a second modal in every view.
+  if (
+    !target.isManual &&
+    getIsVscode() &&
+    target.rejection &&
+    isPasswordRefusal(target.rejection) &&
+    hosts.some(
+      (host) =>
+        host.serverId === target.serverId &&
+        host.connections.some((c) => c.type === "directTcpBridge"),
+    )
+  )
+    return null;
 
   return (
     <HostRefusalSheet
@@ -169,6 +184,13 @@ function HostRefusalSheet({
     () => hosts.find((entry) => entry.serverId === serverId)?.label?.trim() || serverId,
     [hosts, serverId],
   );
+  const isBridgeHost = useMemo(
+    () =>
+      hosts
+        .find((entry) => entry.serverId === serverId)
+        ?.connections.some((connection) => connection.type === "directTcpBridge") ?? false,
+    [hosts, serverId],
+  );
   const controlSize = isCompact ? "md" : "sm";
 
   const [retainedRejection, setRetainedRejection] = useState<DaemonHelloRejection | null>(
@@ -185,7 +207,7 @@ function HostRefusalSheet({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [resetCount, bumpResetCount] = useReducer((count: number) => count + 1, 0);
 
-  const presentation = useMemo(
+  const basePresentation = useMemo(
     () =>
       effectiveRejection
         ? resolveHostRefusal({
@@ -199,7 +221,23 @@ function HostRefusalSheet({
     [effectiveRejection, hostName, t],
   );
 
-  const showPasswordForm = effectiveRejection !== null && isPasswordRefusal(effectiveRejection);
+  // The VS Code bridge owns the daemon password in the extension host; the
+  // webview must never collect it. Retry re-probes through the bridge, which
+  // re-prompts natively in VS Code when the stored secret no longer works.
+  const presentation = useMemo(() => {
+    if (!basePresentation) return null;
+    if (isBridgeHost && effectiveRejection && isPasswordRefusal(effectiveRejection)) {
+      return {
+        ...basePresentation,
+        description: t("hostRefusal.passwordRequired.bridgeDescription"),
+        primaryAction: { kind: "retry" } as const,
+      };
+    }
+    return basePresentation;
+  }, [basePresentation, effectiveRejection, isBridgeHost, t]);
+
+  const showPasswordForm =
+    effectiveRejection !== null && isPasswordRefusal(effectiveRejection) && !isBridgeHost;
 
   const header = useMemo<SheetHeader>(
     () => ({

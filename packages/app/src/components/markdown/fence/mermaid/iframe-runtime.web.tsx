@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { DiagramColorScheme, MermaidRenderRequest } from "./render-model";
 import { parseMermaidRuntimeMessage, type MermaidRuntimeRenderMessage } from "./runtime/messages";
 import { MermaidRuntimeRequestDriver } from "./runtime/request-driver";
+import { withMermaidRuntimeCspNonce } from "./runtime/csp-nonce";
 
 export interface MermaidRenderedMessage {
   revision: number;
@@ -36,6 +37,13 @@ function loadMermaidRuntimeHtml(): Promise<string> {
   return runtimeHtmlLoad;
 }
 
+function withRuntimeNonce(html: string): string {
+  // A srcdoc inherits the VS Code webview's nonce-only CSP. Reuse the nonce
+  // for both the inline diagram and the fullscreen viewer.
+  const nonce = document.querySelector<HTMLScriptElement>("script[nonce]")?.nonce;
+  return withMermaidRuntimeCspNonce(html, nonce);
+}
+
 /** Sandboxed Mermaid renderer. Sizing and gestures belong to the surrounding viewport. */
 export function MermaidIframeRuntime({
   request,
@@ -45,7 +53,9 @@ export function MermaidIframeRuntime({
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const driverRef = useRef<MermaidRuntimeRequestDriver | null>(null);
   driverRef.current ??= new MermaidRuntimeRequestDriver();
-  const [runtimeHtml, setRuntimeHtml] = useState(loadedRuntimeHtml);
+  const [runtimeHtml, setRuntimeHtml] = useState(() =>
+    loadedRuntimeHtml ? withRuntimeNonce(loadedRuntimeHtml) : null,
+  );
   const [runtimeLoadFailed, setRuntimeLoadFailed] = useState(false);
 
   useEffect(() => {
@@ -54,7 +64,7 @@ export function MermaidIframeRuntime({
     async function load() {
       try {
         const html = await loadMermaidRuntimeHtml();
-        if (!cancelled) setRuntimeHtml(html);
+        if (!cancelled) setRuntimeHtml(withRuntimeNonce(html));
       } catch {
         if (!cancelled) setRuntimeLoadFailed(true);
       }

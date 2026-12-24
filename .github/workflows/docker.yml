@@ -6,6 +6,7 @@ on:
     tags:
       - "v*"
       - "!v*-nightly.*"
+      - "!vscode-v*"
   workflow_dispatch:
     inputs:
       paseo_version:

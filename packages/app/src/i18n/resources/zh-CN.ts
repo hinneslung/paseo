@@ -1215,6 +1215,7 @@ export const zhCN: TranslationResources = {
         openIn: "在 {{target}} 中打开工作区",
         openFileIn: "在 {{target}} 中打开 {{fileName}}",
         failedOpen: "打开工作区失败",
+        failedOpenFile: "无法打开文件",
       },
       pr: {
         actions: {
@@ -1903,6 +1904,11 @@ export const zhCN: TranslationResources = {
   startup: {
     errorTitle: "出现问题",
     errorDescription: "本地服务器启动失败。如果持续发生，请在 GitHub 报告问题并附上下方日志。",
+    status: {
+      connecting: "正在连接 Paseo daemon…",
+      loadingWorkspaces: "正在加载你的工作区…",
+      opening: "正在用 Paseo 打开此文件夹…",
+    },
     logs: {
       loading: "正在加载守护进程日志...",
       unavailable: "没有可用的守护进程日志。",
@@ -2140,6 +2146,8 @@ export const zhCN: TranslationResources = {
       passwordEnvHint: "由此主机上的 PASEO_PASSWORD 控制",
     },
     password: {
+      bridgeManaged:
+        "此主机通过 VS Code 连接，其密码由 VS Code 管理。请使用 VS Code 中的“Paseo: Set Daemon Password”命令更改密码。",
       setTitle: "设置密码",
       changeTitle: "更改密码",
       removeTitle: "移除密码",
@@ -2260,6 +2268,8 @@ export const zhCN: TranslationResources = {
     passwordRequired: {
       title: "需要密码",
       description: "输入此主机的密码以连接。",
+      bridgeDescription:
+        "此主机通过 VS Code 连接，其密码由 VS Code 管理。请使用 VS Code 中的“Paseo: Set Daemon Password”命令，然后重试。",
     },
     incorrectPassword: {
       title: "密码错误",

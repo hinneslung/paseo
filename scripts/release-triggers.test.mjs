@@ -155,6 +155,14 @@ const PRODUCTION_PUBLISHERS = [
   "packages/app/.eas/workflows/release-mobile.yml",
 ];
 
+test("VS Code tags only start the Marketplace publisher across GitHub Actions and EAS", () => {
+  for (const tag of ["vscode-v0.22.4", "vscode-v0.22.4-beta.1"]) {
+    assert.deepEqual(startedWorkflows({ name: "push", tag }), [
+      ".github/workflows/vscode-publish.yml",
+    ]);
+  }
+});
+
 test("a per-Nightly v<version> tag starts zero tag-triggered workflows across GitHub Actions and EAS", () => {
   assert.equal(NIGHTLY_TAG, `v${NIGHTLY_VERSION}`);
   assert.deepEqual(startedWorkflows({ name: "push", tag: NIGHTLY_TAG }), []);

@@ -1247,6 +1247,7 @@ export const ru: TranslationResources = {
         openIn: "Открыть рабочее пространство в {{target}}",
         openFileIn: "Открыть {{fileName}} в {{target}}",
         failedOpen: "Не удалось открыть рабочее пространство",
+        failedOpenFile: "Не удалось открыть файл",
       },
       pr: {
         actions: {
@@ -1950,6 +1951,11 @@ export const ru: TranslationResources = {
     errorTitle: "Что-то пошло не так",
     errorDescription:
       "Не удалось запустить локальный сервер. Если ошибка повторится, сообщите о ней на GitHub и приложите приведённые ниже журналы.",
+    status: {
+      connecting: "Подключение к демону Paseo…",
+      loadingWorkspaces: "Загрузка рабочих пространств…",
+      opening: "Открытие этой папки в Paseo…",
+    },
     logs: {
       loading: "Загрузка журналов демона...",
       unavailable: "Журналы демона отсутствуют.",
@@ -2196,6 +2202,8 @@ export const ru: TranslationResources = {
       passwordEnvHint: "Управляется переменной PASEO_PASSWORD на этом хосте",
     },
     password: {
+      bridgeManaged:
+        "Этот хост подключён через VS Code, и его пароль управляется VS Code. Измените его командой Paseo: Set Daemon Password в VS Code.",
       setTitle: "Задать пароль",
       changeTitle: "Изменить пароль",
       removeTitle: "Удалить пароль",
@@ -2319,6 +2327,8 @@ export const ru: TranslationResources = {
     passwordRequired: {
       title: "Требуется пароль",
       description: "Введите пароль этого хоста для подключения.",
+      bridgeDescription:
+        "Этот хост подключён через VS Code, и его пароль управляется VS Code. Используйте команду Paseo: Set Daemon Password в VS Code и попробуйте снова.",
     },
     incorrectPassword: {
       title: "Неверный пароль",

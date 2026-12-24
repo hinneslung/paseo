@@ -43,6 +43,12 @@ export interface DirectPipeHostConnection {
   path: string;
 }
 
+export interface DirectTcpBridgeHostConnection {
+  id: string;
+  type: "directTcpBridge";
+  endpoint: string;
+}
+
 export interface RemoteSshHostConnection {
   id: string;
   type: "remoteSsh";
@@ -75,6 +81,7 @@ export interface RoutedHostConnection {
 export type HostConnection =
   | RoutedHostConnection
   | DirectTcpHostConnection
+  | DirectTcpBridgeHostConnection
   | DirectSocketHostConnection
   | DirectPipeHostConnection
   | RemoteSshHostConnection
@@ -154,6 +161,9 @@ function hostConnectionEquals(left: HostConnection, right: HostConnection): bool
     return left.originServerId === right.originServerId;
   if (left.type === "directTcp" && right.type === "directTcp") {
     return left.endpoint === right.endpoint && (left.useTls ?? false) === (right.useTls ?? false);
+  }
+  if (left.type === "directTcpBridge" && right.type === "directTcpBridge") {
+    return left.endpoint === right.endpoint;
   }
   if (left.type === "directSocket" && right.type === "directSocket") {
     return left.path === right.path;
@@ -440,6 +450,83 @@ export function upsertHostConnectionInProfiles(input: {
   return { profiles: next, identityReplaced };
 }
 
+/** Moves one connection onto the daemon that answered on it. */
+export function moveHostConnectionToServer(input: {
+  profiles: HostProfile[];
+  fromServerId: string;
+  serverId: string;
+  label?: string;
+  connection: HostConnection;
+  now?: string;
+}): HostProfile[] {
+  const serverId = input.serverId.trim();
+  if (!serverId) {
+    throw new Error("serverId is required");
+  }
+  if (serverId === input.fromServerId) {
+    return input.profiles;
+  }
+
+  const sourceIndex = input.profiles.findIndex(
+    (profile) => profile.serverId === input.fromServerId,
+  );
+  const source = sourceIndex === -1 ? null : input.profiles[sourceIndex];
+  if (!source || !source.connections.some((connection) => connection.id === input.connection.id)) {
+    return input.profiles;
+  }
+
+  const now = input.now ?? new Date().toISOString();
+  const label = input.label?.trim() ?? "";
+  const remaining = source.connections.filter(
+    (connection) => connection.id !== input.connection.id,
+  );
+
+  const next = input.profiles.flatMap((profile) => {
+    if (profile.serverId !== input.fromServerId) {
+      return [profile];
+    }
+    if (remaining.length === 0) {
+      return [];
+    }
+    return [
+      {
+        ...profile,
+        connections: remaining,
+        preferredConnectionId: remaining.some(
+          (connection) => connection.id === profile.preferredConnectionId,
+        )
+          ? profile.preferredConnectionId
+          : remaining[0].id,
+        updatedAt: now,
+      } satisfies HostProfile,
+    ];
+  });
+
+  const targetIndex = next.findIndex((profile) => profile.serverId === serverId);
+  if (targetIndex === -1) {
+    next.splice(remaining.length === 0 ? sourceIndex : next.length, 0, {
+      serverId,
+      label: label || serverId,
+      appearance: defaultHostAppearance(),
+      lifecycle: defaultLifecycle(),
+      connections: [input.connection],
+      preferredConnectionId: input.connection.id,
+      createdAt: now,
+      updatedAt: now,
+    });
+    return next;
+  }
+
+  const target = next[targetIndex];
+  next[targetIndex] = {
+    ...target,
+    label: target.label === target.serverId && label ? label : target.label,
+    connections: upsertHostConnectionById(target.connections, input.connection),
+    updatedAt: now,
+  };
+  return next;
+}
+
 export function connectionFromListen(listen: string): HostConnection | null {
   const normalizedListen = listen.trim();
   if (!normalizedListen) {
@@ -490,10 +577,17 @@ export function connectionFromListen(listen: string): HostConnection | null {
  */
 export function hostConnectionUri(connection: HostConnection, serverId: string): string | null {
   switch (connection.type) {
+    case "routed":
+      return null;
     case "directTcp":
       return serializeConnectionUri({
         ...parseHostPort(connection.endpoint),
         useTls: connection.useTls ?? false,
+      });
+    case "directTcpBridge":
+      return serializeConnectionUri({
+        ...parseHostPort(connection.endpoint),
+        useTls: false,
       });
     case "directSocket":
       return `unix://${connection.path}`;
@@ -514,8 +608,6 @@ export function hostConnectionUri(connection: HostConnection, serverId: string):
         }),
       });
     }
-    case "routed":
-      return null;
   }
 }
 
@@ -579,6 +671,11 @@ const StoredHostConnectionSchema = z.discriminatedUnion("type", [
   }),
   z.strictObject({
     id: z.string().optional(),
+    type: z.literal("directTcpBridge"),
+    endpoint: z.string(),
+  }),
+  z.strictObject({
+    id: z.string().optional(),
     type: z.literal("directPipe"),
     path: z.string(),
   }),
@@ -613,6 +710,19 @@ const StoredHostProfileSchema = z.strictObject({
 });
 type StoredHostConnection = z.infer<typeof StoredHostConnectionSchema>;
 
+function normalizeBridgeConnection(endpoint: string): HostConnection | null {
+  try {
+    const normalized = normalizeHostPort(endpoint);
+    return {
+      id: `bridge:${normalized}`,
+      type: "directTcpBridge",
+      endpoint: normalized,
+    };
+  } catch {
+    return null;
+  }
+}
+
 function normalizeStoredConnection(connection: StoredHostConnection): HostConnection | null {
   if (connection.type === "routed") return connection;
   if (connection.type === "directTcp") {
@@ -632,6 +742,9 @@ function normalizeStoredConnection(connection: StoredHostConnection): HostConnec
   if (connection.type === "directSocket") {
     const path = connection.path.trim();
     return path ? { id: `socket:${path}`, type: "directSocket", path } : null;
+  }
+  if (connection.type === "directTcpBridge") {
+    return normalizeBridgeConnection(connection.endpoint);
   }
   if (connection.type === "directPipe") {
     const path = connection.path.trim();

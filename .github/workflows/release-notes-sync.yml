@@ -5,6 +5,7 @@ on:
     tags:
       - "v*"
       - "!v*-nightly.*"
+      - "!vscode-v*"
     branches:
       - main
     paths:

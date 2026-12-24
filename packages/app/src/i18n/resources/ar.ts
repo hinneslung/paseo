@@ -1234,6 +1234,7 @@ export const ar: TranslationResources = {
         openIn: "افتح مساحة العمل في{{target}}",
         openFileIn: "Open {{fileName}} in {{target}}",
         failedOpen: "فشل في فتح مساحة العمل",
+        failedOpenFile: "تعذر فتح الملف",
       },
       pr: {
         actions: {
@@ -1935,6 +1936,11 @@ export const ar: TranslationResources = {
     errorTitle: "حدث خطأ ما",
     errorDescription:
       "فشل الخادم المحلي في البدء. إذا استمر حدوث ذلك، فيرجى الإبلاغ عن المشكلة على GitHub وتضمين السجلات أدناه.",
+    status: {
+      connecting: "جارٍ الاتصال ببرنامج Paseo الخفي…",
+      loadingWorkspaces: "جارٍ تحميل مساحات العمل الخاصة بك…",
+      opening: "جارٍ فتح هذا المجلد في Paseo…",
+    },
     logs: {
       loading: "جارٍ تحميل سجلات البرنامج الخفي...",
       unavailable: "لا توجد سجلات خفية متاحة.",
@@ -2177,6 +2183,8 @@ export const ar: TranslationResources = {
       passwordEnvHint: "يتم التحكم بها عبر PASEO_PASSWORD على هذا المضيف",
     },
     password: {
+      bridgeManaged:
+        "هذا المضيف متصل عبر VS Code، الذي يدير كلمة المرور الخاصة به. غيّرها باستخدام أمر Paseo: Set Daemon Password في VS Code.",
       setTitle: "تعيين كلمة المرور",
       changeTitle: "تغيير كلمة المرور",
       removeTitle: "إزالة كلمة المرور",
@@ -2299,6 +2307,8 @@ export const ar: TranslationResources = {
     passwordRequired: {
       title: "كلمة المرور مطلوبة",
       description: "أدخل كلمة مرور هذا المضيف للاتصال.",
+      bridgeDescription:
+        "هذا المضيف متصل عبر VS Code، الذي يدير كلمة المرور الخاصة به. استخدم أمر Paseo: Set Daemon Password في VS Code ثم حاول مرة أخرى.",
     },
     incorrectPassword: {
       title: "كلمة مرور غير صحيحة",

@@ -249,6 +249,20 @@ describe("resolveStartupRoute", () => {
     ).toEqual({ kind: "redirect", href: "/h/server-1" });
   });
 
+  it("waits for the pinned host instead of opening the folder on another online host", () => {
+    const input = {
+      ...baseIndexInput,
+      hosts: [{ serverId: "saved" }, { serverId: "bridge" }],
+      anyOnlineHostServerId: "saved",
+      workspaceSelection: { serverId: "saved", workspaceId: "old" },
+    };
+    expect(resolveStartupRoute({ ...input, pinnedServerId: null })).toEqual({ kind: "splash" });
+    expect(resolveStartupRoute({ ...input, pinnedServerId: "bridge" })).toEqual({
+      kind: "redirect",
+      href: "/h/bridge",
+    });
+  });
+
   it("restores the last workspace host even when a different host is already online", () => {
     expect(
       resolveStartupRoute({

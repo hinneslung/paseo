@@ -9,6 +9,8 @@ import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Field, FormTextInput } from "@/components/ui/form-field";
 import { useIsCompactFormFactor } from "@/constants/layout";
+import { getIsVscode } from "@/constants/platform";
+import { hasBridgeConnection } from "@/desktop/vscode/connection";
 import { useToast } from "@/contexts/toast-context";
 import { useHostMutations, useHostRuntimeClient, useHosts } from "@/runtime/host-runtime";
 import { useSessionStore } from "@/stores/session-store";
@@ -300,6 +302,20 @@ export function DaemonPasswordFormContent({
   const showCurrentPassword =
     (state.step === "change" || state.step === "remove") && !state.isLocalCredential;
   const primaryLabel = resolvePrimaryButtonLabel(state.step, state.submitting, t);
+  const isBridgeManaged = getIsVscode() && hasBridgeConnection(host);
+
+  if (isBridgeManaged) {
+    return (
+      <View style={styles.form} testID="daemon-password-form-bridge">
+        <Alert
+          size="sm"
+          variant="info"
+          description={t("devices.password.bridgeManaged")}
+          testID="daemon-password-bridge-managed"
+        />
+      </View>
+    );
+  }
 
   return (
     <View style={styles.form} testID={`daemon-password-form-${state.step}`}>

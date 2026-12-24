@@ -176,6 +176,10 @@ export function getConnectionAuthFailureReason(error: unknown): DaemonAuthFailur
   return getDaemonAuthFailureReason(error);
 }
 
+import { resolveConnectionCredentials } from "@/desktop/vscode/connection";
+
+export { resolveConnectionCredentials };
+
 export async function buildClientConfig(
   connection: HostConnection,
   serverId?: string,
@@ -208,12 +212,11 @@ export async function buildClientConfig(
     webSocketFactory: createAppWebSocketFactory(),
     frameCodecs: createAppFrameCodecs(),
     reconnect: { enabled: false },
-    password: options.password,
+    ...resolveConnectionCredentials(connection, options.password),
     ...(options.capabilities ? { capabilities: options.capabilities } : {}),
     ...(options.trace ? { trace: options.trace } : {}),
     createPluginClientBundleStore: options.createPluginClientBundleStore,
-    ...((connection.type === "directSocket" || connection.type === "directPipe") &&
-    desktopTransportFactory
+    ...(usesDesktopTransport(connection) && desktopTransportFactory
       ? { transportFactory: desktopTransportFactory }
       : {}),
   };
@@ -224,6 +227,16 @@ export async function buildClientConfig(
       url: deps.buildDesktopTransportUrl({
         transportType: connection.type === "directSocket" ? "socket" : "pipe",
         transportPath: connection.path,
+      }),
+    };
+  }
+
+  if (connection.type === "directTcpBridge") {
+    return {
+      ...base,
+      url: deps.buildDesktopTransportUrl({
+        transportType: "tcp",
+        endpoint: connection.endpoint,
       }),
     };
   }
@@ -245,6 +258,10 @@ export async function buildClientConfig(
   }
 
   return buildRelayClientConfig({ connection, serverId, base });
+}
+
+function usesDesktopTransport(connection: HostConnection): boolean {
+  return ["directSocket", "directPipe", "directTcpBridge"].includes(connection.type);
 }
 
 export function connectAndProbe(

@@ -1240,6 +1240,7 @@ export const ja: TranslationResources = {
         openIn: "{{target}}でワークスペースを開く",
         openFileIn: "{{target}}で{{fileName}}を開く",
         failedOpen: "ワークスペースを開けませんでした",
+        failedOpenFile: "ファイルを開けませんでした",
       },
       pr: {
         actions: {
@@ -1927,6 +1928,11 @@ export const ja: TranslationResources = {
     errorTitle: "問題が発生しました",
     errorDescription:
       "ローカルサーバーの起動に失敗しました。この問題が続く場合は、以下のログを添えてGitHubでIssueを作成してください。",
+    status: {
+      connecting: "Paseoデーモンに接続中…",
+      loadingWorkspaces: "ワークスペースを読み込み中…",
+      opening: "このフォルダをPaseoで開いています…",
+    },
     logs: {
       loading: "デーモンログを読み込み中...",
       unavailable: "利用可能なデーモンログがありません。",
@@ -2167,6 +2173,8 @@ export const ja: TranslationResources = {
       passwordEnvHint: "このホストの PASEO_PASSWORD で管理されています",
     },
     password: {
+      bridgeManaged:
+        "このホストは VS Code 経由で接続されており、パスワードは VS Code が管理します。VS Code のコマンド「Paseo: Set Daemon Password」で変更してください。",
       setTitle: "パスワードを設定",
       changeTitle: "パスワードを変更",
       removeTitle: "パスワードを削除",
@@ -2291,6 +2299,8 @@ export const ja: TranslationResources = {
     passwordRequired: {
       title: "パスワードが必要です",
       description: "接続するにはこのホストのパスワードを入力してください。",
+      bridgeDescription:
+        "このホストは VS Code 経由で接続されており、パスワードは VS Code が管理します。VS Code のコマンド「Paseo: Set Daemon Password」を使用して、もう一度お試しください。",
     },
     incorrectPassword: {
       title: "パスワードが正しくありません",

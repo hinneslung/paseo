@@ -1233,6 +1233,7 @@ export const ko: TranslationResources = {
         openIn: "{{target}}에서 워크스페이스 열기",
         openFileIn: "{{target}}에서 {{fileName}} 열기",
         failedOpen: "워크스페이스를 열지 못했습니다",
+        failedOpenFile: "파일을 열지 못했습니다",
       },
       pr: {
         actions: {
@@ -1932,6 +1933,11 @@ export const ko: TranslationResources = {
     errorTitle: "문제가 발생했습니다",
     errorDescription:
       "로컬 서버를 시작하지 못했습니다. 이 문제가 계속되면 아래 로그를 포함하여 GitHub에 문제를 보고해 주세요.",
+    status: {
+      connecting: "Paseo 데몬에 연결 중…",
+      loadingWorkspaces: "워크스페이스를 불러오는 중…",
+      opening: "Paseo에서 이 폴더를 여는 중…",
+    },
     logs: {
       loading: "데몬 로그 불러오는 중...",
       unavailable: "사용 가능한 데몬 로그가 없습니다.",
@@ -2171,6 +2177,8 @@ export const ko: TranslationResources = {
       passwordEnvHint: "이 호스트의 PASEO_PASSWORD로 제어됩니다",
     },
     password: {
+      bridgeManaged:
+        "이 호스트는 VS Code를 통해 연결되며 비밀번호는 VS Code가 관리합니다. VS Code의 Paseo: Set Daemon Password 명령으로 변경하세요.",
       setTitle: "비밀번호 설정",
       changeTitle: "비밀번호 변경",
       removeTitle: "비밀번호 제거",
@@ -2297,6 +2305,8 @@ export const ko: TranslationResources = {
     passwordRequired: {
       title: "비밀번호가 필요합니다",
       description: "연결하려면 이 호스트의 비밀번호를 입력하세요.",
+      bridgeDescription:
+        "이 호스트는 VS Code를 통해 연결되며 비밀번호는 VS Code가 관리합니다. VS Code에서 Paseo: Set Daemon Password 명령을 사용한 후 다시 시도하세요.",
     },
     incorrectPassword: {
       title: "비밀번호가 올바르지 않습니다",

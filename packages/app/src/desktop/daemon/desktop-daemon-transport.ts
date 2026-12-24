@@ -21,6 +21,14 @@ function encodeBinaryToBase64(data: Uint8Array | ArrayBuffer): string {
   return globalThis.btoa(binary);
 }
 
+function isLoopbackTcpEndpoint(endpoint: string): boolean {
+  const trimmed = endpoint.trim().toLowerCase();
+  const host = trimmed.startsWith("[")
+    ? trimmed.slice(1, trimmed.indexOf("]"))
+    : trimmed.slice(0, trimmed.lastIndexOf(":"));
+  return host === "localhost" || host === "::1" || host.startsWith("127.");
+}
+
 function decodeBase64ToBytes(base64: string): Uint8Array {
   const binary = globalThis.atob(base64);
   const bytes = new Uint8Array(binary.length);
@@ -32,7 +40,9 @@ function decodeBase64ToBytes(base64: string): Uint8Array {
 
 export function buildDesktopDaemonTransportUrl(target: DesktopDaemonTransportTarget): string {
   const url = new URL(`${DESKTOP_TRANSPORT_SCHEME}//${target.transportType}`);
-  if (target.transportType === "ssh") {
+  if (target.transportType === "tcp") {
+    url.searchParams.set("endpoint", target.endpoint);
+  } else if (target.transportType === "ssh") {
     url.searchParams.set("host", target.host);
     if (target.sshPort !== undefined) {
       url.searchParams.set("port", String(target.sshPort));
@@ -49,12 +59,19 @@ export function buildDesktopDaemonTransportUrl(target: DesktopDaemonTransportTar
   return url.toString();
 }
 
-function parseDesktopDaemonTransportUrl(url: string): DesktopDaemonTransportTarget {
+export function parseDesktopDaemonTransportUrl(url: string): DesktopDaemonTransportTarget {
   const parsed = new URL(url);
   if (parsed.protocol !== DESKTOP_TRANSPORT_SCHEME) {
     throw new Error(`Unsupported desktop transport URL: ${url}`);
   }
   const transportType = parsed.hostname;
+  if (transportType === "tcp") {
+    const endpoint = parsed.searchParams.get("endpoint")?.trim() ?? "";
+    if (!endpoint) {
+      throw new Error(`Invalid desktop transport target: ${url}`);
+    }
+    return { transportType, endpoint };
+  }
   if (transportType === "ssh") return parseSshDesktopTransportUrl(parsed, url);
   const transportPath = parsed.searchParams.get("path")?.trim() ?? "";
   if ((transportType !== "socket" && transportType !== "pipe") || !transportPath) {
@@ -92,8 +109,12 @@ function parseOptionalUrlPort(parsed: URL, key: string, label: string): number |
 export function createDesktopDaemonTransportFactory(
   rpc: LocalDaemonTransportRpc = defaultLocalDaemonTransportRpc,
 ): DaemonTransportFactory | null {
-  return ({ url }) => {
-    const target = parseDesktopDaemonTransportUrl(url);
+  return ({ url, protocols }) => {
+    const parsedTarget = parseDesktopDaemonTransportUrl(url);
+    const target =
+      parsedTarget.transportType === "tcp" && protocols && protocols.length > 0
+        ? { ...parsedTarget, protocols }
+        : parsedTarget;
     const sessionId = `local-session-${globalThis.crypto.randomUUID()}`;
     let unlisten: (() => void) | null = null;
     let disposed = false;
@@ -173,8 +194,12 @@ export function createDesktopDaemonTransportFactory(
     })();
 
     const transport: DaemonTransport = {
-      // Remote SSH forwards bytes across the network; sockets and pipes stay on this machine.
-      local: target.transportType !== "ssh",
+      // Remote SSH and LAN TCP forward bytes across the network; sockets, pipes,
+      // and loopback TCP (the VS Code bridge's pinned endpoint) stay on this machine.
+      local:
+        target.transportType === "tcp"
+          ? isLoopbackTcpEndpoint(target.endpoint)
+          : target.transportType !== "ssh",
       send: (data) => {
         if (!didEmitOpen) {
           return;

@@ -1250,6 +1250,7 @@ export const ptBR: TranslationResources = {
         openIn: "Abrir workspace em {{target}}",
         openFileIn: "Abrir {{fileName}} em {{target}}",
         failedOpen: "Falha ao abrir workspace",
+        failedOpenFile: "Falha ao abrir arquivo",
       },
       pr: {
         actions: {
@@ -1941,6 +1942,11 @@ export const ptBR: TranslationResources = {
     errorTitle: "Algo deu errado",
     errorDescription:
       "O servidor local falhou ao iniciar. Se isso continuar acontecendo, reporte o problema no GitHub e inclua os logs abaixo.",
+    status: {
+      connecting: "Conectando ao daemon do Paseo…",
+      loadingWorkspaces: "Carregando workspaces…",
+      opening: "Abrindo esta pasta no Paseo…",
+    },
     logs: {
       loading: "Carregando logs do daemon...",
       unavailable: "Nenhum log do daemon disponível.",
@@ -2184,6 +2190,8 @@ export const ptBR: TranslationResources = {
       passwordEnvHint: "Controlada por PASEO_PASSWORD neste host",
     },
     password: {
+      bridgeManaged:
+        "Este host está conectado pelo VS Code, que gerencia sua senha. Use o comando Paseo: Set Daemon Password no VS Code para alterá-la.",
       setTitle: "Definir senha",
       changeTitle: "Alterar senha",
       removeTitle: "Remover senha",
@@ -2307,6 +2315,8 @@ export const ptBR: TranslationResources = {
     passwordRequired: {
       title: "Senha necessária",
       description: "Digite a senha deste host para conectar.",
+      bridgeDescription:
+        "Este host está conectado pelo VS Code, que gerencia sua senha. Use o comando Paseo: Set Daemon Password no VS Code e tente novamente.",
     },
     incorrectPassword: {
       title: "Senha incorreta",

@@ -106,6 +106,10 @@ import {
   useWorkspaceLayoutStoreHydrated,
 } from "@/stores/workspace-layout-store";
 import type { WorkspaceTab, WorkspaceTabTarget } from "@/workspace-tabs/model";
+import {
+  isWorkspaceTabTargetSupported,
+  useWorkspaceSurface,
+} from "@/workspace/surface-capabilities";
 import { useSettings } from "@/hooks/use-settings";
 import { type ActionDeclined, type ActionInvocation, useActionHandler } from "@/actions";
 import { useCreateFlowStore } from "@/stores/create-flow-store";
@@ -219,7 +223,7 @@ import {
 import { useModifiedPanelTabIds } from "@/panels/panel-instance-attributes";
 import { useRegisterAppShellToastChrome } from "@/components/toast-host";
 import { BAR_HEIGHT, supportsDesktopPaneSplits, useIsCompactFormFactor } from "@/constants/layout";
-import { getIsElectron, isNative, isWeb } from "@/constants/platform";
+import { getIsElectron, getIsVscode, isNative, isWeb } from "@/constants/platform";
 import { buildHostRootRoute, buildSettingsHostRoute } from "@/utils/host-routes";
 import { useWorkspaceTerminals } from "@/screens/workspace/terminals/use-workspace-terminals";
 import type { TerminalProfile } from "@getpaseo/protocol/messages";
@@ -238,6 +242,7 @@ import {
 import { RenderProfile } from "@/utils/render-profiler";
 import { useWorkspaceCheckoutStatus } from "@/screens/workspace/use-workspace-checkout-status";
 import { useWorkspacePullRequestDiscovery } from "@/panels/pull-request/discovery";
+import { tryOpenWorkspaceFileInVscode } from "./vscode-file-open";
 
 const NO_SHEETS: readonly SheetTab[] = [];
 const WORKSPACE_FLOATING_PANEL_PORTAL_HOST_PREFIX = "workspace-floating-panels";
@@ -1406,6 +1411,12 @@ function WorkspaceScreenContent({
     workspace: workspaceDescriptor,
     checkoutState: workspaceHeaderCheckoutState,
   });
+  const {
+    config: surfaceConfig,
+    showExplorer: showExplorerSurface,
+    showBrowserLauncher: showCreateBrowserTab,
+    showChangesLauncher,
+  } = useWorkspaceSurface(isGitCheckout);
   const showMobileAgent = usePanelStore((state) => state.showMobileAgent);
 
   const isExplorerSidebarShowing = useIsExplorerSidebarOpen({
@@ -1492,11 +1503,12 @@ function WorkspaceScreenContent({
   );
   const reconcileWorkspaceTabs = useWorkspaceLayoutStore((state) => state.reconcileTabs);
   const handleToggleExplorerSidebar = useCallback(() => {
+    if (!showExplorerSurface) return;
     toggleExplorerSidebar({
       isCompact: isMobile,
       workspaceKey,
     });
-  }, [isMobile, workspaceKey]);
+  }, [isMobile, showExplorerSurface, workspaceKey]);
   const _pinnedAgentIds = useWorkspaceLayoutStore(
     (state) => state.pinnedAgentIdsByWorkspace[workspaceKey] ?? EMPTY_PINNED_AGENT_IDS,
   );
@@ -1819,6 +1831,17 @@ function WorkspaceScreenContent({
     if (focusPaneBeforeOpen && paneId) {
       commands.panes.focus(paneId);
     }
+    if (
+      tryOpenWorkspaceFileInVscode({
+        isVscode: getIsVscode(),
+        location: request.location,
+        workspaceDirectory,
+        failedOpenFileMessage: t("workspace.git.openInEditor.failedOpenFile"),
+        onError: (message) => toast.error(message),
+      })
+    ) {
+      return;
+    }
     if (request.disposition === "side") {
       const location = normalizeWorkspaceFileLocation(request.location);
       if (!location) return;
@@ -2095,6 +2118,7 @@ function WorkspaceScreenContent({
       if (!panel) return DECLINED;
 
       const target = resolveCommandCenterPanelTarget(panel.target);
+      if (!isWorkspaceTabTargetSupported(target, surfaceConfig)) return;
       if (panel.placement === "supporting") {
         if (panel.target === "files" || panel.target === "changes") {
           openExplorerSidebarView({
@@ -2129,7 +2153,14 @@ function WorkspaceScreenContent({
       );
       return;
     },
-    [commands, focusedPaneTabState.pane?.id, isMobile, workspaceKey, pullRequestOpenLocation],
+    [
+      commands,
+      focusedPaneTabState.pane?.id,
+      isMobile,
+      surfaceConfig,
+      workspaceKey,
+      pullRequestOpenLocation,
+    ],
   );
 
   const handleWorkspaceCurrentTabMetadataAction = useCallback(
@@ -2278,10 +2309,10 @@ function WorkspaceScreenContent({
           handleCreateDraftTab({ paneId });
           return;
         case "paseo/workspace.tab.target.browser":
-          handleCreateBrowserTab({ paneId });
+          if (surfaceConfig.showBrowser) handleCreateBrowserTab({ paneId });
           return;
         case "paseo/workspace.tab.target.changes":
-          if (isGitCheckout) {
+          if (surfaceConfig.showGitChanges && isGitCheckout) {
             openExplorerSidebarView({
               isCompact: isMobile,
               workspaceKey,
@@ -2290,11 +2321,13 @@ function WorkspaceScreenContent({
           }
           return;
         case "paseo/workspace.tab.target.files":
-          openExplorerSidebarView({
-            isCompact: isMobile,
-            workspaceKey,
-            view: "files",
-          });
+          if (surfaceConfig.showFileExplorer) {
+            openExplorerSidebarView({
+              isCompact: isMobile,
+              workspaceKey,
+              view: "files",
+            });
+          }
           return;
         default:
           return DECLINED;
@@ -2306,6 +2339,7 @@ function WorkspaceScreenContent({
       handleCreateDraftTab,
       isGitCheckout,
       isMobile,
+      surfaceConfig,
       workspaceKey,
     ],
   );
@@ -2319,6 +2353,7 @@ function WorkspaceScreenContent({
       if (invocation.actionId !== "paseo/sidebar.toggle.both") {
         return DECLINED;
       }
+      if (!showExplorerSurface) return;
       // This screen owns the layout key and the checkout, so it is the only
       // place that can read "is the explorer open" correctly.
       const panel = usePanelStore.getState();
@@ -2334,7 +2369,7 @@ function WorkspaceScreenContent({
       });
       return;
     },
-    [handleToggleExplorerSidebar, isMobile, workspaceKey],
+    [handleToggleExplorerSidebar, isMobile, showExplorerSurface, workspaceKey],
   );
 
   const handleWorkspacePaneAction = useCallback(
@@ -2718,13 +2753,27 @@ function WorkspaceScreenContent({
 
   const containerStyle = useMemo(() => [styles.container, styles.containerWorkspaceBackground], []);
 
-  const explorerControls = useWorkspaceExplorerControls({
+  const rawExplorerControls = useWorkspaceExplorerControls({
     hasWorkspace: !!workspaceDirectory,
     compact: isMobile,
     focusMode: desktopFocusModeEnabled,
     expanded: isExplorerSidebarShowing,
     onToggle: handleToggleExplorerSidebar,
   });
+  const explorerControls = useMemo(
+    () =>
+      showExplorerSurface
+        ? rawExplorerControls
+        : {
+            ...rawExplorerControls,
+            inDesktopTitlebar: false,
+            headerAction: null,
+            compactAction: null,
+            dockAction: null,
+            titlebarAction: null,
+          },
+    [rawExplorerControls, showExplorerSurface],
+  );
   const headerRight = useMemo(
     () => (
       <View
@@ -2787,10 +2836,9 @@ function WorkspaceScreenContent({
     () => createTerminalMutation.isPending || pendingTerminalCreateInput !== null,
     [createTerminalMutation.isPending, pendingTerminalCreateInput],
   );
-  const showCreateBrowserTab = getIsElectron();
   const newTabLauncher = useMemo<NewTabLauncher>(
     () => ({
-      showChanges: isGitCheckout,
+      showChanges: showChangesLauncher,
       showPullRequest: hasPullRequest,
       showBrowser: showCreateBrowserTab,
       terminalDisabled: createTerminalDisabled,
@@ -2799,7 +2847,7 @@ function WorkspaceScreenContent({
     [
       createTerminalDisabled,
       hasPullRequest,
-      isGitCheckout,
+      showChangesLauncher,
       launchWorkspaceTab,
       showCreateBrowserTab,
     ],
