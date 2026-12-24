@@ -20,6 +20,8 @@ export interface TransportEventPayload {
   code?: number | null;
   reason?: string | null;
   error?: string | null;
+  /** Whether a server_info frame was seen; distinguishes eviction from refusal on 4401. */
+  admitted?: boolean;
 }
 
 export interface WebSocketLike {
@@ -45,6 +47,8 @@ interface Session {
   ws: WebSocketLike;
   password: string | null;
   helloHandled: boolean;
+  admitted: boolean;
+  preOpenErrorMessage: string | null;
   state: "opening" | "open" | "closing" | "closed";
 }
 
@@ -52,12 +56,25 @@ export interface DaemonTransportOptions {
   emitEvent: (payload: TransportEventPayload) => void;
   webSocketFactory?: WebSocketFactory;
   openAuthGraceMs?: number;
+  /** Bounds a hung upgrade (TCP accepts, daemon never answers) before ws open. */
+  openTimeoutMs?: number;
 }
+
+const DEFAULT_OPEN_TIMEOUT_MS = 5000;
 
 export class DaemonTransportAuthError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "DaemonTransportAuthError";
+  }
+}
+
+/** Transient startup failure (daemon still starting / refusing upgrades): safe to retry. */
+export class DaemonTransportUnavailableError extends Error {
+  readonly retryable = true;
+  constructor(message: string) {
+    super(message);
+    this.name = "DaemonTransportUnavailableError";
   }
 }
 
@@ -185,39 +202,45 @@ export interface VerifyDaemonHelloAuthInput {
   timeoutMs?: number;
 }
 
-export async function verifyDaemonHelloAuth(input: VerifyDaemonHelloAuthInput): Promise<boolean> {
-  let resolveOutcome: (authenticated: boolean) => void = () => {};
-  const outcome = new Promise<boolean>((resolve) => {
+export async function probeDaemonHelloAuth(
+  input: VerifyDaemonHelloAuthInput,
+): Promise<"valid" | "invalid" | "unavailable"> {
+  let resolveOutcome: (outcome: "valid" | "invalid" | "unavailable") => void = () => {};
+  const outcome = new Promise<"valid" | "invalid" | "unavailable">((resolve) => {
     resolveOutcome = resolve;
   });
   let settled = false;
-  const finish = (authenticated: boolean): void => {
+  const finish = (value: "valid" | "invalid" | "unavailable"): void => {
     if (settled) {
       return;
     }
     settled = true;
     clearTimeout(timer);
-    resolveOutcome(authenticated);
+    resolveOutcome(value);
   };
-  const timer = setTimeout(() => finish(false), input.timeoutMs ?? PASSWORD_PROBE_TIMEOUT_MS);
+  const timer = setTimeout(
+    () => finish("unavailable"),
+    input.timeoutMs ?? PASSWORD_PROBE_TIMEOUT_MS,
+  );
   const probeId = randomUUID();
   const sessionId = `${PASSWORD_PROBE_SESSION_ID}-${probeId}`;
   const transport = new DaemonTransport({
     openAuthGraceMs: 0,
+    openTimeoutMs: input.timeoutMs ?? PASSWORD_PROBE_TIMEOUT_MS,
     emitEvent: (event) => {
       if (event.kind === "error" || event.kind === "close") {
-        finish(false);
+        finish("invalid");
         return;
       }
       if (event.kind !== "message" || typeof event.text !== "string") {
         return;
       }
       if (isServerInfoFrame(event.text)) {
-        finish(true);
+        finish("valid");
         return;
       }
       if (isHelloRejectedFrame(event.text)) {
-        finish(false);
+        finish("invalid");
       }
     },
     ...(input.webSocketFactory ? { webSocketFactory: input.webSocketFactory } : {}),
@@ -238,8 +261,8 @@ export async function verifyDaemonHelloAuth(input: VerifyDaemonHelloAuthInput): 
         protocolVersion: 1,
       }),
     });
-  } catch {
-    finish(false);
+  } catch (error) {
+    finish(error instanceof DaemonTransportUnavailableError ? "unavailable" : "invalid");
   }
 
   try {
@@ -248,6 +271,10 @@ export async function verifyDaemonHelloAuth(input: VerifyDaemonHelloAuthInput): 
     clearTimeout(timer);
     transport.closeAll();
   }
+}
+
+export async function verifyDaemonHelloAuth(input: VerifyDaemonHelloAuthInput): Promise<boolean> {
+  return (await probeDaemonHelloAuth(input)) === "valid";
 }
 
 export function parseOpenTcpTransportSessionInput(
@@ -296,11 +323,13 @@ export class DaemonTransport {
   private readonly emitEvent: (payload: TransportEventPayload) => void;
   private readonly webSocketFactory: WebSocketFactory;
   private readonly openAuthGraceMs: number;
+  private readonly openTimeoutMs: number;
 
   constructor(options: DaemonTransportOptions) {
     this.emitEvent = options.emitEvent;
     this.webSocketFactory = options.webSocketFactory ?? createWebSocket;
     this.openAuthGraceMs = options.openAuthGraceMs ?? 50;
+    this.openTimeoutMs = options.openTimeoutMs ?? DEFAULT_OPEN_TIMEOUT_MS;
   }
 
   openLocalTransportSession(input: {
@@ -333,12 +362,15 @@ export class DaemonTransport {
         ws,
         password: input.password,
         helloHandled: false,
+        admitted: false,
+        preOpenErrorMessage: null,
         state: "opening",
       };
       this.sessions.set(sessionId, session);
 
       let openSettled = false;
       let openTimer: ReturnType<typeof setTimeout> | null = null;
+      let upgradeTimer: ReturnType<typeof setTimeout> | null = null;
       const pendingMessages: TransportEventPayload[] = [];
 
       const emitOrBuffer = (payload: TransportEventPayload): void => {
@@ -358,6 +390,10 @@ export class DaemonTransport {
           clearTimeout(openTimer);
           openTimer = null;
         }
+        if (upgradeTimer) {
+          clearTimeout(upgradeTimer);
+          upgradeTimer = null;
+        }
         pendingMessages.length = 0;
         session.state = "closed";
         this.sessions.delete(sessionId);
@@ -369,6 +405,10 @@ export class DaemonTransport {
           return;
         }
         openSettled = true;
+        if (upgradeTimer) {
+          clearTimeout(upgradeTimer);
+          upgradeTimer = null;
+        }
         resolve();
         this.emitEvent({ sessionId, kind: "open" });
         for (const message of pendingMessages) {
@@ -377,12 +417,35 @@ export class DaemonTransport {
         pendingMessages.length = 0;
       };
 
+      upgradeTimer = setTimeout(() => {
+        if (openSettled || session.state !== "opening") {
+          return;
+        }
+        try {
+          ws.terminate();
+        } catch {
+          // The socket is being discarded either way.
+        }
+        finalizeOpenFailure(
+          new DaemonTransportUnavailableError(
+            "Timed out waiting for the Paseo daemon to accept the connection.",
+          ),
+        );
+      }, this.openTimeoutMs);
+
       ws.onOpen(() => {
         session.state = "open";
+        if (upgradeTimer) {
+          clearTimeout(upgradeTimer);
+          upgradeTimer = null;
+        }
         openTimer = setTimeout(finalizeOpenSuccess, this.openAuthGraceMs);
       });
 
       ws.onMessage((data: RawData, isBinary: boolean) => {
+        if (!isBinary && !session.admitted && isServerInfoFrame(data.toString())) {
+          session.admitted = true;
+        }
         if (isBinary) {
           emitOrBuffer({
             sessionId,
@@ -401,10 +464,21 @@ export class DaemonTransport {
         this.sessions.delete(sessionId);
 
         if (!openSettled) {
-          const error =
-            code === WS_CLOSE_DAEMON_AUTH_FAILED
-              ? new DaemonTransportAuthError(reasonText || "Paseo daemon password required.")
-              : new Error("TCP daemon transport closed before the session became ready.");
+          const preOpenMessage = session.preOpenErrorMessage ?? "";
+          const startupUnavailable =
+            code === 1013 ||
+            /\b503\b/u.test(preOpenMessage) ||
+            /ECONNREFUSED/u.test(preOpenMessage);
+          let error: Error;
+          if (code === WS_CLOSE_DAEMON_AUTH_FAILED) {
+            error = new DaemonTransportAuthError(reasonText || "Paseo daemon password required.");
+          } else if (startupUnavailable) {
+            error = new DaemonTransportUnavailableError(
+              "Paseo daemon is still starting. Retry in a moment.",
+            );
+          } else {
+            error = new Error("TCP daemon transport closed before the session became ready.");
+          }
           finalizeOpenFailure(error);
           return;
         }
@@ -415,6 +489,7 @@ export class DaemonTransport {
             kind: "error",
             error: reasonText || "Paseo daemon password required.",
             code,
+            admitted: session.admitted,
           });
         }
 
@@ -425,8 +500,13 @@ export class DaemonTransport {
 
       ws.onError((error: Error) => {
         if (!openSettled) {
+          session.preOpenErrorMessage = error.message;
           finalizeOpenFailure(
-            new Error(`Failed to connect to TCP daemon transport: ${error.message}`),
+            /\b503\b|ECONNREFUSED/u.test(error.message)
+              ? new DaemonTransportUnavailableError(
+                  "Paseo daemon is still starting. Retry in a moment.",
+                )
+              : new Error(`Failed to connect to TCP daemon transport: ${error.message}`),
           );
           return;
         }

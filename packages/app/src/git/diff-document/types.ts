@@ -1,11 +1,19 @@
 import type { ParsedDiffFile } from "@getpaseo/protocol/messages";
 import type { InlineReviewActions } from "@/review";
 import type { ReviewableDiffTarget } from "@/utils/diff-layout";
+import type { DiffHorizontalOffsets } from "./horizontal-offsets";
+
+export interface DiffScrollState {
+  verticalOffset: number;
+  horizontalOffsets: DiffHorizontalOffsets;
+}
 
 interface DiffDocumentBaseProps {
   files: ParsedDiffFile[];
   /** Scrollable space kept below the last line so a floating control never traps content. */
   contentInsetBottom?: number;
+  /** Preserves vertical and per-file horizontal scroll offsets across panel unmount/remount cycles. */
+  scrollStateRef?: { current: DiffScrollState };
   displayPreferences: {
     layout: "unified" | "split";
     wrapLines: boolean;
@@ -14,13 +22,20 @@ interface DiffDocumentBaseProps {
   };
 }
 
+export interface WorkingDiffWorkspaceFileDragScope {
+  serverId: string;
+  workspaceId: string;
+  resolvePath: (path: string) => string;
+}
+
 export interface WorkingDiffMode {
   kind: "working";
   reviewActions?: InlineReviewActions;
   onFilePress?: (path: string) => void;
   focusPath?: string;
   focusRequestId?: number;
-  workspaceFileDragScope?: { serverId: string; workspaceId: string };
+  onFocusConsumed?: (requestKey: string) => void;
+  workspaceFileDragScope?: WorkingDiffWorkspaceFileDragScope;
   onOpenFile?: (path: string) => void;
   onOpenToSide?: (path: string) => void;
   onAddToChat?: (path: string) => void;
@@ -112,6 +127,8 @@ export interface DiffCell {
   lineNumber: number | null;
   tokens: DiffTokenRun[];
   fragments: DiffFragment[];
+  /** Monospace columns per visual line until this cell is measured. */
+  estimatedWrapColumns?: number;
   reviewTarget: ReviewableDiffTarget | null;
   sourceIdentity: DiffSourceIdentity;
 }
@@ -185,6 +202,8 @@ export interface BuildDiffDocumentModelInput {
   reviewActions?: InlineReviewActions;
   labels: { binary: string; tooLarge: string };
   materializationWindow?: { top: number; height: number };
+  /** Also measure the anchored row so relayout can restore its exact fragment. */
+  materializationAnchor?: DiffScrollAnchor | null;
   /** A geometry-compatible model whose unchanged file measurements may be reused. */
   reuseFrom?: readonly DiffDocumentModel[];
 }
@@ -204,6 +223,8 @@ export type DiffHit =
       kind: "cell";
       target: ReviewableDiffTarget | null;
       position: DiffCharacterPosition;
+      /** The grapheme under the pointer, which word gestures select from. */
+      graphemeOffset: number;
     };
 
 export interface DiffSelection {

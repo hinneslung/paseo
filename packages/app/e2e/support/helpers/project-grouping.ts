@@ -80,7 +80,7 @@ export async function beginWorkspaceFromProject(page: Page, projectName: string)
 
 export async function selectWorkspaceHost(page: Page, hostName: string): Promise<void> {
   await page.getByRole("button", { name: "Host", exact: true }).click();
-  await page.getByRole("button", { name: hostName, exact: true }).click();
+  await page.getByRole("option", { name: hostName, exact: true }).click();
   await expect(page.getByRole("button", { name: "Host", exact: true })).toContainText(hostName);
 }
 
@@ -133,4 +133,20 @@ export async function expectProjectSettingsName(page: Page, projectName: string)
   await expect(page.getByRole("main").getByText(projectName, { exact: true })).toBeVisible({
     timeout: PROJECT_VISIBILITY_TIMEOUT,
   });
+}
+
+export async function openGroupedProjectWorkspace(
+  page: Page,
+  projectName: string,
+  workspaceName: string,
+): Promise<void> {
+  await projectGroup(page, projectName)
+    .getByRole("button")
+    .filter({ hasText: workspaceName })
+    .click();
+  await expect(page).toHaveURL(/\/workspace\//);
+}
+
+export async function expectWorkspaceHost(page: Page, hostName: string): Promise<void> {
+  await expect(page.getByRole("button", { name: "Host", exact: true })).toContainText(hostName);
 }

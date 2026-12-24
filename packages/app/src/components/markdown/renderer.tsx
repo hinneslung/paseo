@@ -1,790 +1,383 @@
-import React, {
-  useCallback,
-  useEffect,
-  useMemo,
-  useState,
-  type ComponentType,
-  type ReactNode,
-} from "react";
+import { useEffect, memo, useId, useMemo, useRef, useState, type ComponentProps } from "react";
+import { useTranslation } from "react-i18next";
+import { EnrichedMarkdownText, type LinkPressEvent } from "react-native-enriched-markdown";
+import { withUnistyles } from "react-native-unistyles";
 import {
-  Image,
-  Pressable,
-  Text,
-  View,
-  type TextProps,
-  type TextStyle,
-  type ViewStyle,
-} from "react-native";
-import { ChevronDown, ChevronRight } from "lucide-react-native";
-import Markdown, {
-  MarkdownIt,
-  type ASTNode,
-  type RenderRules,
-} from "react-native-markdown-display";
-import { StyleSheet, withUnistyles } from "react-native-unistyles";
-import { HighlightedCodeBlock } from "@/components/highlighted-code-block";
-import { MarkdownFenceBlock } from "@/components/markdown/fence";
-import { MarkdownParagraphView, MarkdownTextSpan } from "@/components/markdown-text";
-import { MarkdownTableCellText } from "@/components/markdown-text-selection";
-import { getMarkdownListMarker, getMarkdownListSpacing } from "@/utils/markdown-list";
-import { markdownNodeContainsType } from "@/utils/markdown-ast";
-import { createMarkdownParser } from "@/utils/markdown-parser";
-import { createCompactMarkdownStyles, createMarkdownStyles } from "@/styles/markdown-styles";
-import type { Theme } from "@/styles/theme";
+  useAssistantFileLinkActions,
+  useAssistantFileLinkEnvironment,
+  type AssistantFileLinkSource,
+} from "@/assistant-file-links";
+import { useStableEvent } from "@/hooks/use-stable-event";
+import { matchCommandLink, useAgentCommandHints, type CommandHints } from "@/agent-commands";
+import { useForgeShorthand } from "@/git/forge-shorthand";
+import { classifyLink } from "@getpaseo/protocol/link-classification";
+import { pluginOverviewUrl } from "@getpaseo/protocol/plugin-overview";
 import { openExternalUrl } from "@/utils/open-external-url";
-import { isNative } from "@/constants/platform";
+import { useOptionalToast } from "@/contexts/toast-context";
+import { AttachmentLightbox, type ImageLightboxSource } from "@/components/attachment-lightbox";
+import type { Theme } from "@/styles/theme";
+import { useIsCompactFormFactor } from "@/constants/layout";
+import { isWeb } from "@/constants/platform";
+import { MARKDOWN_BLOCK_GAP } from "@/styles/density";
+import { MarkdownBlockStack } from "./block-stack";
 import {
-  splitHtmlishMarkdown,
-  type MarkdownDisplayPart,
-  type MarkdownInlineImagePart,
-} from "./html-ish";
-import { resolveInlineImageSize, type InlineImageDimensions } from "./inline-image-size";
+  LinkMenu,
+  useLinkMenuLongPress,
+  type LinkMenuSubject,
+  type LinkMenuWorkspace,
+} from "./link-menu";
+import { WEB_RENDERERS } from "./renderers";
+import { createMarkdownStyles } from "./styles";
+import { PENDING_MARKDOWN_IMAGE, type MarkdownDestinations } from "./source";
 import {
-  getAssistantImageMetadata,
-  setAssistantImageMetadata,
-} from "@/utils/assistant-image-metadata";
-import { groupMarkdownParts, type MarkdownPartGroup } from "./part-groups";
-import { colorMarkdownLinkChildren } from "./link-children";
-import { MarkdownLinkText } from "./link-text";
+  createStreamingMarkdownSplitter,
+  createStreamingMarkdownStabilizer,
+  PENDING_MARKDOWN_LINK,
+} from "./streaming";
+import { MarkdownStreamingContext } from "./streaming-context";
+import {
+  retainEphemeralMarkdownOccurrence,
+  useMarkdownSource,
+  type MarkdownImageContext,
+} from "./images";
+import { useMarkdownOccurrenceContext } from "./occurrence-context";
 
-export type MarkdownStyles = Record<string, TextStyle & ViewStyle & { [key: string]: unknown }>;
+import { MermaidFence, splitMermaidFences } from "./fence/mermaid";
 
-interface MarkdownWithStableRendererProps {
-  children: ReactNode;
-  style: ReturnType<typeof createMarkdownStyles> | ReturnType<typeof createCompactMarkdownStyles>;
-  rules?: RenderRules;
-  markdownit?: ReturnType<typeof MarkdownIt>;
-  onLinkPress?: (url: string) => boolean;
-  allowedImageHandlers?: readonly string[];
-  topLevelMaxExceededItem?: ReactNode;
+export type { MarkdownDestinations };
+export type MarkdownSoftBreaks = "break" | "join";
+
+const ThemedMarkdown = withUnistyles(EnrichedMarkdownText);
+const MD4C_FLAGS = { latexMath: true, hardSoftBreaks: true, admonitions: true };
+const JOINED_SOFT_BREAKS_MD4C_FLAGS = { ...MD4C_FLAGS, hardSoftBreaks: false };
+
+const markdownStyle =
+  ({ compact, muted, blockGap }: { compact: boolean; muted: boolean; blockGap: number }) =>
+  (theme: Theme) =>
+    createMarkdownStyles(theme, {
+      compact,
+      muted,
+      blockGap,
+    });
+const regularCompactLayoutStyle = markdownStyle({
+  compact: false,
+  muted: false,
+  blockGap: MARKDOWN_BLOCK_GAP.compact,
+});
+const regularWideLayoutStyle = markdownStyle({
+  compact: false,
+  muted: false,
+  blockGap: MARKDOWN_BLOCK_GAP.wide,
+});
+const compactCompactLayoutStyle = markdownStyle({
+  compact: true,
+  muted: false,
+  blockGap: MARKDOWN_BLOCK_GAP.compact,
+});
+const compactWideLayoutStyle = markdownStyle({
+  compact: true,
+  muted: false,
+  blockGap: MARKDOWN_BLOCK_GAP.wide,
+});
+const compactMutedCompactLayoutStyle = markdownStyle({
+  compact: true,
+  muted: true,
+  blockGap: MARKDOWN_BLOCK_GAP.compact,
+});
+const compactMutedWideLayoutStyle = markdownStyle({
+  compact: true,
+  muted: true,
+  blockGap: MARKDOWN_BLOCK_GAP.wide,
+});
+
+function pickMarkdownStyle({
+  compact,
+  muted,
+  isCompactLayout,
+}: {
+  compact: boolean;
+  muted: boolean;
+  isCompactLayout: boolean;
+}) {
+  if (!compact) return isCompactLayout ? regularCompactLayoutStyle : regularWideLayoutStyle;
+  if (muted) {
+    return isCompactLayout ? compactMutedCompactLayoutStyle : compactMutedWideLayoutStyle;
+  }
+  return isCompactLayout ? compactCompactLayoutStyle : compactWideLayoutStyle;
 }
 
-const MarkdownWithStableRenderer = Markdown as ComponentType<MarkdownWithStableRendererProps>;
-const ThemedMarkdown = withUnistyles(MarkdownWithStableRenderer);
-
-function markdownStyleMapping(theme: Theme): Partial<MarkdownWithStableRendererProps> {
-  return { style: createMarkdownStyles(theme) };
-}
-
-function compactMarkdownStyleMapping(theme: Theme): Partial<MarkdownWithStableRendererProps> {
-  return { style: createCompactMarkdownStyles(theme) };
-}
-
-// Serves PR comment bodies and the markdown file preview; agent chat passes its
-// own parser. The preview has to show the bytes on disk, so no typographer.
-const defaultMarkdownParser = createMarkdownParser({ linkify: true });
-const EMPTY_TEXT_STYLE: TextStyle = {};
-const MARKDOWN_LIST_ITEM_CONTENT_FLEX: ViewStyle = { flex: 1, flexShrink: 1, minWidth: 0 };
-export interface MarkdownRendererProps {
+export interface MarkdownRendererProps extends MarkdownImageContext {
   text: string;
   compact?: boolean;
-  rules?: RenderRules;
-  markdownit?: ReturnType<typeof MarkdownIt>;
-  onLinkPress?: (url: string) => boolean;
-  allowedImageHandlers?: readonly string[];
-  topLevelMaxExceededItem?: ReactNode;
-  enableHtmlish?: boolean;
+  /** Muted text colour. Compact surfaces only. */
+  muted?: boolean;
+  selectable?: boolean;
+  streaming?: boolean;
+  agentCommands?: boolean;
+  /**
+   * Which link and image destinations are allowed.
+   * - `"host"` (default): host/workspace file links, host images, and web URLs.
+   * - `"https"`: absolute `https://` links and images only; never reads host files or recognizes local paths.
+   */
+  destinations?: MarkdownDestinations;
+  /** Recognize workspace forge references such as `#123` when a forge context is present. Defaults to `true`. */
+  forgeShorthand?: boolean;
+  /** Whether single newlines inside a paragraph break the line (`"break"`, default) or join into one line (`"join"`). */
+  softBreaks?: MarkdownSoftBreaks;
+  /** Stable occurrence identity for workspace image acquisitions across virtualization remounts. */
+  occurrenceKey?: string;
 }
 
-export function MarkdownRenderer({
-  text,
-  compact = false,
-  rules,
-  markdownit = defaultMarkdownParser,
-  onLinkPress,
-  allowedImageHandlers,
-  topLevelMaxExceededItem,
-  enableHtmlish = true,
-}: MarkdownRendererProps) {
-  const markdownRules = useMemo(() => rules ?? createSharedMarkdownRules(), [rules]);
-  const parts = useMemo(
-    () => (enableHtmlish ? splitHtmlishMarkdown(text) : [{ kind: "markdown" as const, text }]),
-    [enableHtmlish, text],
+/** All Markdown surfaces share the same engine and source adaptation. */
+export const MarkdownRenderer = memo(function MarkdownRenderer(props: MarkdownRendererProps) {
+  const [split] = useState(createStreamingMarkdownSplitter);
+  const [stabilizeTail] = useState(() => createStreamingMarkdownStabilizer().stabilize);
+  // Head and tail are one message: an image keeps its acquisition when its block moves into the head.
+  const ownOccurrence = useId();
+  const occurrenceContext = useMarkdownOccurrenceContext();
+  const stableOccurrence = props.occurrenceKey ?? occurrenceContext.occurrenceKey;
+  const isEphemeral = stableOccurrence === undefined || occurrenceContext.ephemeral === true;
+  const imageOccurrence = stableOccurrence ?? ownOccurrence;
+  useEffect(
+    () => (isEphemeral ? retainEphemeralMarkdownOccurrence(imageOccurrence) : undefined),
+    [imageOccurrence, isEphemeral],
   );
-  const rendererProps = useMemo(
-    () => ({
-      compact,
-      rules: markdownRules,
-      markdownit,
-      onLinkPress,
-      allowedImageHandlers,
-      topLevelMaxExceededItem,
-    }),
-    [
-      allowedImageHandlers,
-      compact,
-      markdownRules,
-      markdownit,
-      onLinkPress,
-      topLevelMaxExceededItem,
-    ],
-  );
-
-  return <MarkdownPartList parts={parts} rendererProps={rendererProps} />;
-}
-
-type MarkdownPartRendererProps = Omit<MarkdownRendererProps, "text" | "enableHtmlish"> & {
-  rules: RenderRules;
-};
-
-function MarkdownPartList({
-  parts,
-  rendererProps,
-}: {
-  parts: MarkdownDisplayPart[];
-  rendererProps: MarkdownPartRendererProps;
-}) {
-  const keyedGroups = useMemo(() => keyMarkdownGroups(groupMarkdownParts(parts)), [parts]);
+  const Part = props.agentCommands ? CommandMarkdownPart : MarkdownPart;
+  const { head, tail } = props.streaming ? split(props.text) : { head: [], tail: "" };
+  // Without a head, the whole message is the first part.
+  const parts =
+    head.length === 0
+      ? [{ text: props.text, streaming: props.streaming }]
+      : head.map((text) => ({ text, streaming: false }));
+  const stableTail = head.length === 0 ? "" : stabilizeTail(tail);
+  // The first part stays mounted from the first streamed frame to the completed message, so
+  // completion and every boundary move re-render it instead of replacing it. That needs the same
+  // children shape in every render: the parts, then the tail slot. Sealed head parts keep their
+  // text, so they do not render again. A part is keyed by where it starts in the message, which
+  // never changes while it streams.
+  let partStart = 0;
   return (
-    <>
-      {keyedGroups.map(({ key, group }) =>
-        group.kind === "part" ? (
-          <MarkdownPart key={key} part={group.part} rendererProps={rendererProps} />
-        ) : (
-          <MarkdownImageTextGroup key={key} group={group} rendererProps={rendererProps} />
-        ),
-      )}
-    </>
-  );
-}
-
-function keyMarkdownGroups(
-  groups: MarkdownPartGroup[],
-): { key: string; group: MarkdownPartGroup }[] {
-  return groups.map((group, index) => ({ key: `${group.kind}:${index}`, group }));
-}
-
-function MarkdownPart({
-  part,
-  rendererProps,
-}: {
-  part: MarkdownDisplayPart;
-  rendererProps: MarkdownPartRendererProps;
-}) {
-  if (part.kind === "details") {
-    return <MarkdownDetails part={part} rendererProps={rendererProps} />;
-  }
-
-  if (part.kind === "inlineImage") {
-    return <MarkdownInlineImage part={part} onLinkPress={rendererProps.onLinkPress} />;
-  }
-
-  if (part.text.length === 0) {
-    return null;
-  }
-
-  return <MarkdownFragment text={part.text} {...rendererProps} />;
-}
-
-function MarkdownFragment({
-  text,
-  compact,
-  rules,
-  markdownit,
-  onLinkPress,
-  allowedImageHandlers,
-  topLevelMaxExceededItem,
-}: MarkdownRendererProps & { rules: RenderRules }) {
-  const uniProps = compact ? compactMarkdownStyleMapping : markdownStyleMapping;
-  return (
-    <ThemedMarkdown
-      uniProps={uniProps}
-      rules={rules}
-      markdownit={markdownit}
-      onLinkPress={onLinkPress}
-      allowedImageHandlers={allowedImageHandlers}
-      topLevelMaxExceededItem={topLevelMaxExceededItem}
-    >
-      {text}
-    </ThemedMarkdown>
-  );
-}
-
-function useNaturalImageDimensions(part: MarkdownInlineImagePart): {
-  natural: InlineImageDimensions | null;
-  failed: boolean;
-  setFailed: (failed: boolean) => void;
-} {
-  const cached = useMemo(() => getAssistantImageMetadata({ source: part.src }), [part.src]);
-  const [resolved, setResolved] = useState<{
-    source: string;
-    dimensions: InlineImageDimensions;
-  } | null>(null);
-  const natural = resolved?.source === part.src ? resolved.dimensions : cached;
-  const [failed, setFailed] = useState(false);
-
-  useEffect(() => {
-    if ((part.width && part.height) || cached) {
-      return;
-    }
-
-    let cancelled = false;
-    Image.getSize(
-      part.src,
-      (width, height) => {
-        setAssistantImageMetadata({ source: part.src }, { width, height });
-        if (!cancelled) {
-          setResolved({ source: part.src, dimensions: { width, height } });
-        }
-      },
-      () => {
-        if (!cancelled) {
-          setFailed(true);
-        }
-      },
-    );
-
-    return () => {
-      cancelled = true;
-    };
-  }, [cached, part.height, part.src, part.width]);
-
-  return { natural, failed, setFailed };
-}
-
-function MarkdownInlineImage({
-  part,
-  onLinkPress,
-}: {
-  part: Extract<MarkdownDisplayPart, { kind: "inlineImage" }>;
-  onLinkPress?: (url: string) => boolean;
-}) {
-  const { natural: naturalDimensions } = useNaturalImageDimensions(part);
-  const explicitDimensions = useMemo(
-    () => ({ width: part.width, height: part.height }),
-    [part.height, part.width],
-  );
-  const handlePress = useCallback(() => {
-    if (!part.href) return;
-    if (onLinkPress?.(part.href) === false) return;
-    void openExternalUrl(part.href);
-  }, [onLinkPress, part.href]);
-  const source = useMemo(() => ({ uri: part.src }), [part.src]);
-  const imageSize = useMemo(
-    () => resolveInlineImageSize({ explicit: explicitDimensions, natural: naturalDimensions }),
-    [explicitDimensions, naturalDimensions],
-  );
-  const imageStyle = useMemo(() => [detailsStyles.inlineImage, imageSize], [imageSize]);
-
-  const image = (
-    <Image
-      source={source}
-      style={imageStyle}
-      resizeMode="contain"
-      accessibilityLabel={part.alt || undefined}
-    />
-  );
-
-  if (!part.href) {
-    return <View style={detailsStyles.inlineImageWrap}>{image}</View>;
-  }
-
-  return (
-    <Pressable style={detailsStyles.inlineImageWrap} onPress={handlePress} accessibilityRole="link">
-      {image}
-    </Pressable>
-  );
-}
-
-const FLOW_IMAGE_MAX_HEIGHT = 18;
-
-function MarkdownFlowImage({
-  part,
-  onLinkPress,
-}: {
-  part: MarkdownInlineImagePart;
-  onLinkPress?: (url: string) => boolean;
-}) {
-  const { natural, failed, setFailed } = useNaturalImageDimensions(part);
-  const handlePress = useCallback(() => {
-    if (!part.href) return;
-    if (onLinkPress?.(part.href) === false) return;
-    void openExternalUrl(part.href);
-  }, [onLinkPress, part.href]);
-  const handleError = useCallback(() => setFailed(true), [setFailed]);
-  const source = useMemo(() => ({ uri: part.src }), [part.src]);
-  const imageSize = useMemo(() => {
-    const size = resolveInlineImageSize({
-      explicit: { width: part.width, height: part.height },
-      natural,
-    });
-    const scale = Math.min(1, FLOW_IMAGE_MAX_HEIGHT / size.height);
-    return { width: Math.round(size.width * scale), height: Math.round(size.height * scale) };
-  }, [natural, part.height, part.width]);
-  const imageStyle = useMemo(() => [detailsStyles.flowImage, imageSize], [imageSize]);
-
-  if (failed) {
-    if (!part.alt) {
-      return null;
-    }
-    return (
-      <View style={detailsStyles.flowImageFallback}>
-        <Text style={detailsStyles.flowImageFallbackText}>{part.alt}</Text>
-      </View>
-    );
-  }
-
-  const image = (
-    <Image
-      source={source}
-      style={imageStyle}
-      resizeMode="contain"
-      accessibilityLabel={part.alt || undefined}
-      onError={handleError}
-    />
-  );
-
-  if (!part.href) {
-    return image;
-  }
-
-  return (
-    <Pressable onPress={handlePress} accessibilityRole="link">
-      {image}
-    </Pressable>
-  );
-}
-
-function MarkdownImageTextGroup({
-  group,
-  rendererProps,
-}: {
-  group: Extract<MarkdownPartGroup, { kind: "imageText" }>;
-  rendererProps: MarkdownPartRendererProps;
-}) {
-  return (
-    <>
-      <View style={detailsStyles.imageTextRow}>
-        {group.images.map((image) => (
-          <MarkdownFlowImage key={image.src} part={image} onLinkPress={rendererProps.onLinkPress} />
-        ))}
-        <View style={detailsStyles.imageTextRowContent}>
-          <MarkdownFragment text={group.lead} {...rendererProps} />
-        </View>
-      </View>
-      {group.rest ? <MarkdownFragment text={group.rest} {...rendererProps} /> : null}
-    </>
-  );
-}
-
-function MarkdownDetails({
-  part,
-  rendererProps,
-}: {
-  part: Extract<MarkdownDisplayPart, { kind: "details" }>;
-  rendererProps: MarkdownPartRendererProps;
-}) {
-  const [open, setOpen] = useState(false);
-  const toggle = useCallback(() => setOpen((current) => !current), []);
-  const bodyParts = useMemo(
-    () => part.bodyParts ?? [{ kind: "markdown" as const, text: part.body }],
-    [part.body, part.bodyParts],
-  );
-  return (
-    <View style={detailsStyles.container}>
-      <Pressable style={detailsStyles.summaryRow} onPress={toggle} accessibilityRole="button">
-        {open ? (
-          <ChevronDown size={14} color={detailsStyles.summaryIcon.color} />
-        ) : (
-          <ChevronRight size={14} color={detailsStyles.summaryIcon.color} />
-        )}
-        <Text style={detailsStyles.summaryText}>{part.summary}</Text>
-      </Pressable>
-      {open ? (
-        <View style={detailsStyles.body}>
-          <MarkdownPartList parts={bodyParts} rendererProps={rendererProps} />
-        </View>
+    <MarkdownBlockStack>
+      {parts.map((part) => {
+        const start = partStart;
+        partStart += part.text.length;
+        return (
+          <Part
+            key={start}
+            {...props}
+            text={part.text}
+            streaming={part.streaming}
+            imageOccurrence={imageOccurrence}
+            ephemeralOccurrence={isEphemeral}
+          />
+        );
+      })}
+      {stableTail.trim().length > 0 ? (
+        <Part
+          key="tail"
+          {...props}
+          text={stableTail}
+          streaming
+          preStabilized
+          imageOccurrence={imageOccurrence}
+          ephemeralOccurrence={isEphemeral}
+        />
       ) : null}
-    </View>
+    </MarkdownBlockStack>
   );
+});
+
+interface MarkdownPartProps extends MarkdownRendererProps {
+  preStabilized?: boolean;
+  /** Identity of the message's image acquisitions, shared by its parts. */
+  imageOccurrence: string;
+  ephemeralOccurrence?: boolean;
 }
 
-interface MarkdownInheritedTextProps {
-  inheritedStyles: TextStyle;
-  textStyle: TextStyle;
-  style?: TextStyle;
-  monoSurface?: boolean;
-  onPress?: TextProps["onPress"];
-  accessibilityRole?: TextProps["accessibilityRole"];
-  children: ReactNode;
+const CommandMarkdownPart = memo(function CommandMarkdownPart(props: MarkdownPartProps) {
+  const commandHints = useAgentCommandHints();
+  return <MarkdownPart {...props} commandHints={commandHints} />;
+});
+
+type ReadMarkdownLink =
+  | { kind: "web"; url: string }
+  | { kind: "command"; command: string }
+  | { kind: "source"; source: AssistantFileLinkSource }
+  | { kind: "inert" };
+
+/** The text view, with the long press its menu needs on native. */
+function MarkdownText(props: ComponentProps<typeof ThemedMarkdown> & { markdown: string }) {
+  const longPress = useLinkMenuLongPress(props.markdown);
+  return <ThemedMarkdown {...props} {...longPress} />;
 }
 
-export function MarkdownInheritedText({
-  inheritedStyles,
-  textStyle,
-  style: overrideStyle,
-  monoSurface,
-  onPress,
-  accessibilityRole,
-  children,
-}: MarkdownInheritedTextProps) {
-  const style = useMemo(
-    () => [inheritedStyles, textStyle, overrideStyle],
-    [inheritedStyles, textStyle, overrideStyle],
-  );
-  return (
-    <MarkdownTextSpan
-      monoSurface={monoSurface}
-      onPress={onPress}
-      accessibilityRole={accessibilityRole}
-      style={style}
-    >
-      {children}
-    </MarkdownTextSpan>
-  );
-}
-
-interface MarkdownListItemContentProps {
-  contentStyle: ViewStyle;
-  children: ReactNode;
-}
-
-function MarkdownListItemContent({ contentStyle, children }: MarkdownListItemContentProps) {
-  const style = useMemo(() => [contentStyle, MARKDOWN_LIST_ITEM_CONTENT_FLEX], [contentStyle]);
-  return <View style={style}>{children}</View>;
-}
-
-interface MarkdownListViewProps {
-  baseStyle: ViewStyle;
-  spacing: { marginTop: number; marginBottom: number };
-  children: ReactNode;
-}
-
-function MarkdownListView({ baseStyle, spacing, children }: MarkdownListViewProps) {
-  const style = useMemo(() => [baseStyle, spacing], [baseStyle, spacing]);
-  return <View style={style}>{children}</View>;
-}
-
-interface SharedMarkdownLinkProps {
-  href: string;
-  inheritedStyles: TextStyle;
-  linkStyle: TextStyle;
-  onLinkPress?: (url: string) => boolean;
-  children: ReactNode;
-}
-
-function SharedMarkdownLink({
-  href,
-  inheritedStyles,
-  linkStyle,
-  onLinkPress,
-  children,
-}: SharedMarkdownLinkProps) {
-  const handlePress = useCallback(() => {
-    if (!href) return;
-    if (onLinkPress?.(href) === false) return;
-    void openExternalUrl(href);
-  }, [href, onLinkPress]);
-  const style = useMemo(() => [inheritedStyles, linkStyle], [inheritedStyles, linkStyle]);
-
-  if (!isNative) {
-    return (
-      <MarkdownLinkText style={style} onPress={handlePress}>
-        {children}
-      </MarkdownLinkText>
-    );
-  }
-
-  return (
-    <MarkdownInheritedText
-      inheritedStyles={inheritedStyles}
-      textStyle={linkStyle}
-      accessibilityRole="link"
-      onPress={handlePress}
-    >
-      {children}
-    </MarkdownInheritedText>
-  );
-}
-
-function getMarkdownLinkHref(node: ASTNode): string {
-  const href = node.attributes?.href;
-  return typeof href === "string" ? href : "";
-}
-
-export function createSharedMarkdownRules(): RenderRules {
+function resolveHostImageContext(
+  destinations: MarkdownDestinations,
+  imageContext: MarkdownImageContext,
+  environment: ReturnType<typeof useAssistantFileLinkEnvironment>,
+): MarkdownImageContext {
+  if (destinations === "https") return {};
+  const environmentMatchesHost =
+    !imageContext.serverId || imageContext.serverId === environment.serverId;
+  const client =
+    imageContext.client ??
+    (environmentMatchesHost && environment.client?.readFileConditional
+      ? {
+          readFileConditional: environment.client.readFileConditional.bind(environment.client),
+        }
+      : undefined);
   return {
-    text: (
-      node: ASTNode,
-      _children: ReactNode[],
-      _parent: ASTNode[],
-      styles: MarkdownStyles,
-      inheritedStyles: TextStyle = {},
-    ) => (
-      <MarkdownInheritedText
-        key={node.key}
-        inheritedStyles={inheritedStyles}
-        textStyle={styles.text}
-      >
-        {node.content}
-      </MarkdownInheritedText>
-    ),
-    textgroup: (
-      node: ASTNode,
-      children: ReactNode[],
-      _parent: ASTNode[],
-      styles: MarkdownStyles,
-      inheritedStyles: TextStyle = {},
-    ) => (
-      <MarkdownInheritedText
-        key={node.key}
-        inheritedStyles={inheritedStyles}
-        textStyle={styles.textgroup}
-      >
-        {children}
-      </MarkdownInheritedText>
-    ),
-    strong: (
-      node: ASTNode,
-      children: ReactNode[],
-      _parent: ASTNode[],
-      styles: MarkdownStyles,
-      inheritedStyles: TextStyle = {},
-    ) => (
-      <MarkdownInheritedText
-        key={node.key}
-        inheritedStyles={inheritedStyles}
-        textStyle={styles.strong}
-      >
-        {children}
-      </MarkdownInheritedText>
-    ),
-    em: (
-      node: ASTNode,
-      children: ReactNode[],
-      _parent: ASTNode[],
-      styles: MarkdownStyles,
-      inheritedStyles: TextStyle = {},
-    ) => (
-      <MarkdownInheritedText key={node.key} inheritedStyles={inheritedStyles} textStyle={styles.em}>
-        {children}
-      </MarkdownInheritedText>
-    ),
-    s: (
-      node: ASTNode,
-      children: ReactNode[],
-      _parent: ASTNode[],
-      styles: MarkdownStyles,
-      inheritedStyles: TextStyle = {},
-    ) => (
-      <MarkdownInheritedText key={node.key} inheritedStyles={inheritedStyles} textStyle={styles.s}>
-        {children}
-      </MarkdownInheritedText>
-    ),
-    hardbreak: (
-      node: ASTNode,
-      _children: ReactNode[],
-      _parent: ASTNode[],
-      styles: MarkdownStyles,
-    ) => (
-      <MarkdownTextSpan key={node.key} style={styles.hardbreak}>
-        {"\n"}
-      </MarkdownTextSpan>
-    ),
-    softbreak: (
-      node: ASTNode,
-      _children: ReactNode[],
-      _parent: ASTNode[],
-      styles: MarkdownStyles,
-    ) => (
-      <MarkdownTextSpan key={node.key} style={styles.softbreak}>
-        {"\n"}
-      </MarkdownTextSpan>
-    ),
-    code_block: (
-      node: ASTNode,
-      _children: ReactNode[],
-      _parent: ASTNode[],
-      styles: MarkdownStyles,
-      inheritedStyles: TextStyle = {},
-    ) => (
-      <HighlightedCodeBlock
-        key={node.key}
-        code={node.content}
-        language={null}
-        inheritedStyles={inheritedStyles}
-        textStyle={styles.code_block}
-      />
-    ),
-    fence: (
-      node: ASTNode,
-      _children: ReactNode[],
-      _parent: ASTNode[],
-      styles: MarkdownStyles,
-      inheritedStyles: TextStyle = {},
-    ) => (
-      <MarkdownFenceBlock
-        key={node.key}
-        code={node.content}
-        info={node.sourceInfo}
-        phase="complete"
-        inheritedStyles={inheritedStyles}
-        textStyle={styles.fence}
-      />
-    ),
-    code_inline: (
-      node: ASTNode,
-      _children: ReactNode[],
-      _parent: ASTNode[],
-      styles: MarkdownStyles,
-      inheritedStyles: TextStyle = {},
-    ) => (
-      <MarkdownInheritedText
-        key={node.key}
-        inheritedStyles={inheritedStyles}
-        textStyle={styles.code_inline}
-        monoSurface
-      >
-        {node.content ?? ""}
-      </MarkdownInheritedText>
-    ),
-    bullet_list: (
-      node: ASTNode,
-      children: ReactNode[],
-      parent: ASTNode[],
-      styles: MarkdownStyles,
-    ) => (
-      <MarkdownListView
-        key={node.key}
-        baseStyle={styles.bullet_list}
-        spacing={getMarkdownListSpacing(node, parent)}
-      >
-        {children}
-      </MarkdownListView>
-    ),
-    ordered_list: (
-      node: ASTNode,
-      children: ReactNode[],
-      parent: ASTNode[],
-      styles: MarkdownStyles,
-    ) => (
-      <MarkdownListView
-        key={node.key}
-        baseStyle={styles.ordered_list}
-        spacing={getMarkdownListSpacing(node, parent)}
-      >
-        {children}
-      </MarkdownListView>
-    ),
-    list_item: (
-      node: ASTNode,
-      children: ReactNode[],
-      parent: ASTNode[],
-      styles: MarkdownStyles,
-    ) => {
-      const { isOrdered, marker } = getMarkdownListMarker(node, parent);
-      const iconStyle = isOrdered ? styles.ordered_list_icon : styles.bullet_list_icon;
-      const contentStyle = isOrdered ? styles.ordered_list_content : styles.bullet_list_content;
-
-      return (
-        <View key={node.key} style={styles.list_item}>
-          <Text style={iconStyle}>{marker}</Text>
-          <MarkdownListItemContent contentStyle={contentStyle}>{children}</MarkdownListItemContent>
-        </View>
-      );
-    },
-    th: (node: ASTNode, children: ReactNode[], _parent: ASTNode[], styles: MarkdownStyles) => (
-      <MarkdownTableCellText key={node.key}>
-        <View style={styles._VIEW_SAFE_th}>{children}</View>
-      </MarkdownTableCellText>
-    ),
-    td: (node: ASTNode, children: ReactNode[], _parent: ASTNode[], styles: MarkdownStyles) => (
-      <MarkdownTableCellText key={node.key}>
-        <View style={styles._VIEW_SAFE_td}>{children}</View>
-      </MarkdownTableCellText>
-    ),
-    paragraph: (
-      node: ASTNode,
-      children: ReactNode[],
-      _parent: ASTNode[],
-      styles: MarkdownStyles,
-    ) => (
-      <MarkdownParagraphView
-        key={node.key}
-        paragraphStyle={styles.paragraph}
-        containsImage={markdownNodeContainsType(node, "image")}
-      >
-        {children}
-      </MarkdownParagraphView>
-    ),
-    link: (
-      node: ASTNode,
-      children: ReactNode[],
-      _parent: ASTNode[],
-      styles: MarkdownStyles,
-      onLinkPress?: (url: string) => boolean,
-    ) => (
-      <SharedMarkdownLink
-        key={node.key}
-        href={getMarkdownLinkHref(node)}
-        inheritedStyles={EMPTY_TEXT_STYLE}
-        linkStyle={styles.link}
-        onLinkPress={onLinkPress}
-      >
-        {colorMarkdownLinkChildren(children, styles.link.color)}
-      </SharedMarkdownLink>
-    ),
+    workspaceRoot: environmentMatchesHost ? environment.workspaceRoot : undefined,
+    serverId: environment.serverId,
+    ...imageContext,
+    client,
   };
 }
 
-const detailsStyles = StyleSheet.create((theme) => ({
-  container: {
-    borderWidth: 1,
-    borderColor: theme.colors.border,
-    borderRadius: theme.borderRadius.md,
-    marginBottom: theme.spacing[2],
-    overflow: "hidden",
-  },
-  summaryRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: theme.spacing[1],
-    paddingHorizontal: theme.spacing[2],
-    paddingVertical: theme.spacing[2],
-    backgroundColor: theme.colors.surface2,
-  },
-  summaryIcon: {
-    color: theme.colors.foregroundMuted,
-  },
-  summaryText: {
-    flex: 1,
-    minWidth: 0,
-    color: theme.colors.foreground,
-    fontSize: theme.fontSize.base,
-    fontWeight: theme.fontWeight.normal,
-    lineHeight: 18,
-  },
-  body: {
-    paddingHorizontal: theme.spacing[2],
-    paddingTop: theme.spacing[2],
-  },
-  inlineImageWrap: {
-    alignSelf: "flex-start",
-    marginBottom: theme.spacing[1],
-  },
-  inlineImage: {},
-  imageTextRow: {
-    flexDirection: "row",
-    alignItems: "flex-start",
-    gap: theme.spacing[2],
-    marginBottom: theme.spacing[3],
-  },
-  imageTextRowContent: {
-    flex: 1,
-    minWidth: 0,
-  },
-  flowImage: {
-    marginTop: 2,
-  },
-  flowImageFallback: {
-    marginTop: 2,
-    paddingHorizontal: theme.spacing[1],
-    borderRadius: theme.borderRadius.sm,
-    backgroundColor: theme.colors.surface2,
-  },
-  flowImageFallbackText: {
-    fontSize: 10,
-    lineHeight: 14,
-    color: theme.colors.foregroundMuted,
-  },
-}));
+function resolveLinkMenuWorkspace(
+  environment: ReturnType<typeof useAssistantFileLinkEnvironment>,
+  httpsOnly: boolean,
+): LinkMenuWorkspace | null {
+  if (httpsOnly || !environment.workspaceRoot) return null;
+  if (environment.workspace) {
+    return { workspace: environment.workspace, workspaceRoot: environment.workspaceRoot };
+  }
+  if (!environment.serverId) return null;
+  return {
+    workspace: null,
+    serverId: environment.serverId,
+    workspaceRoot: environment.workspaceRoot,
+  };
+}
+
+const MarkdownPart = memo(function MarkdownPart({
+  text,
+  compact = false,
+  muted = false,
+  selectable = true,
+  streaming = false,
+  preStabilized = false,
+  agentCommands: _agentCommands,
+  destinations = "host",
+  forgeShorthand = true,
+  softBreaks = "break",
+  commandHints = null,
+  occurrenceKey: _occurrenceKey,
+  imageOccurrence,
+  ephemeralOccurrence,
+  ...imageContext
+}: MarkdownPartProps & { commandHints?: CommandHints | null }) {
+  const httpsOnly = destinations === "https";
+  const environment = useAssistantFileLinkEnvironment();
+  const actions = useAssistantFileLinkActions();
+  const workspaceForgeShorthand = useForgeShorthand();
+  const activeForgeShorthand = forgeShorthand ? workspaceForgeShorthand : null;
+  const stabilizerRef = useRef<ReturnType<typeof createStreamingMarkdownStabilizer> | null>(null);
+  const stabilizedText = useMemo(() => {
+    if (!streaming || preStabilized) return text;
+    return (stabilizerRef.current ??= createStreamingMarkdownStabilizer()).stabilize(text);
+  }, [streaming, preStabilized, text]);
+  const { markdown, imageSources, linkRecognition, linkSource } = useMarkdownSource(
+    stabilizedText,
+    resolveHostImageContext(destinations, imageContext, environment),
+    {
+      commandNames: commandHints?.names,
+      forgeReferencePattern: activeForgeShorthand?.pattern,
+      destinations,
+    },
+    imageOccurrence,
+    ephemeralOccurrence ? { ephemeral: true } : undefined,
+  );
+  const { t } = useTranslation();
+  const toast = useOptionalToast();
+  const [image, setImage] = useState<ImageLightboxSource | null>(null);
+  // What a link is, for pressing it and for its menu alike.
+  const readLink = useStableEvent(({ url, sourceType }: LinkPressEvent): ReadMarkdownLink => {
+    if (streaming && url === PENDING_MARKDOWN_LINK) return { kind: "inert" };
+    const command = commandHints && matchCommandLink(url, sourceType, commandHints.names);
+    if (command) return { kind: "command", command };
+    const forgeUrl = sourceType === "text" ? activeForgeShorthand?.resolve(url) : null;
+    if (forgeUrl) return { kind: "web", url: forgeUrl };
+    if (httpsOnly) {
+      // The parser still autolinks bare http, www and email text; only https links open.
+      const safe = pluginOverviewUrl(url);
+      return safe ? { kind: "web", url: safe } : { kind: "inert" };
+    }
+    return { kind: "source", source: linkSource(url, sourceType) };
+  });
+  const pressLink = useStableEvent((event: LinkPressEvent) => {
+    const link = readLink(event);
+    if (link.kind === "web") {
+      void openExternalUrl(link.url).catch((error) => {
+        console.warn("[MarkdownRenderer] Failed to open external URL", error);
+        toast?.error(t("workspace.linkActions.openFailed"));
+      });
+    } else if (link.kind === "command") {
+      commandHints?.insert(link.command);
+    } else if (link.kind === "source") {
+      actions.open(link.source, "preferred");
+    }
+  });
+  const describeLink = useStableEvent((pressed: LinkPressEvent): LinkMenuSubject | null => {
+    const link = readLink(pressed);
+    const linkWorkspace = resolveLinkMenuWorkspace(environment, httpsOnly);
+    const describeUrl = (url: string): LinkMenuSubject | null => {
+      const classified = classifyLink(url);
+      if (classified.kind === "block") return null;
+      return {
+        kind: "link",
+        linkKind: classified.kind,
+        url: classified.url,
+        workspace: linkWorkspace,
+      };
+    };
+    if (link.kind === "web") return describeUrl(link.url);
+    if (link.kind !== "source") return null;
+    const inspection = actions.inspect(link.source);
+    if (inspection?.kind === "url") return describeUrl(inspection.url);
+    if (!inspection || !linkWorkspace) return null;
+    return { kind: "path", source: link.source, inspection, workspace: linkWorkspace };
+  });
+  const pressImage = useStableEvent(({ url }: { url: string }) => {
+    if (url !== PENDING_MARKDOWN_IMAGE) setImage({ type: "uri", uri: url });
+  });
+  const closeImage = useStableEvent(() => setImage(null));
+  const isCompactLayout = useIsCompactFormFactor();
+  const segments = useMemo(
+    () =>
+      isWeb ? [{ kind: "markdown", id: "0", source: markdown }] : splitMermaidFences(markdown),
+    [markdown],
+  );
+  return (
+    <MarkdownStreamingContext.Provider value={streaming}>
+      <LinkMenu describeLink={describeLink}>
+        <MarkdownBlockStack imageSources={imageSources}>
+          {segments.map((segment) =>
+            segment.kind === "mermaid" ? (
+              <MermaidFence key={`${segment.kind}:${segment.id}`} code={segment.source} />
+            ) : (
+              <MarkdownText
+                key={`${segment.kind}:${segment.id}`}
+                markdown={segment.source}
+                uniProps={pickMarkdownStyle({ compact, muted, isCompactLayout })}
+                flavor="github"
+                selectable={selectable}
+                md4cFlags={softBreaks === "join" ? JOINED_SOFT_BREAKS_MD4C_FLAGS : MD4C_FLAGS}
+                linkRecognition={linkRecognition}
+                enableTaskListItemToggle={false}
+                enableLinkPreview={false}
+                enableBlockContextMenu={false}
+                // JS reveal owns pacing; native fade animation is a separate experiment.
+                streamingAnimation={false}
+                onLinkPress={pressLink}
+                onImagePress={pressImage}
+                renderers={isWeb ? WEB_RENDERERS : undefined}
+              />
+            ),
+          )}
+        </MarkdownBlockStack>
+      </LinkMenu>
+      {image ? <AttachmentLightbox source={image} onClose={closeImage} /> : null}
+    </MarkdownStreamingContext.Provider>
+  );
+});

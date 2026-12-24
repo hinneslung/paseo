@@ -173,11 +173,18 @@ export function fileUriToPath(uri: string): string {
   return normalizeWindowsDrivePath(decodedPath.replace(/^\/([A-Za-z]:[\\/])/, "$1"));
 }
 
-export function localFileSourceToPath(source: string): string {
+export function localFileSourceToPath(
+  source: string,
+  // Markdown destinations are URI-encoded; plain filesystem paths are not.
+  { decodeHref = false }: { decodeHref?: boolean } = {},
+): string {
+  if (/^(https?:|data:|blob:)/i.test(source)) {
+    return source;
+  }
   let path = source;
   if (source.startsWith("file://")) {
     path = fileUriToPath(source);
-  } else if (isMarkdownEncodedWindowsDrivePath(source)) {
+  } else if (decodeHref || isMarkdownEncodedWindowsDrivePath(source)) {
     path = decodeFilePathSource(source);
   }
   return normalizeWindowsDrivePath(path);
@@ -192,4 +199,13 @@ export function getFileExtensionFromName(fileName: string | null | undefined): s
     return "";
   }
   return fileName.slice(idx);
+}
+
+export function buildDaemonUploadAttachmentId(
+  serverId: string | undefined,
+  uploadId: string,
+): string {
+  const safeServer = (serverId ?? "local").replace(/[^a-zA-Z0-9_-]/g, "_");
+  const safeUpload = uploadId.replace(/[^a-zA-Z0-9_-]/g, "_");
+  return `daemon-upload-${safeServer}-${safeUpload}`;
 }

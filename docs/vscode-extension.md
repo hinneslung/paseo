@@ -10,7 +10,7 @@ command, password management commands, and the `paseo.endpoint` setting.
 
 ## Install
 
-The extension is sideload-first for now. Build the `.vsix` from the repo root:
+Install the [Marketplace extension](https://marketplace.visualstudio.com/items?itemName=hinnes.paseo-vscode) or build a VSIX from the repo root.
 
 ```bash
 npm run build:vscode
@@ -45,6 +45,10 @@ Each candidate is parsed as a TCP host and port, then probed with
 `401` because it requires a password, wins. If no candidate is reachable, the
 first valid candidate is still used as the fallback endpoint for the webview.
 
+HTTP 429 and 503 keep the current endpoint pinned during startup. When the
+daemon starts late, the webview retries that endpoint. If an existing folder
+matches more than one workspace, choose a workspace instead of opening a duplicate.
+
 The extension dials the resolved listen host. It does not rewrite a concrete LAN
 IP to loopback; for example, `192.168.1.50:6767` remains
 `192.168.1.50:6767`. VS Code v1 supports TCP daemon listens only. Socket and
@@ -59,6 +63,10 @@ stored secret with these commands:
 
 - `Paseo: Set Daemon Password`
 - `Paseo: Clear Daemon Password`
+
+When another client changes the password, one native prompt serves both the
+sidebar and editor panel. Cancel to retain the saved value, then run **Paseo:
+Set Daemon Password** to reconnect without losing your draft.
 
 The plaintext password stays in the Node extension host. It is used there to
 validate the password and authenticate the daemon WebSocket connection; it is not
@@ -131,7 +139,8 @@ the webview.
 
 ## Developer Notes
 
-For CI and e2e workflow details, see [vscode-ci.md](vscode-ci.md).
+See [the v0.22.4 maintenance plan](vscode-v0.22.4-plan.md) for Windows evidence
+and [vscode-ci.md](vscode-ci.md) for CI and end-to-end coverage.
 
 The extension bundles the Expo web app from `packages/app/dist` into
 `packages/vscode/media/app-dist`, then serves it inside one VS Code webview
@@ -145,12 +154,10 @@ shim sends `postMessage` invocations to the Node extension host, where
 `BridgeRouter` handles the local daemon WebSocket proxy and the editor, opener,
 dialog, and attachment bridge commands.
 
-When app web assets change, rebuild `packages/app/dist` and copy it into the
-extension. From `packages/vscode`, run:
-
-```bash
-npm run copy:app-dist
-```
+Build the webview with the VS Code Metro overlay and bundle splitting disabled.
+A normal web export omits the extension adapters and can request inaccessible chunks.
+The bundled Markdown parser requires `wasm-unsafe-eval` in the script policy.
+Keep the nonce for the bootstrap and diagram iframe.
 
 From the repo root, `npm run build:vscode` performs the app web build, copies
 `app-dist`, builds the extension/preload bundles, and packages `paseo.vsix`.

@@ -17,7 +17,12 @@ vi.mock("vscode", () => ({
   },
 }));
 
-import { promptForDaemonPassword } from "./secret-store";
+import {
+  DaemonPasswordCancelledError,
+  DaemonPasswordIncorrectError,
+  DaemonPasswordUnavailableError,
+  promptForDaemonPassword,
+} from "./secret-store";
 
 class FakeWebSocket implements WebSocketLike {
   readyState = 0;
@@ -131,5 +136,101 @@ describe("daemon password prompt", () => {
       "paseo.daemonPassword.127.0.0.1:6767",
       "p@ss word/with spaces",
     );
+  });
+
+  function createContext() {
+    const secrets = {
+      get: vi.fn(async () => "old-secret"),
+      store: vi.fn(async () => undefined),
+      delete: vi.fn(async () => undefined),
+    };
+    return {
+      secrets,
+      context: { secrets } as unknown as vscode.ExtensionContext,
+    };
+  }
+
+  it("reports a cancelled prompt distinctly and keeps the stored secret", async () => {
+    const { secrets, context } = createContext();
+    vscodeMock.showInputBox.mockResolvedValue(undefined);
+
+    await expect(
+      promptForDaemonPassword({ context, endpoint: "127.0.0.1:6767" }),
+    ).rejects.toBeInstanceOf(DaemonPasswordCancelledError);
+    expect(secrets.store).not.toHaveBeenCalled();
+    expect(secrets.delete).not.toHaveBeenCalled();
+  });
+
+  it("reports a busy daemon as unavailable instead of incorrect", async () => {
+    const { secrets, context } = createContext();
+    vscodeMock.showInputBox.mockResolvedValue("new-password");
+    const fetch = vi.fn(async () => ({
+      status: 503,
+      json: async () => ({}),
+    }));
+
+    await expect(
+      promptForDaemonPassword({ context, endpoint: "127.0.0.1:6767", fetch }),
+    ).rejects.toBeInstanceOf(DaemonPasswordUnavailableError);
+    expect(secrets.store).not.toHaveBeenCalled();
+    expect(secrets.delete).not.toHaveBeenCalled();
+  });
+
+  it("reports a refused password as incorrect and keeps the stored secret", async () => {
+    const { secrets, context } = createContext();
+    vscodeMock.showInputBox.mockResolvedValue("wrong-password");
+    const fetch = vi.fn(async () => ({
+      status: 401,
+      json: async () => ({}),
+    }));
+
+    await expect(
+      promptForDaemonPassword({ context, endpoint: "127.0.0.1:6767", fetch }),
+    ).rejects.toBeInstanceOf(DaemonPasswordIncorrectError);
+    expect(secrets.store).not.toHaveBeenCalled();
+    expect(secrets.delete).not.toHaveBeenCalled();
+  });
+
+  it("stores the replacement only after the new password verifies", async () => {
+    const { secrets, context } = createContext();
+    vscodeMock.showInputBox.mockResolvedValue("new-password");
+    const fetch = vi.fn(async () => ({
+      status: 200,
+      json: async () => ({ serverId: "srv-1", version: "0.22.4" }),
+    }));
+
+    await expect(
+      promptForDaemonPassword({ context, endpoint: "127.0.0.1:6767", fetch }),
+    ).resolves.toBe("new-password");
+    expect(secrets.store).toHaveBeenCalledWith(
+      "paseo.daemonPassword.127.0.0.1:6767",
+      "new-password",
+    );
+    expect(secrets.delete).not.toHaveBeenCalled();
+  });
+
+  it("coalesces concurrent prompts for the same endpoint into one input box", async () => {
+    const { secrets, context } = createContext();
+    vscodeMock.showInputBox.mockClear();
+    let resolveInput: (value: string) => void = () => {};
+    vscodeMock.showInputBox.mockImplementation(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveInput = resolve;
+        }),
+    );
+    const fetch = vi.fn(async () => ({
+      status: 200,
+      json: async () => ({ serverId: "srv-1", version: "0.22.4" }),
+    }));
+
+    const first = promptForDaemonPassword({ context, endpoint: "127.0.0.1:6767", fetch });
+    const second = promptForDaemonPassword({ context, endpoint: "127.0.0.1:6767", fetch });
+    resolveInput("new-password");
+
+    await expect(first).resolves.toBe("new-password");
+    await expect(second).resolves.toBe("new-password");
+    expect(vscodeMock.showInputBox).toHaveBeenCalledTimes(1);
+    expect(secrets.store).toHaveBeenCalledTimes(1);
   });
 });

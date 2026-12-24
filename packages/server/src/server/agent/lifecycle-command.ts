@@ -6,17 +6,18 @@ import {
   type ManagedAgent,
 } from "./agent-manager.js";
 import type { StoredAgentRecord } from "./agent-storage.js";
-import type { AgentProviderNotice } from "./agent-sdk-types.js";
+import type { AgentProvider, AgentProviderNotice } from "./agent-sdk-types.js";
 
-export type LifecycleAgentSnapshot = Pick<ManagedAgent, "id" | "cwd" | "lifecycle">;
+export type LifecycleAgentSnapshot = Pick<ManagedAgent, "id" | "cwd" | "lifecycle" | "internal">;
 
 export interface LifecycleAgentManager {
   getAgent(agentId: string): LifecycleAgentSnapshot | null;
   hasInFlightRun(agentId: string): boolean;
   cancelAgentRun(agentId: string): Promise<AgentRunCancellationResult>;
-  clearAgentAttention(agentId: string): Promise<void>;
-  archiveAgent(agentId: string): Promise<{ archivedAt: string }>;
-  archiveSnapshot(agentId: string, archivedAt: string): Promise<StoredAgentRecord>;
+  archiveAgentForClient(
+    agentId: string,
+    options?: { actorAgentId?: string },
+  ): Promise<{ archivedAt: string }>;
   closeAgent(agentId: string): Promise<void>;
   setLabels(agentId: string, labels: Record<string, string>): Promise<void>;
   detachAgent(agentId: string): Promise<{
@@ -25,7 +26,11 @@ export interface LifecycleAgentManager {
     previousParentAgentId: string | null;
   }>;
   notifyAgentState(agentId: string): void;
-  setAgentMode(agentId: string, modeId: string): Promise<AgentProviderNotice | null>;
+  setAgentMode(
+    agentId: string,
+    modeId: string,
+    options?: { expectedProvider?: AgentProvider },
+  ): Promise<AgentProviderNotice | null>;
   updateAgentMetadata(
     agentId: string,
     updates: {
@@ -46,24 +51,19 @@ export interface AgentLifecycleCommandDependencies {
   logger: Logger;
 }
 
-export interface CancelAgentRunResult {
-  agent: LifecycleAgentSnapshot;
-  cancelled: boolean;
-}
-
-interface RequestedAgentRunCancellation extends CancelAgentRunResult {
-  cancellation: AgentRunCancellationResult;
-}
-
-async function requestAgentRunCancellation(
-  dependencies: Pick<AgentLifecycleCommandDependencies, "agentManager" | "logger">,
+export async function cancelAgentRunCommand(
+  dependencies: AgentLifecycleCommandDependencies,
   agentId: string,
-): Promise<RequestedAgentRunCancellation> {
-  const { agentManager, logger } = dependencies;
+): Promise<{ cancelled: boolean }> {
+  const { agentManager, agentStorage, logger } = dependencies;
   const agent = agentManager.getAgent(agentId);
   if (!agent) {
-    logger.trace({ agentId }, "cancelAgentRunCommand: agent not found");
-    throw new Error(`Agent ${agentId} not found`);
+    const record = await agentStorage.get(agentId);
+    if (!record) {
+      logger.trace({ agentId }, "cancelAgentRunCommand: agent not found");
+      throw new Error(`Agent ${agentId} not found`);
+    }
+    return { cancelled: false };
   }
 
   const hasInFlightRun = agentManager.hasInFlightRun(agentId);
@@ -72,7 +72,7 @@ async function requestAgentRunCancellation(
       { agentId, lifecycle: agent.lifecycle, hasInFlightRun },
       "cancelAgentRunCommand: skipping because agent is not running",
     );
-    return { agent, cancelled: false, cancellation: { status: "not_running" } };
+    return { cancelled: false };
   }
 
   logger.debug(
@@ -86,62 +86,36 @@ async function requestAgentRunCancellation(
     "cancelAgentRunCommand: cancelAgentRun completed",
   );
 
-  return {
-    agent,
-    cancelled: cancellation.status === "settled",
-    cancellation,
-  };
-}
-
-export async function cancelAgentRunCommand(
-  dependencies: Pick<AgentLifecycleCommandDependencies, "agentManager" | "logger">,
-  agentId: string,
-): Promise<CancelAgentRunResult> {
-  const result = await requestAgentRunCancellation(dependencies, agentId);
-  if (result.cancellation.status === "refused") {
-    dependencies.logger.warn(
+  if (cancellation.status === "refused") {
+    logger.warn(
       { agentId },
       "cancelAgentRunCommand: reported running but no active run was cancelled",
     );
     throw new AgentRunCancellationError(agentId, "stop");
   }
 
-  return { agent: result.agent, cancelled: result.cancelled };
+  return { cancelled: cancellation.status === "settled" };
 }
 
 export interface ArchiveAgentResult {
   agentId: string;
   archivedAt: string;
-  record: StoredAgentRecord;
+  /** Null for an internal agent, which is closed and leaves no record behind. */
+  record: StoredAgentRecord | null;
 }
 
 export async function archiveAgentCommand(
   dependencies: AgentLifecycleCommandDependencies,
   agentId: string,
+  options?: { actorAgentId?: string },
 ): Promise<ArchiveAgentResult> {
-  const liveAgent = dependencies.agentManager.getAgent(agentId);
-  let record: StoredAgentRecord | null;
-  if (liveAgent) {
-    await requestAgentRunCancellation(dependencies, agentId);
-    await dependencies.agentManager.clearAgentAttention(agentId).catch(() => undefined);
-    await dependencies.agentManager.archiveAgent(agentId);
-    record = await dependencies.agentStorage.get(agentId);
-  } else {
-    record = await archiveStoredAgent(dependencies, agentId);
-  }
-
-  if (!record) {
-    throw new Error(`Agent not found in storage after archive: ${agentId}`);
-  }
-  if (!record.archivedAt) {
-    throw new Error(`Agent missing archivedAt after archive: ${agentId}`);
-  }
-
-  return {
-    agentId,
-    archivedAt: record.archivedAt,
-    record,
-  };
+  const { archivedAt } = options?.actorAgentId
+    ? await dependencies.agentManager.archiveAgentForClient(agentId, {
+        actorAgentId: options.actorAgentId,
+      })
+    : await dependencies.agentManager.archiveAgentForClient(agentId);
+  const record = await dependencies.agentStorage.get(agentId);
+  return { agentId, archivedAt, record };
 }
 
 export async function closeAgentCommand(
@@ -208,25 +182,13 @@ export async function setAgentModeCommand(
   input: {
     agentId: string;
     modeId: string;
+    expectedProvider?: AgentProvider;
   },
 ): Promise<{ modeId: string; notice: AgentProviderNotice | null }> {
-  const notice = await dependencies.agentManager.setAgentMode(input.agentId, input.modeId);
+  const notice = await dependencies.agentManager.setAgentMode(
+    input.agentId,
+    input.modeId,
+    input.expectedProvider ? { expectedProvider: input.expectedProvider } : undefined,
+  );
   return { modeId: input.modeId, notice };
-}
-
-async function archiveStoredAgent(
-  dependencies: Pick<AgentLifecycleCommandDependencies, "agentManager" | "agentStorage">,
-  agentId: string,
-): Promise<StoredAgentRecord> {
-  const existing = await dependencies.agentStorage.get(agentId);
-  if (!existing) {
-    throw new Error(`Agent not found: ${agentId}`);
-  }
-
-  if (existing.archivedAt) {
-    return existing;
-  }
-
-  const archivedAt = new Date().toISOString();
-  return dependencies.agentManager.archiveSnapshot(agentId, archivedAt);
 }

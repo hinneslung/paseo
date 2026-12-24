@@ -7,7 +7,7 @@ import {
   type SidebarResizeEdge,
 } from "@/components/sidebar-resize-handle-layout";
 import { isWeb } from "@/constants/platform";
-import { useHasFinePointer } from "@/hooks/use-fine-pointer";
+import { usePointerCapabilities } from "@/hooks/pointer-capabilities";
 
 interface SidebarResizeHandleProps {
   edge: SidebarResizeEdge;
@@ -29,7 +29,7 @@ function edgeOffsetStyle(edge: SidebarResizeEdge, edgeOffset: number) {
 }
 
 export function SidebarResizeHandle({ edge, gesture, pressed, testID }: SidebarResizeHandleProps) {
-  const finePointer = useHasFinePointer();
+  const { finePointer } = usePointerCapabilities();
 
   if (finePointer) {
     return <PointerResizeHandle edge={edge} gesture={gesture} pressed={pressed} testID={testID} />;
@@ -78,7 +78,11 @@ function PointerResizeHandle({ edge, gesture, testID }: SidebarResizeHandleProps
         onHoverOut={handleHoverOut}
       >
         {highlighted ? (
-          <View pointerEvents="none" testID={`${testID}-highlight`} style={styles.highlight} />
+          <View
+            pointerEvents="none"
+            testID={`${testID}-highlight`}
+            style={[styles.highlight, edgeOffsetStyle(edge, 0)]}
+          />
         ) : null}
       </Pressable>
     </GestureDetector>
@@ -132,7 +136,6 @@ const styles = StyleSheet.create((theme) => ({
     position: "absolute",
     top: 0,
     bottom: 0,
-    left: 5,
     width: 1,
     backgroundColor: theme.colors.foreground,
     opacity: 0.25,

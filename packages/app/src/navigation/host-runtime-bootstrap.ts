@@ -9,12 +9,8 @@ import type { Href } from "expo-router";
 import {
   buildHostRootRoute,
   buildHostWorkspaceRoute,
-  buildOpenProjectRoute,
+  buildNewWorkspaceRoute,
 } from "@/utils/host-routes";
-import {
-  buildVscodeWorkspaceMatchHref,
-  type VscodeWorkspaceMatchState,
-} from "@/desktop/vscode/initial-target";
 
 export interface HostRuntimeBootstrapStore {
   boot: () => Promise<void>;
@@ -30,9 +26,15 @@ export interface StartHostRuntimeBootstrapInput {
   shouldStartDaemon: DaemonStartCondition;
 }
 
-export function startHostRuntimeBootstrap(input: StartHostRuntimeBootstrapInput): void {
+/**
+ * Starts every source that can add a host at launch: the registry boot with its connection probes,
+ * and the managed daemon. Settles once none of them can still add one.
+ */
+export async function startHostRuntimeBootstrap(
+  input: StartHostRuntimeBootstrapInput,
+): Promise<void> {
   const registryReady = input.store.boot();
-  void input.daemonStartService.startIfEnabled({
+  const daemonStart = input.daemonStartService.startIfEnabled({
     shouldStart: async () => {
       await registryReady;
       return typeof input.shouldStartDaemon === "boolean"
@@ -40,6 +42,7 @@ export function startHostRuntimeBootstrap(input: StartHostRuntimeBootstrapInput)
         : input.shouldStartDaemon();
     },
   });
+  await Promise.allSettled([registryReady, daemonStart]);
 }
 
 const WELCOME_ROUTE: Href = "/welcome";
@@ -80,20 +83,6 @@ export function resolveStartupNavigationReady(input: { startupBlocker: StartupBl
   return input.startupBlocker.kind !== "managed-daemon-starting";
 }
 
-export function shouldRunStartupGiveUpTimer(input: {
-  startupBlocker: StartupBlocker;
-  anyOnlineHostServerId: string | null;
-  hasGivenUpWaitingForHost: boolean;
-}): boolean {
-  if (input.anyOnlineHostServerId) {
-    return false;
-  }
-  if (input.hasGivenUpWaitingForHost) {
-    return false;
-  }
-  return input.startupBlocker.kind === "none";
-}
-
 export type StartupRegistryStatus = "loading" | "ready";
 
 export interface IndexStartupRouteTarget {
@@ -120,13 +109,17 @@ export interface ResolveIndexStartupRouteInput extends ResolveStartupRouteBaseIn
   workspaceSelection: ActiveWorkspaceSelection | null;
   workspaceSelectionStatus: WorkspaceSelectionStatus;
   isWorkspaceSelectionLoaded: boolean;
-  hasGivenUpWaitingForHost: boolean;
-  isVscodeRuntime?: boolean;
-  vscodeWorkspaceMatchState?: VscodeWorkspaceMatchState;
+  /** A startup host source can still add a host; see `startHostRuntimeBootstrap`. */
+  isWaitingForHost: boolean;
+  /** Setup may still open over the empty home; see `useIsSetupDecisionPending`. */
+  isWaitingForSetup: boolean;
+  /** A missing pinned endpoint must never fall through to another saved host. */
+  pinnedServerId?: string | null;
 }
 
 export interface ResolveHostStartupRouteInput extends ResolveStartupRouteBaseInput {
   route: HostStartupRouteTarget;
+  pinnedServerId?: string | null;
 }
 
 export type ResolveStartupRouteInput = ResolveIndexStartupRouteInput | ResolveHostStartupRouteInput;
@@ -169,7 +162,7 @@ export function resolveHostIndexRoute(input: {
   ) {
     return buildHostWorkspaceRoute(input.serverId, input.workspaceSelection.workspaceId);
   }
-  return buildOpenProjectRoute();
+  return buildNewWorkspaceRoute({ serverId: input.serverId });
 }
 
 function isIndexPathname(pathname: string) {
@@ -192,20 +185,10 @@ function resolveReadyIndexStartupRoute(input: ResolveIndexStartupRouteInput): St
     return { kind: "splash" };
   }
 
-  if (input.isVscodeRuntime && input.vscodeWorkspaceMatchState?.status === "loading") {
-    return { kind: "splash" };
-  }
-
-  const vscodeWorkspaceMatchState = input.vscodeWorkspaceMatchState;
-  if (
-    input.isVscodeRuntime &&
-    vscodeWorkspaceMatchState?.status === "ready" &&
-    vscodeWorkspaceMatchState.match
-  ) {
-    return {
-      kind: "redirect",
-      href: buildVscodeWorkspaceMatchHref(vscodeWorkspaceMatchState.match),
-    };
+  if (input.pinnedServerId !== undefined) {
+    return input.pinnedServerId
+      ? { kind: "redirect", href: buildHostRootRoute(input.pinnedServerId) }
+      : { kind: "splash" };
   }
 
   if (
@@ -220,6 +203,12 @@ function resolveReadyIndexStartupRoute(input: ResolveIndexStartupRouteInput): St
     };
   }
 
+  // Without a workspace to restore, startup lands on the empty home. A new user's setup opens
+  // over it, so hold the splash until that is known instead of flashing the home first.
+  if (input.isWaitingForSetup) {
+    return { kind: "splash" };
+  }
+
   if (input.anyOnlineHostServerId) {
     return { kind: "redirect", href: buildHostRootRoute(input.anyOnlineHostServerId) };
   }
@@ -229,21 +218,24 @@ function resolveReadyIndexStartupRoute(input: ResolveIndexStartupRouteInput): St
     return { kind: "redirect", href: buildHostRootRoute(savedHostServerId) };
   }
 
-  if (input.hasGivenUpWaitingForHost) {
-    return { kind: "redirect", href: WELCOME_ROUTE };
+  if (input.isWaitingForHost) {
+    return { kind: "splash" };
   }
 
-  return { kind: "splash" };
+  return { kind: "redirect", href: WELCOME_ROUTE };
 }
 
 function resolveReadyHostStartupRoute(input: ResolveHostStartupRouteInput): StartupRouteDecision {
+  if (input.pinnedServerId && input.route.serverId !== input.pinnedServerId) {
+    return { kind: "redirect", href: buildHostRootRoute(input.pinnedServerId) };
+  }
   if (hostExists(input.hosts, input.route.serverId)) {
     return { kind: "render" };
   }
 
   const fallbackServerId = input.hosts[0]?.serverId ?? null;
   if (fallbackServerId) {
-    return { kind: "redirect", href: buildOpenProjectRoute() };
+    return { kind: "redirect", href: buildNewWorkspaceRoute({ serverId: fallbackServerId }) };
   }
 
   return { kind: "redirect", href: WELCOME_ROUTE };

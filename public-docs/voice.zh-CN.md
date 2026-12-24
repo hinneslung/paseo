@@ -1,0 +1,144 @@
+---
+title: 语音
+description: 配置本地优先的 ONNX 或 OpenAI 语音模型，用于 Paseo 中的听写和免手动语音模式。
+nav: 语音
+---
+
+# 语音 {#voice}
+
+Paseo 内置语音支持，既可以在 Composer 中口述输入提示词，也可以通过免手动语音模式与编程环境对话。
+
+语音功能采用本地优先设计。你可以完全在本地使用 ONNX 模型完成语音识别与合成，也可以按使用位置单独配置 OpenAI（或任意 OpenAI 兼容端点）。语音模式的推理与编排会直接复用主机上已安装并完成认证的任意 Agent Provider。
+
+## 工作原理 {#how-voice-works}
+
+- **语音输入与输出**：听写语音转文字（`features.dictation.stt`）、语音模式聆听（`features.voiceMode.stt`）以及语音模式朗读（`features.voiceMode.tts`）各自独立选择 `local` 或 `openai`。
+- **本地语音运行时**：默认在 CPU 上运行的 ONNX 模型。
+- **语音 LLM 编排**：一个由你配置的 Provider（`features.voiceMode.llm.provider` 或 `PASEO_VOICE_LLM_PROVIDER`）驱动的隐藏 Agent 会话，支持主机上任意有效的已配置 Provider ID。
+- **语音输出工具**：Agent 也可以通过 [`speak`](/docs/reference/mcp#speak) MCP 工具朗读回复内容。
+
+听写默认开启。语音模式默认关闭，需要在 **设置 → 主机 → 语音** 中开启，或将 `features.voiceMode.enabled` 设为 `true`。
+
+## 本地语音 {#local-speech}
+
+本地语音默认使用 `parakeet-tdt-0.6b-v2-int8` 作为语音转文字模型，使用 `kokoro-en-v0_19`（`speakerId: 0`）作为文字转语音模型。
+
+已启用功能所缺失的模型会在 daemon 启动时自动下载到 `$PASEO_HOME/models/local-speech`，并且只会下载缺失的文件。打开 **设置 → 主机 → 语音** 可查看每个本地模型的大小和语言范围，也可以手动下载或删除模型。
+
+### 本地 STT 模型与语言支持 {#local-stt-models-and-language-support}
+
+| 模型 ID                     | 支持语言                    |
+| --------------------------- | --------------------------- |
+| `parakeet-tdt-0.6b-v2-int8` | 仅英语（默认）              |
+| `parakeet-tdt-0.6b-v3-int8` | 25 种欧洲语言，自动检测语种 |
+| `whisper-base`              | 99 种语言                   |
+
+`language` 字段会同时传递给两种 Provider 的语音转文字会话。本地识别模型目前会自动检测说话语言，设置 `language` 不会扩展模型本身支持的语言范围。听写时留空 `features.dictation.stt.language` 即可自动检测；若省略 `features.voiceMode.stt.language`，Paseo 会优先沿用听写语言，再退回到 `en`。
+
+`config.json` 中的默认本地配置示例：
+
+```json
+{
+  "version": 1,
+  "features": {
+    "dictation": {
+      "stt": { "provider": "local", "model": "parakeet-tdt-0.6b-v2-int8" }
+    },
+    "voiceMode": {
+      "llm": { "provider": "claude", "model": "haiku" },
+      "stt": { "provider": "local", "model": "parakeet-tdt-0.6b-v2-int8" },
+      "tts": { "provider": "local", "model": "kokoro-en-v0_19", "speakerId": 0 }
+    }
+  },
+  "providers": {
+    "local": {
+      "modelsDir": "~/.paseo/models/local-speech"
+    }
+  }
+}
+```
+
+如需多语言本地听写，请选择多语言模型，例如 `parakeet-tdt-0.6b-v3-int8` 或 `whisper-base`：
+
+```json
+{
+  "version": 1,
+  "features": {
+    "dictation": {
+      "stt": { "provider": "local", "model": "parakeet-tdt-0.6b-v3-int8" }
+    }
+  }
+}
+```
+
+## OpenAI 语音 {#openai-speech}
+
+将 `provider` 设为 `openai`，并在每个需要使用的位置内联配置凭据。听写、语音模式聆听和语音模式朗读各自拥有独立的 `apiKey`、`baseUrl` 和 `model`：
+
+```json
+{
+  "version": 1,
+  "features": {
+    "dictation": {
+      "stt": {
+        "provider": "openai",
+        "apiKey": "sk-...",
+        "model": "gpt-4o-mini-transcribe"
+      }
+    },
+    "voiceMode": {
+      "enabled": true,
+      "stt": {
+        "provider": "openai",
+        "apiKey": "sk-...",
+        "baseUrl": "https://api.openai.com/v1",
+        "model": "gpt-4o-transcribe",
+        "language": "en"
+      },
+      "tts": {
+        "provider": "openai",
+        "apiKey": "sk-...",
+        "model": "tts-1",
+        "voice": "alloy"
+      }
+    }
+  }
+}
+```
+
+| Provider | 语音转文字字段                                                  | 文字转语音字段                        |
+| -------- | --------------------------------------------------------------- | ------------------------------------- |
+| `local`  | `model`、`language`                                             | `model`、`speakerId`、`speed`         |
+| `openai` | `apiKey`、`baseUrl`、`model`、`language`、`confidenceThreshold` | `apiKey`、`baseUrl`、`model`、`voice` |
+
+除 `provider` 外的字段均可选；省略 `model` 时使用 Provider 的默认模型。OpenAI 的 `model` 和 `voice` 字段接受 OpenAI 兼容服务器的自定义 ID。保存在主机上的 API 密钥在应用中为只写状态。
+
+已保存的内联 `apiKey` 或 `baseUrl` 优先于环境变量。若未保存内联值，语音转文字会依次读取 `OPENAI_STT_API_KEY` 和 `OPENAI_STT_BASE_URL`，文字转语音会依次读取 `OPENAI_TTS_API_KEY` 和 `OPENAI_TTS_BASE_URL`，两者最终都会退回到 `OPENAI_API_KEY` 和 `OPENAI_BASE_URL`。这些凭据仅用于 Paseo 语音流量。
+
+旧版 `providers.openai` 配置会自动加载到缺少内联值的 OpenAI 使用位置，并在下次保存时迁移为内联结构。如果没有可接收该密钥的 OpenAI 使用位置，旧密钥会被丢弃并记录警告。
+
+在配置的 OpenAI `baseUrl` 下，Paseo 会调用以下路径：
+
+- 听写 STT：`/v1/audio/transcriptions`
+- 语音模式 STT：`/v1/audio/transcriptions`
+- 语音模式 TTS：`/v1/audio/speech`
+
+## 转录提示词 {#transcription-prompt}
+
+使用 OpenAI Provider（包括兼容服务器）时，Paseo 默认不发送转录提示词。Whisper 系列模型会将 `prompt` 视作转录上下文，指令性文本可能导致转录失真或偏移识别语种。不发送提示词并不能消除静音或背景噪声中的所有幻觉。
+
+如果希望在 OpenAI 听写时偏向项目专有词汇，请在启动 daemon 的同一个终端中导出 `PASEO_DICTATION_TRANSCRIPTION_PROMPT`。空值或仅含空白字符的值会视为未设置。本地 Provider 会忽略此变量，语音模式也从不发送提示词。
+
+```bash
+export PASEO_DICTATION_TRANSCRIPTION_PROMPT="Vocabulary: Paseo, TypeScript."
+```
+
+## 热重载与环境变量覆盖 {#live-reload-and-environment-overrides}
+
+在 **设置 → 主机 → 语音** 中保存或运行 `paseo reload` 时，对 `features.dictation.*` 和 `features.voiceMode.*` 的更改会实时生效，除非对应路径被部署环境变量覆盖。修改 `providers.local.modelsDir` 则需要运行 `paseo daemon restart`。
+
+`PASEO_VOICE_LLM_PROVIDER` 接受主机上任意有效的已配置 Provider ID，包括内置和自定义 Provider。完整的语音环境变量列表请参见[环境变量](/docs/reference/configuration#environment-variables)。
+
+## 使用须知 {#operational-notes}
+
+语音模式可以启动并控制 Agent 会话。请像对待直接输入的 Agent 指令一样谨慎对待语音提示词，尤其是在涉及工作目录或破坏性操作时。

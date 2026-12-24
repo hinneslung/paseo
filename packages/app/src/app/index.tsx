@@ -13,8 +13,9 @@ import {
   useLastWorkspaceSelection,
 } from "@/stores/navigation-active-workspace-store";
 import { shouldUseDesktopDaemon } from "@/desktop/daemon/desktop-daemon";
-import { getIsVscode } from "@/constants/platform";
-import { useVscodeStartupGate } from "@/desktop/vscode/startup-gate";
+
+import { getVscodeRuntimeConfig } from "@/desktop/vscode/host";
+import { resolvePinnedBridgeServerId } from "@/desktop/vscode/initial-target";
 
 const isDesktop = shouldUseDesktopDaemon();
 
@@ -33,8 +34,6 @@ export default function Index() {
     workspaceSelectionServerId,
     workspaceSelectionWorkspaceId,
   );
-  const isVscodeRuntime = getIsVscode();
-  const vscodeStartup = useVscodeStartupGate({ anyOnlineHostServerId, hosts });
 
   const startupRoute = resolveStartupRoute({
     route: { kind: "index", pathname },
@@ -42,24 +41,27 @@ export default function Index() {
     hostRegistryStatus,
     hosts,
     anyOnlineHostServerId,
+    pinnedServerId: resolvePinnedBridgeServerId(hosts, getVscodeRuntimeConfig()?.endpoint),
     workspaceSelection,
     workspaceSelectionStatus: resolveWorkspaceSelectionStatus({
       hasHydratedWorkspaces: hasHydratedWorkspaceSelectionHost,
       workspaceExists: workspaceSelectionExists,
     }),
     isWorkspaceSelectionLoaded,
-    hasGivenUpWaitingForHost: bootstrapState.hasGivenUpWaitingForHost,
-    isVscodeRuntime,
-    vscodeWorkspaceMatchState: vscodeStartup.workspaceMatchState,
+    isWaitingForHost: bootstrapState.isWaitingForHost,
+    isWaitingForSetup: bootstrapState.isWaitingForSetup,
   });
 
-  if (vscodeStartup.startupElement) {
-    return vscodeStartup.startupElement;
-  }
-
+  const splash = <StartupSplashScreen bootstrapState={isDesktop ? bootstrapState : undefined} />;
   if (startupRoute.kind === "redirect") {
-    return <Redirect href={startupRoute.href} />;
+    // The loading screen stays up until the target route paints; a redirect alone renders nothing.
+    return (
+      <>
+        {splash}
+        <Redirect href={startupRoute.href} />
+      </>
+    );
   }
 
-  return <StartupSplashScreen bootstrapState={isDesktop ? bootstrapState : undefined} />;
+  return splash;
 }

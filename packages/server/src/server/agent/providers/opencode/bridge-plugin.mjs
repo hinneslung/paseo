@@ -13,8 +13,11 @@ export default async function paseoPlugin(input, options) {
     });
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) {
-      const error = new Error(payload.error ?? `Paseo OpenCode bridge failed: ${response.status}`);
+      const detail = formatErrorDetail(payload.issues ?? payload.details);
+      const message = payload.error ?? `Paseo OpenCode bridge failed: ${response.status}`;
+      const error = new Error(detail ? `${message}: ${detail}` : message);
       error.status = response.status;
+      if (detail) error.details = detail;
       throw error;
     }
     return payload;
@@ -56,7 +59,7 @@ export default async function paseoPlugin(input, options) {
         }
         return {
           title: definition.title,
-          output: formatToolResult(result),
+          ...formatToolResult(result),
           metadata: { paseoTool: definition.name },
         };
       },
@@ -77,6 +80,17 @@ export default async function paseoPlugin(input, options) {
       Object.assign(output.env, context.env);
     },
   };
+}
+
+function formatErrorDetail(details) {
+  if (!Array.isArray(details)) return typeof details === "string" ? details : "";
+  return details
+    .map((issue) => {
+      const path =
+        Array.isArray(issue?.path) && issue.path.length > 0 ? issue.path.join(".") : "input";
+      return `${path}: ${issue?.message ?? "Invalid value"}`;
+    })
+    .join("; ");
 }
 
 function logPluginError(stage, context, error) {
@@ -104,12 +118,22 @@ async function resolveSessionContext(client, request, sessionID, cwd, visited = 
 }
 
 function formatToolResult(result) {
-  if (!Array.isArray(result.content)) return JSON.stringify(result, null, 2);
-  const text = result.content
-    .map((part) => (part?.type === "text" && typeof part.text === "string" ? part.text : null))
-    .filter((part) => part !== null)
-    .join("\n");
-  return text || JSON.stringify(result.structuredContent ?? result.content, null, 2);
+  if (!Array.isArray(result.content)) return { output: JSON.stringify(result, null, 2) };
+  const text = [];
+  const attachments = [];
+  for (const part of result.content) {
+    if (part?.type === "text" && typeof part.text === "string") text.push(part.text);
+    if (part?.type === "image") {
+      attachments.push({
+        type: "file",
+        mime: part.mimeType,
+        url: `data:${part.mimeType};base64,${part.data}`,
+      });
+    }
+  }
+  const output = text.join("\n");
+  if (attachments.length) return { output, attachments };
+  return { output: output || JSON.stringify(result.structuredContent ?? result.content, null, 2) };
 }
 
 function jsonSchemaObjectToZodShape(schema) {

@@ -58,6 +58,7 @@ describe("OMP MCP host tools", () => {
       expect(omp.timeline().at(-1)).toMatchObject({
         type: "tool_call",
         name: "local / echo_secret",
+        mcp: { server: "local", tool: "echo_secret" },
         status: "completed",
         detail: {
           type: "unknown",
@@ -234,6 +235,7 @@ describe("OMP MCP host tools", () => {
       expect(events.findLast((event) => event.type === "timeline")?.item).toMatchObject({
         type: "tool_call",
         name: "local / echo_secret",
+        mcp: { server: "local", tool: "echo_secret" },
         detail: {
           type: "unknown",
           input: { word: "REVIEW" },
@@ -285,10 +287,15 @@ describe("OMP MCP host tools", () => {
       expect(omp.registeredHostTools().at(-1)?.[0]?.name).toMatch(/^mcp_local__echo_secret/);
       omp.processExit("crashed");
       await omp.startTurn("again");
-      await vi.waitFor(() => {
-        expect(omp.runtimeSessions()).toHaveLength(2);
-        expect(omp.registeredHostTools().at(-1)?.[0]?.name).toMatch(/^mcp_local__echo_secret/);
-      });
+      // The relaunch spawns a new runtime and MCP child; on a loaded Windows
+      // runner that has taken longer than vi.waitFor's default one second.
+      await vi.waitFor(
+        () => {
+          expect(omp.runtimeSessions()).toHaveLength(2);
+          expect(omp.registeredHostTools().at(-1)?.[0]?.name).toMatch(/^mcp_local__echo_secret/);
+        },
+        { timeout: 10_000 },
+      );
     } finally {
       await omp.close();
     }

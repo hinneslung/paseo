@@ -1,56 +1,108 @@
-import type { AssistantMessageItem, StreamItem, UserMessageItem } from "@/types/stream";
+import { isTurnBoundary } from "./turn-membership";
+import type { ChatDisplay } from "@/hooks/use-settings";
 import type { TimelineItemTransform } from "@/plugins/timeline/model";
 import { projectPluginTimelineItems } from "@/plugins/timeline/projection";
-import { splitMarkdownBlocks } from "@/utils/split-markdown-blocks";
 import {
   prepareToolCallHistory,
   projectToolCallDetailLevel,
   type PreparedToolCallHistory,
   type ToolCallDetailLevel,
+  type ToolCallDetailProjection,
 } from "@/tool-calls/detail-level/projection";
+import type { AgentMessage } from "@getpaseo/protocol/agent-message";
+import { legacyAgentNotificationToolCall } from "@getpaseo/protocol/paseo-tool-presentation/index";
+import {
+  finalizeActiveThoughts,
+  getIncomingAgentMessage,
+  isAgentToolCallItem,
+  type AgentToolCallItem,
+  type StreamItem,
+  type UserMessageItem,
+} from "@/types/stream";
+import { collapseTurns, type TurnCollapse } from "./turn-collapse/model";
+import type { ReadingRowReplacements } from "./reading-anchor";
 
 interface PresentationInput {
   tail: StreamItem[];
   head: StreamItem[];
   transform: TimelineItemTransform | undefined;
-  level: ToolCallDetailLevel;
+  display: ChatDisplay;
+  autoExpandReasoning?: boolean;
+  /** User messages whose collapsed turn the reader opened. */
+  expandedTurnHostIds: ReadonlySet<string>;
+  /** User messages whose turn ended with a tool call or group open and stays as it ran. */
+  unfoldedTurnHostIds?: ReadonlySet<string>;
   isTurnActive: boolean;
+  activeTurnId?: string | null;
+  hasPendingPermission?: boolean;
 }
 
-function retainItems(previous: StreamItem[], next: StreamItem[]): StreamItem[] {
-  return previous.length === next.length && previous.every((item, index) => item === next[index])
-    ? previous
-    : next;
+export interface StreamPresentation extends ToolCallDetailProjection {
+  turns: Omit<TurnCollapse, "tail">;
+  readingRowReplacements: ReadingRowReplacements;
 }
 
-/**
- * The source message a display row belongs to. Every assistant message is split into
- * Markdown blocks, so an assistant row id never equals its message id; anything that
- * addresses a message — find, scroll-to-message, history reveal — asks for this.
- */
-export function getStreamItemMessageId(item: StreamItem): string {
-  return item.kind === "assistant_message" ? (item.blockGroupId ?? item.id) : item.id;
+function groupedRowHosts(
+  rows: readonly StreamItem[],
+  groups: ToolCallDetailProjection["groupsByHostId"],
+): ReadonlyMap<string, string> {
+  const hosts = new Map<string, string>();
+  for (const row of rows) {
+    const group = groups.get(row.id);
+    if (!group) continue;
+    for (const call of group.run.calls) {
+      if (call.id !== row.id) hosts.set(call.id, row.id);
+    }
+  }
+  return hosts;
 }
 
-/**
- * A block is reusable only when it still stands for the same source state. Text and
- * turn are what the reader sees; cursor and timestamp are what the timeline reads back
- * through the row — a reused block carrying a pre-canonical cursor reports a stale
- * reading position and weakens fork-boundary resolution.
- */
-function isReusableBlock(block: AssistantMessageItem, source: AssistantMessageItem, id: string) {
-  return (
-    block.id === id &&
-    block.turnId === source.turnId &&
-    block.timestamp.getTime() === source.timestamp.getTime() &&
-    block.timelineCursor?.epoch === source.timelineCursor?.epoch &&
-    block.timelineCursor?.seq === source.timelineCursor?.seq
-  );
+const NO_HOSTS: ReadonlySet<string> = new Set();
+
+const NO_COLLAPSED_TURNS: StreamPresentation["turns"] = collapseTurns({
+  tail: [],
+  isLatestTurnOpen: false,
+  expandedHostIds: NO_HOSTS,
+  unfoldedHostIds: NO_HOSTS,
+  getGroupedCalls: () => undefined,
+  previousSummaryRowsByHostId: new Map(),
+});
+
+function isLatestTurnOpenInStream(
+  tail: readonly StreamItem[],
+  head: readonly StreamItem[],
+  isTurnActive: boolean,
+  activeTurnId: string | null | undefined,
+): boolean {
+  const last = tail.at(-1) ?? null;
+  const first = head[0] ?? null;
+  const activeTurnIsAnother = Boolean(activeTurnId && last?.turnId && activeTurnId !== last.turnId);
+  if (first) {
+    return !isTurnBoundary(last, first) && !activeTurnIsAnother;
+  }
+  return isTurnActive && (last?.turnId === undefined || activeTurnId === last.turnId);
 }
 
-/** Source messages reach plugins before any Markdown splitting or Overview grouping. */
+function resolveThoughtActivity(input: PresentationInput) {
+  const latest = input.head.at(-1) ?? input.tail.at(-1);
+  const thoughtTurn = latest?.kind === "thought" ? latest.turnId : undefined;
+  const identified = thoughtTurn !== undefined && input.activeTurnId !== undefined;
+  const replaced = identified && thoughtTurn !== input.activeTurnId;
+  const active = input.isTurnActive && !replaced;
+  const streaming = active && !input.hasPendingPermission;
+  // Cache restore puts the former live head in history. A directory-only
+  // completion still has to reach plugins before they project those rows.
+  const retained = input.tail.at(-1);
+  const cachedThinking = retained?.kind === "thought" && retained.status === "loading";
+  const historyIsLatest = input.head.length === 0;
+  const keepLatest = streaming && cachedThinking && historyIsLatest;
+  return { active, streaming, activeHistoryThought: keepLatest ? retained : undefined };
+}
+
+/** Source messages reach plugins before display projection. */
 export function createStreamPresentation() {
   const userMessageCache = new WeakMap<UserMessageItem, UserMessageItem>();
+  const legacyNotificationCache = new WeakMap<AgentToolCallItem, AgentToolCallItem>();
 
   function presentUserMessage(item: UserMessageItem): UserMessageItem {
     const cached = userMessageCache.get(item);
@@ -67,118 +119,169 @@ export function createStreamPresentation() {
     return projected;
   }
 
-  const blocksBySource = new WeakMap<AssistantMessageItem, AssistantMessageItem[]>();
-  let liveSources = new Map<string, AssistantMessageItem>();
-  let historySource: StreamItem[] | undefined;
-  let historyTransform: TimelineItemTransform | undefined;
-  let historyRows: StreamItem[] = [];
-  let displayTail: StreamItem[] = [];
-  let displayHistory: StreamItem[] | undefined;
-  let promotedRows: StreamItem[] = [];
-  let preparedTail: StreamItem[] | undefined;
-  let preparedLevel: ToolCallDetailLevel | undefined;
-  let preparedHistory: PreparedToolCallHistory | null = null;
-
-  /**
-   * One display row per Markdown block. Each block renders on its own, so a construct
-   * that needs context from another block does not resolve: `splitMarkdownBlocks` keeps
-   * link reference definitions with the block that uses them, but a reference pointing
-   * at a definition several blocks away renders as literal text. Streamed messages
-   * always behaved this way; history now matches them.
-   */
-  function nativeBlocks(item: StreamItem): StreamItem[] {
-    if (item.kind === "user_message") return [presentUserMessage(item)];
-    if (item.kind !== "assistant_message") return [item];
-    const cached = blocksBySource.get(item);
+  // COMPAT(agentNotificationMetadata): added in v0.18.1, remove after 2027-06-01.
+  function presentLegacyNotification(item: AgentToolCallItem, message: AgentMessage): StreamItem {
+    const cached = legacyNotificationCache.get(item);
     if (cached) return cached;
-    const previousSource = liveSources.get(item.id);
-    const previous = previousSource && blocksBySource.get(previousSource);
-    // Parse only the growing last block on append, as the old live reducer did.
-    // Canonical text replacements are parsed afresh instead of joining fragments.
-    const isAppend = previousSource && previous && item.text.startsWith(previousSource.text);
-    let prefix: AssistantMessageItem[] = [];
-    let growingText = item.text;
-    if (isAppend) {
-      prefix = previous.slice(0, -1);
-      growingText =
-        previous[previous.length - 1]!.text + item.text.slice(previousSource.text.length);
-    }
-    const parsed = splitMarkdownBlocks(growingText);
-    // Whitespace-only text has no block, and a message still owns exactly one row.
-    const textBlocks = parsed.length > 0 || prefix.length > 0 ? parsed : [""];
-
-    const blocks = [...prefix];
-    for (const [offset, text] of textBlocks.entries()) {
-      const index = prefix.length + offset;
-      let blockText = text;
-      if (offset === textBlocks.length - 1) {
-        // The split drops trailing blank lines, including a line break followed only
-        // by the next line's indent. Keep them so the next append continues that line.
-        const trailingBlankLines = /\n\s*$/.exec(item.text)?.[0] ?? "";
-        blockText += trailingBlankLines;
-      }
-      const existing = previous?.[index];
-      const id = `${item.id}:block:${index}`;
-      if (existing?.text === blockText && isReusableBlock(existing, item, id)) {
-        blocks.push(existing);
-        continue;
-      }
-      blocks.push({
-        ...item,
-        id,
-        blockGroupId: item.id,
-        blockIndex: index,
-        text: blockText,
-      });
-    }
-    blocksBySource.set(item, blocks);
-    return blocks;
+    const { agentMessage: _legacy, ...data } = item.payload.data;
+    const presented: AgentToolCallItem = {
+      ...item,
+      payload: { source: "agent", data: { ...data, ...legacyAgentNotificationToolCall(message) } },
+    };
+    legacyNotificationCache.set(item, presented);
+    return presented;
   }
 
-  return (input: PresentationInput) => {
-    // Retained history is not reprojected or regrouped on each live text update.
-    if (historySource !== input.tail || historyTransform !== input.transform) {
-      // One rendering path: history splits the same way the live head does, and
-      // `blocksBySource` keeps both the live block identities and the split cost
-      // from being paid again when only the tail's array identity changed.
-      historyRows = projectPluginTimelineItems(input.tail, input.transform).flatMap<StreamItem>(
-        nativeBlocks,
+  let historySource: StreamItem[] | undefined;
+  let historyThought: StreamItem | undefined;
+  let historyTransform: TimelineItemTransform | undefined;
+  let historyRows: StreamItem[] = [];
+  let preparedTail: StreamItem[] | undefined;
+  let preparedAutoExpandReasoning: boolean | undefined;
+  let preparedLevel: ToolCallDetailLevel | undefined;
+  let preparedHistory: PreparedToolCallHistory | null = null;
+  let historyGroupHosts: ReadonlyMap<string, string> = new Map();
+  let collapsedSource: StreamItem[] | undefined;
+  let collapsedIsLatestTurnOpen = false;
+  let collapsedExpandedHostIds: ReadonlySet<string> | undefined;
+  let collapsedUnfoldedHostIds: ReadonlySet<string> | undefined;
+  let collapsed: TurnCollapse | undefined;
+
+  function presentRows(item: StreamItem): StreamItem[] {
+    if (isAgentToolCallItem(item)) {
+      const message = getIncomingAgentMessage(item);
+      if (message) {
+        return [
+          {
+            kind: "user_message",
+            id: item.id,
+            turnId: item.turnId,
+            timelineCursor: item.timelineCursor,
+            timestamp: item.timestamp,
+            text: message.text,
+            sender: message.sender,
+          },
+        ];
+      }
+      const legacy = item.payload.data.agentMessage;
+      if (legacy) return [presentLegacyNotification(item, legacy)];
+    }
+    return [item.kind === "user_message" ? presentUserMessage(item) : item];
+  }
+
+  function collapse(
+    projection: ToolCallDetailProjection,
+    input: PresentationInput,
+  ): Omit<StreamPresentation, "readingRowReplacements"> {
+    if (input.display !== "collapseTurns") {
+      return { ...projection, turns: NO_COLLAPSED_TURNS };
+    }
+    const isLatestTurnOpen = isLatestTurnOpenInStream(
+      projection.tail,
+      projection.head,
+      input.isTurnActive,
+      input.activeTurnId,
+    );
+    if (
+      !collapsed ||
+      collapsedSource !== projection.tail ||
+      collapsedIsLatestTurnOpen !== isLatestTurnOpen ||
+      collapsedExpandedHostIds !== input.expandedTurnHostIds ||
+      collapsedUnfoldedHostIds !== (input.unfoldedTurnHostIds ?? NO_HOSTS)
+    ) {
+      collapsed = collapseTurns({
+        tail: projection.tail,
+        isLatestTurnOpen,
+        expandedHostIds: input.expandedTurnHostIds,
+        unfoldedHostIds: input.unfoldedTurnHostIds ?? NO_HOSTS,
+        getGroupedCalls: (itemId) => projection.groupsByHostId.get(itemId)?.run.calls,
+        previousSummaryRowsByHostId:
+          collapsed?.summaryRowsByHostId ?? NO_COLLAPSED_TURNS.summaryRowsByHostId,
+      });
+      collapsedSource = projection.tail;
+      collapsedIsLatestTurnOpen = isLatestTurnOpen;
+      collapsedExpandedHostIds = input.expandedTurnHostIds;
+      collapsedUnfoldedHostIds = input.unfoldedTurnHostIds ?? NO_HOSTS;
+    }
+    const { tail, ...turns } = collapsed;
+    if (turns.nestedItemIds.size === 0) return { ...projection, tail, turns };
+    // Opening a turn reveals its raw calls; those rows must not become group hosts again.
+    const withoutExpandedRows = (groups: StreamPresentation["groupsByHostId"]) => ({
+      size: groups.size - [...turns.nestedItemIds].filter((id) => groups.has(id)).length,
+      get: (id: string) => (turns.nestedItemIds.has(id) ? undefined : groups.get(id)),
+      has: (id: string) => !turns.nestedItemIds.has(id) && groups.has(id),
+    });
+    return {
+      ...projection,
+      tail,
+      turns,
+      groupsByHostId: withoutExpandedRows(projection.groupsByHostId),
+      historyGroupUpdatesByHostId: withoutExpandedRows(projection.historyGroupUpdatesByHostId),
+    };
+  }
+
+  return (input: PresentationInput): StreamPresentation => {
+    const level: ToolCallDetailLevel = input.display === "full" ? "detailed" : "overview";
+    const head: StreamItem[] = [];
+    const { active, streaming, activeHistoryThought } = resolveThoughtActivity(input);
+    const historyChanged = historySource !== input.tail || historyTransform !== input.transform;
+    if (historyChanged || historyThought !== activeHistoryThought) {
+      const history = finalizeActiveThoughts(input.tail, activeHistoryThought);
+      historyRows = projectPluginTimelineItems(history, input.transform).flatMap<StreamItem>(
+        (item) => presentRows(item),
       );
       historySource = input.tail;
       historyTransform = input.transform;
+      historyThought = activeHistoryThought;
     }
-    const head: StreamItem[] = [];
-    const promoted: StreamItem[] = [];
-    const nextLiveSources = new Map<string, AssistantMessageItem>();
-    for (const item of projectPluginTimelineItems(input.head, input.transform, "streaming")) {
-      const blocks = nativeBlocks(item);
-      if (item.kind === "assistant_message") nextLiveSources.set(item.id, item);
-      if (item.kind === "assistant_message" && blocks.length > 1) {
-        promoted.push(...blocks.slice(0, -1));
-        head.push(blocks[blocks.length - 1]!);
-      } else {
-        head.push(...blocks);
-      }
+    let live = input.head;
+    if (!streaming) live = finalizeActiveThoughts(live);
+    for (const item of projectPluginTimelineItems(live, input.transform, "streaming")) {
+      const blocks = presentRows(item);
+      head.push(...blocks);
     }
-    liveSources = nextLiveSources;
-    const nextPromoted = retainItems(promotedRows, promoted);
-    if (displayHistory !== historyRows || nextPromoted !== promotedRows) {
-      displayTail = historyRows;
-      if (nextPromoted.length > 0) displayTail = [...historyRows, ...nextPromoted];
-      displayHistory = historyRows;
-      promotedRows = nextPromoted;
+    if (
+      preparedTail !== historyRows ||
+      preparedLevel !== level ||
+      preparedAutoExpandReasoning !== input.autoExpandReasoning
+    ) {
+      preparedHistory = prepareToolCallHistory(level, historyRows, input.autoExpandReasoning);
+      historyGroupHosts = preparedHistory
+        ? groupedRowHosts(preparedHistory.grouped.tail, preparedHistory.grouped.groupsByHostId)
+        : new Map();
+      preparedTail = historyRows;
+      preparedLevel = level;
+      preparedAutoExpandReasoning = input.autoExpandReasoning;
     }
-    if (preparedTail !== displayTail || preparedLevel !== input.level) {
-      preparedHistory = prepareToolCallHistory(input.level, displayTail);
-      preparedTail = displayTail;
-      preparedLevel = input.level;
-    }
-    return projectToolCallDetailLevel({
-      level: input.level,
-      tail: displayTail,
+    const projection = projectToolCallDetailLevel({
+      level,
+      tail: historyRows,
       head,
       preparedHistory,
-      isTurnActive: input.isTurnActive,
+      isTurnActive: active,
     });
+    const result = collapse(projection, input);
+    // Only the trailing retained group can absorb head rows. Reuse the retained
+    // index across streaming updates rather than walking the full history again.
+    const last = projection.tail.at(-1);
+    const liveGroupHosts = groupedRowHosts(
+      last ? [last, ...projection.head] : projection.head,
+      projection.groupsByHostId,
+    );
+    const retainedGroupHosts = historyGroupHosts;
+    return {
+      ...result,
+      readingRowReplacements: {
+        get(id) {
+          if (result.turns.nestedItemIds.has(id)) return undefined;
+          const groupHost = liveGroupHosts.get(id) ?? retainedGroupHosts.get(id) ?? id;
+          return (
+            result.turns.hostIdByHiddenRowId.get(id) ??
+            result.turns.hostIdByHiddenRowId.get(groupHost) ??
+            (groupHost === id ? undefined : groupHost)
+          );
+        },
+      },
+    };
   };
 }

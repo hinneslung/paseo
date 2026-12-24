@@ -18,6 +18,7 @@ export interface ProbeResponseLike {
 
 export interface ProbeRequestInit {
   headers?: Record<string, string>;
+  signal?: AbortSignal;
 }
 
 export type FetchLike = (url: string, init?: ProbeRequestInit) => Promise<ProbeResponseLike>;
@@ -38,8 +39,14 @@ interface UnsupportedEndpointCandidate {
 }
 
 interface ProbeResult extends DaemonStatusInfo {
-  status: "ok" | "unauthorized" | "unreachable";
+  // "busy" is a reachable daemon that is still starting (503) or throttling
+  // probes (429): distinct from bad credentials and from an absent daemon.
+  status: "ok" | "unauthorized" | "busy" | "unreachable";
 }
+
+export type DaemonPasswordProbeStatus = "valid" | "invalid" | "unavailable";
+
+const PROBE_TIMEOUT_MS = 2500;
 
 export interface DiscoverDaemonEndpointInput {
   settingEndpoint?: string | null;
@@ -135,16 +142,22 @@ export async function probeDaemonStatus(input: {
   endpoint: string;
   password?: string | null;
   fetch?: FetchLike;
+  timeoutMs?: number;
 }): Promise<ProbeResult> {
   const fetchImpl = input.fetch ?? defaultFetch;
   const headers = input.password ? { Authorization: `Bearer ${input.password}` } : undefined;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), input.timeoutMs ?? PROBE_TIMEOUT_MS);
   try {
-    const response = await fetchImpl(
-      `http://${input.endpoint}/api/status`,
-      headers ? { headers } : undefined,
-    );
+    const response = await fetchImpl(`http://${input.endpoint}/api/status`, {
+      ...(headers ? { headers } : {}),
+      signal: controller.signal,
+    });
     if (response.status === 401) {
       return { status: "unauthorized", serverId: null, version: null };
+    }
+    if (response.status === 429 || response.status === 503) {
+      return { status: "busy", serverId: null, version: null };
     }
     if (response.status !== 200) {
       return { status: "unreachable", serverId: null, version: null };
@@ -153,7 +166,32 @@ export async function probeDaemonStatus(input: {
     return { status: "ok", ...info };
   } catch {
     return { status: "unreachable", serverId: null, version: null };
+  } finally {
+    clearTimeout(timer);
   }
+}
+
+export async function probeDaemonPasswordStatus(input: {
+  endpoint: string;
+  password: string;
+  fetch?: FetchLike;
+  timeoutMs?: number;
+}): Promise<DaemonPasswordProbeStatus> {
+  const probe = await probeDaemonStatus({
+    endpoint: input.endpoint,
+    password: input.password,
+    fetch: input.fetch,
+    timeoutMs: input.timeoutMs,
+  });
+  if (probe.status === "ok") {
+    return "valid";
+  }
+  if (probe.status === "unauthorized") {
+    return "invalid";
+  }
+  // Busy (still starting/throttled) and unreachable both mean "not answered":
+  // the caller must not report the password as incorrect.
+  return "unavailable";
 }
 
 export async function validateDaemonPassword(input: {
@@ -161,12 +199,7 @@ export async function validateDaemonPassword(input: {
   password: string;
   fetch?: FetchLike;
 }): Promise<boolean> {
-  const probe = await probeDaemonStatus({
-    endpoint: input.endpoint,
-    password: input.password,
-    fetch: input.fetch,
-  });
-  return probe.status === "ok";
+  return (await probeDaemonPasswordStatus(input)) === "valid";
 }
 
 function addCandidate(
@@ -222,6 +255,20 @@ export async function discoverDaemonEndpoint(
     firstParsed ??= parsed;
 
     const probe = await probeDaemonStatus({ endpoint: parsed.endpoint, fetch: input.fetch });
+    if (probe.status === "busy") {
+      // A busy daemon answered: pin this candidate instead of silently
+      // switching to the next one. Password need is unknown until startup
+      // finishes; the bridge transport prompts on 4401 if one is required.
+      return {
+        endpoint: parsed.endpoint,
+        source: parsed.source,
+        requiresPassword: false,
+        available: true,
+        serverId: null,
+        version: null,
+        unsupportedMessage: null,
+      };
+    }
     if (probe.status === "ok" || probe.status === "unauthorized") {
       return {
         endpoint: parsed.endpoint,

@@ -1,12 +1,16 @@
-import type { ToolCallTimelineItem } from "./agent-types.js";
-import { getPaseoToolLeafName, isPaseoToolName } from "./tool-name-normalization.js";
+import type { McpToolIdentity, ToolCallTimelineItem } from "./agent-types.js";
+import { buildPaseoToolDisplay } from "./paseo-tool-presentation/index.js";
 import { stripCwdPrefix } from "./path-utils.js";
+import { isSpeakToolName } from "./tool-name-normalization.js";
 
 export type ToolCallDisplayInput = Pick<
   ToolCallTimelineItem,
   "name" | "status" | "error" | "metadata" | "detail"
 > & {
+  mcp?: McpToolIdentity;
   cwd?: string;
+  /** Title of the agent a Paseo call targets, when the caller knows it. */
+  targetAgentTitle?: string;
 };
 
 export interface ToolCallDisplayModel {
@@ -32,12 +36,6 @@ function humanizeToolName(name: string): string {
   const trimmed = name.trim();
   if (!trimmed) {
     return name;
-  }
-  if (isPaseoToolName(trimmed)) {
-    const leaf = getPaseoToolLeafName(trimmed);
-    if (leaf) {
-      return humanizeToolName(leaf);
-    }
   }
   if (/[:./]/.test(trimmed) || trimmed.includes("__")) {
     return trimmed;
@@ -150,15 +148,37 @@ function buildUnknownDetailOverride(input: ToolCallDisplayInput): DetailDisplay 
   return {};
 }
 
+/** The label for a call that no catalog entry or detail names. */
+function buildToolName(name: string, mcp: McpToolIdentity | undefined): string {
+  // Speak is Paseo's voice tool and reads as its own action on every provider.
+  if (mcp && !isSpeakToolName(mcp.tool)) {
+    return `${mcp.server}.${mcp.tool}`;
+  }
+  return humanizeToolName(name);
+}
+
 export function buildToolCallDisplayModel(input: ToolCallDisplayInput): ToolCallDisplayModel {
+  const errorText = input.status === "failed" ? formatErrorText(input.error) : undefined;
+  const paseoDisplay = buildPaseoToolDisplay({
+    toolName: input.name,
+    mcp: input.mcp,
+    detail: input.detail,
+    targetAgentTitle: input.targetAgentTitle,
+  });
+  if (paseoDisplay) {
+    return {
+      displayName: paseoDisplay.displayName,
+      ...(paseoDisplay.summary ? { summary: paseoDisplay.summary } : {}),
+      ...(errorText ? { errorText } : {}),
+    };
+  }
   const canonicalDisplay = buildCanonicalDetailDisplay(input);
   const unknownDetailOverride = buildUnknownDetailOverride(input);
   const displayName =
     unknownDetailOverride.displayName ??
     canonicalDisplay.displayName ??
-    humanizeToolName(input.name);
+    buildToolName(input.name, input.mcp);
   const summary = unknownDetailOverride.summary ?? canonicalDisplay.summary;
-  const errorText = input.status === "failed" ? formatErrorText(input.error) : undefined;
 
   return {
     displayName,

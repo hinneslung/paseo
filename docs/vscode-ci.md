@@ -25,8 +25,7 @@ Because it is standalone, `vscode.yml` must still match `ci.yml`'s conventions:
 - **Concurrency:** `ci-${{ github.workflow }}-${{ github.ref }}`,
   `cancel-in-progress` on pull requests.
 - **Shared install:** a `.github/actions/npm-install` composite action wraps the
-  Electron-retry `npm ci` for bash and pwsh, so the cross-platform retry loop is
-  defined once instead of copy-pasted per job.
+  repository's `scripts/npm-retry.mjs ci` on Linux and Windows.
 
 ## Publish workflow
 
@@ -44,7 +43,7 @@ Publish tags must satisfy all of the workflow's guards:
   when that environment has protection rules configured; naming the environment
   in the workflow does not create an approval gate by itself.
 
-The five non-extension workflows with broad `v*` push-tag triggers explicitly
+The six GitHub workflows and the EAS mobile workflow with broad `v*` push-tag triggers explicitly
 exclude `vscode-v*`, so an extension release selects only this publisher.
 
 Use a tag push for extension releases. A normal `workflow_dispatch` reruns a
@@ -177,23 +176,6 @@ native window input, a non-elevated VS Code, and Windows paths.
 The VS Code webview exposes almost no UI Automation tree, so target pixels from
 the screenshot. Background clicks land; keystrokes need a foreground click on the
 field, then foreground `type_text`.
-
-## Implementation order
-
-1. **WS1 — done.** `.github/actions/npm-install` composite; `vscode.yml` has
-   aligned triggers, three jobs, and the shared install action.
-2. **WS2 — done.** `vscode-smoke` runs on ubuntu and windows; Linux uses
-   `xvfb-run -a`; the VS Code test download is cached.
-3. **WS3 — done.** The daemon helper boots a password-protected daemon, writes
-   `~/.paseo/config.json`, wires `PASEO_PASSWORD`, and the smoke wires
-   `PASEO_VSCODE_TEST_PASSWORD` for the bridge round-trip.
-4. **WS4 — done.** `vscode-e2e` runs the CDP/Playwright harness on ubuntu and
-   implements deterministic workspace-open and mock-agent rich transcript/file
-   link specs.
-5. **Remaining.** Optionally add Windows coverage for Layer 3 after proving the
-   CDP workflow is stable there.
-6. **Docs.** Keep this doc and [testing.md](testing.md) current as the remaining
-   items land.
 
 ## Risk flags
 

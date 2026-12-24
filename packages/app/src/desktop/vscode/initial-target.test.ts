@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  resolvePinnedBridgeServerId,
   resolveVscodeWorkspaceMatch,
   resolveVscodeWorkspaceMatchState,
   resolveVscodeStartupAction,
@@ -50,6 +51,24 @@ interface StartupActionCase {
   autoOpen?: VscodeAutoOpenState;
   expected: VscodeStartupAction;
 }
+
+describe("resolvePinnedBridgeServerId", () => {
+  it("does not substitute an older bridge or a direct connection for the configured endpoint", () => {
+    const hosts = [
+      {
+        serverId: "old",
+        connections: [{ type: "directTcpBridge" as const, id: "old", endpoint: "localhost:6767" }],
+      },
+      {
+        serverId: "other",
+        connections: [{ type: "directTcp" as const, id: "direct", endpoint: "localhost:8888" }],
+      },
+    ];
+    expect(resolvePinnedBridgeServerId(hosts, "localhost:8888")).toBeNull();
+    expect(resolvePinnedBridgeServerId(hosts, "LOCALHOST:6767")).toBe("old");
+    expect(resolvePinnedBridgeServerId(hosts, undefined)).toBeUndefined();
+  });
+});
 
 describe("resolveVscodeWorkspaceMatch", () => {
   it("matches a VS Code folder to a single workspace by project root", () => {
@@ -270,6 +289,27 @@ describe("resolveVscodeWorkspaceMatchState", () => {
 describe("resolveVscodeStartupAction", () => {
   const cases: StartupActionCase[] = [
     {
+      name: "matches a standalone workspace without a project before opening a new one",
+      folders: ["/scratch"],
+      hosts: [
+        host({
+          hasHydratedAgents: false,
+          workspaces: [
+            { id: "solo", projectId: null, projectRootPath: null, workspaceDirectory: "/scratch" },
+          ],
+        }),
+      ],
+      hasConnectedHost: true,
+      expected: { kind: "redirect", match: { serverId: "server-1", workspaceId: "solo" } },
+    },
+    {
+      name: "waits for agent cwd matches before opening an unknown folder",
+      folders: ["/scratch"],
+      hosts: [host({ hasHydratedAgents: false })],
+      hasConnectedHost: true,
+      expected: { kind: "wait", status: "loading-workspaces", detail: null },
+    },
+    {
       name: "returns none when VS Code did not provide a usable folder",
       folders: ["", "   "],
       hosts: [],
@@ -320,6 +360,17 @@ describe("resolveVscodeStartupAction", () => {
       hasConnectedHost: false,
       autoOpen: { status: "pending", folder: "/repo/app/", message: null },
       expected: { kind: "wait", status: "opening", detail: null },
+    },
+    {
+      name: "recovers when a replacement client confirms an open whose reply was lost",
+      folders: ["/repo/app"],
+      hosts: [host({ workspaces: [workspace("workspace-main", "project-app", "/repo/app")] })],
+      hasConnectedHost: true,
+      autoOpen: { status: "error", folder: "/repo/app", message: "Daemon client closed" },
+      expected: {
+        kind: "redirect",
+        match: { serverId: "server-1", workspaceId: "workspace-main" },
+      },
     },
     {
       name: "surfaces an error for the current folder",

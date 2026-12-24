@@ -1,5 +1,8 @@
 import type {
   OmpAgentMessage,
+  OmpEventFilter,
+  OmpEventFilterResult,
+  OmpExtensionUiResponse,
   OmpModel,
   OmpPromptAck,
   OmpRpcHostToolDefinition,
@@ -18,13 +21,14 @@ export interface OmpRuntimeLaunch {
   cwd: string;
   argv: string[];
   env?: Record<string, string>;
+  /** Start OMP as `[...wrap, ...argv]`. */
+  wrap?: readonly [string, ...string[]];
   protocolMode?: "rpc" | "rpc-ui";
   model?: string;
   thinkingOptionId?: string;
   modeId?: string;
   session?: string;
   noSession?: boolean;
-  systemPrompt?: string;
   extraArgs?: string[];
 }
 
@@ -32,6 +36,8 @@ export interface OmpStartSessionInput {
   cwd: string;
   signal?: AbortSignal;
   env?: Record<string, string>;
+  /** The agent's launch wrap; every OMP process started for the agent runs behind it. */
+  wrap?: readonly [string, ...string[]];
   protocolMode?: "rpc" | "rpc-ui";
   model?: string;
   thinkingOptionId?: string;
@@ -42,16 +48,21 @@ export interface OmpStartSessionInput {
   extraArgs?: string[];
 }
 
+export interface OmpPromptInput {
+  message: string;
+  images?: Array<{ type: "image"; data: string; mimeType: string }>;
+  streamingBehavior?: "steer" | "followUp";
+}
+
 export interface OmpRuntimeSession {
   readonly environment: Record<string, string>;
   onEvent(callback: (event: OmpRuntimeEvent) => void): () => void;
-  prompt(
-    message: string,
-    images?: Array<{ type: "image"; data: string; mimeType: string }>,
-  ): Promise<OmpPromptAck>;
+  // With streamingBehavior, a busy OMP queues the message instead of rejecting it, and an
+  // idle OMP starts a run with it.
+  prompt(input: OmpPromptInput): Promise<OmpPromptAck>;
   compact(customInstructions?: string): Promise<void>;
   setAutoCompaction(enabled: boolean): Promise<void>;
-  abort(): Promise<void>;
+  abort(canRetire?: () => boolean): Promise<void>;
   getState(): Promise<OmpSessionState>;
   setFastMode(enabled: boolean): Promise<{ enabled: boolean; active: boolean }>;
   getMessages(): Promise<OmpAgentMessage[]>;
@@ -61,6 +72,7 @@ export interface OmpRuntimeSession {
   getSessionStats(): Promise<OmpSessionStats>;
   getCommands(): Promise<OmpRpcSlashCommand[]>;
   setSubagentSubscription(level: OmpSubagentSubscriptionLevel): Promise<void>;
+  setEventFilter(filter: OmpEventFilter): Promise<OmpEventFilterResult>;
   setHostTools(tools: OmpRpcHostToolDefinition[]): Promise<string[]>;
   sendHostToolResult(result: OmpRpcHostToolResult): void;
   sendHostToolUpdate(update: OmpRpcHostToolUpdate): void;
@@ -71,15 +83,8 @@ export interface OmpRuntimeSession {
     message: string,
     images?: Array<{ type: "image"; data: string; mimeType: string }>,
   ): Promise<void>;
-  followUp(
-    message: string,
-    images?: Array<{ type: "image"; data: string; mimeType: string }>,
-  ): void;
   handoff(customInstructions?: string): Promise<void>;
-  respondToExtensionUiRequest(
-    id: string,
-    response: { value?: string; confirmed?: boolean; cancelled?: boolean },
-  ): void;
+  respondToExtensionUiRequest(id: string, response: OmpExtensionUiResponse): void;
   cancelExtensionUiRequest(id: string): void;
   close(): Promise<void>;
 }
@@ -100,8 +105,7 @@ export function buildOmpLaunch(input: {
   const argv = [...command];
 
   const protocolMode = input.session.protocolMode ?? "rpc";
-  const systemPrompt = input.session.systemPrompt?.trim();
-  appendOmpLaunchArgs(argv, input.session, protocolMode, systemPrompt);
+  appendOmpLaunchArgs(argv, input.session, protocolMode);
 
   return {
     cwd: input.session.cwd,
@@ -113,13 +117,13 @@ export function buildOmpLaunch(input: {
             ...input.session.env,
           }
         : undefined,
+    wrap: input.session.wrap,
     model: input.session.model,
     thinkingOptionId: input.session.thinkingOptionId,
     protocolMode,
     modeId: input.session.modeId,
     session: input.session.session,
     noSession: input.session.noSession,
-    systemPrompt,
     extraArgs: input.session.extraArgs,
   };
 }
@@ -128,7 +132,6 @@ function appendOmpLaunchArgs(
   argv: string[],
   session: OmpStartSessionInput,
   protocolMode: "rpc" | "rpc-ui",
-  systemPrompt: string | undefined,
 ): void {
   if (!hasModeFlag(argv)) {
     argv.push("--mode", protocolMode);
@@ -146,9 +149,6 @@ function appendOmpLaunchArgs(
     argv.push("--no-session");
   } else if (session.session) {
     argv.push("--session", session.session);
-  }
-  if (systemPrompt) {
-    argv.push("--append-system-prompt", systemPrompt);
   }
 }
 

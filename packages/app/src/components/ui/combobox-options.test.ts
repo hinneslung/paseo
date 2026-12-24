@@ -89,6 +89,19 @@ describe("filterAndRankComboboxOptions", () => {
     expect(filterAndRankComboboxOptions(options, "zzz")).toEqual([]);
   });
 
+  it("keeps a pinned option above better matches, and drops it when it does not match", () => {
+    const items = [
+      { id: "no-project", label: "No project", pinned: true },
+      { id: "projector", label: "projector" },
+      { id: "api", label: "api" },
+    ];
+    expect(filterAndRankComboboxOptions(items, "proj").map((o) => o.id)).toEqual([
+      "no-project",
+      "projector",
+    ]);
+    expect(filterAndRankComboboxOptions(items, "api").map((o) => o.id)).toEqual(["api"]);
+  });
+
   it("ranks word-boundary matches above mid-word substring matches", () => {
     const items = [
       { id: "happy", label: "happy" },
@@ -158,5 +171,18 @@ describe("combobox above-search ordering", () => {
       "/Users/me/project-b",
     ]);
     expect(getComboboxFallbackIndex(ordered.length, "below-search")).toBe(0);
+  });
+});
+
+describe("search-only option text", () => {
+  it("finds hidden search text while keeping title matches first", () => {
+    const bodyMatch = { id: "pr:7", label: "Fix parsing", searchText: "Release notes for 2024" };
+    const titleMatch = { id: "pr:8", label: "2024 release" };
+    expect(filterAndRankComboboxOptions([bodyMatch, titleMatch], "2024")).toEqual([
+      titleMatch,
+      bodyMatch,
+    ]);
+    expect(filterAndRankComboboxOptions([bodyMatch], "unrelated")).toEqual([]);
+    expect(filterAndRankComboboxOptions([bodyMatch], "parsing 2024")).toEqual([bodyMatch]);
   });
 });

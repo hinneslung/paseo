@@ -10,6 +10,7 @@ import { useReplicaQuery } from "@/data/query";
 import { queryClient as singletonQueryClient } from "@/data/query-client";
 import {
   normalizeProvidersSnapshotCwd,
+  providersSnapshotQuery,
   providersSnapshotQueryKey,
   providersSnapshotQueryRoot,
   fetchProvidersSnapshot,
@@ -33,7 +34,17 @@ export type SelectorOpenRefetchDecision = "refetch-stale" | "refetch-always";
 export function selectorOpenRefetchDecision(input: {
   entries: ProviderSnapshotEntry[] | undefined;
   selectedProvider: AgentProvider | null | undefined;
+  supportsBundledGoose?: boolean;
+  fixedProvider?: boolean;
 }): SelectorOpenRefetchDecision {
+  // A snapshot read lets the bundled adapter recheck Goose configuration on its host.
+  if (
+    input.supportsBundledGoose &&
+    (!input.fixedProvider || input.selectedProvider === "goose") &&
+    input.entries?.some((entry) => entry.provider === "goose" && entry.enabled)
+  ) {
+    return "refetch-always";
+  }
   if (!input.selectedProvider) {
     return "refetch-stale";
   }
@@ -52,7 +63,10 @@ interface UseProvidersSnapshotResult {
   error: string | null;
   supportsSnapshot: boolean;
   refresh: (providers?: AgentProvider[]) => Promise<void>;
-  refetchIfStale: (selectedProvider?: AgentProvider | null) => void;
+  refetchIfStale: (
+    selectedProvider?: AgentProvider | null,
+    options?: { fixedProvider?: boolean },
+  ) => void;
 }
 
 interface UseProvidersSnapshotOptions {
@@ -74,21 +88,23 @@ export function useProvidersSnapshot(
   const supportsSnapshot = useSessionStore(
     (state) => state.sessions[serverId ?? ""]?.serverInfo?.features?.providersSnapshot === true,
   );
+  const supportsBundledGoose = useSessionStore(
+    (state) => state.sessions[serverId ?? ""]?.serverInfo?.features?.gooseProvider === true,
+  );
 
   const queryKey = useMemo(() => providersSnapshotQueryKey(serverId, cwd), [cwd, serverId]);
 
   const snapshotQuery = useReplicaQuery({
-    queryKey,
-    // The content-hash cache already owns catalog and model identity.
-    structuralSharing: false,
+    ...providersSnapshotQuery({
+      serverId: serverId ?? "",
+      cwd,
+      client: () => {
+        if (!client || !serverId) throw new Error(t("workspace.terminal.hostDisconnected"));
+        return client;
+      },
+      queryClient,
+    }),
     enabled: Boolean(enabled && supportsSnapshot && serverId && client && isConnected),
-    pushEvent: "providers_snapshot_update",
-    queryFn: async ({ signal }) => {
-      if (!client || !serverId) {
-        throw new Error(t("workspace.terminal.hostDisconnected"));
-      }
-      return fetchProvidersSnapshot({ client, serverId, cwd, queryClient, signal });
-    },
   });
 
   const refreshMutation = useMutation({
@@ -115,10 +131,12 @@ export function useProvidersSnapshot(
   );
 
   const refetchIfStale = useCallback(
-    (selectedProvider?: AgentProvider | null) => {
+    (selectedProvider?: AgentProvider | null, refetchOptions?: { fixedProvider?: boolean }) => {
       const decision = selectorOpenRefetchDecision({
         entries: snapshotQuery.data?.entries,
         selectedProvider,
+        supportsBundledGoose,
+        fixedProvider: refetchOptions?.fixedProvider,
       });
       if (decision === "refetch-always") {
         void queryClient.refetchQueries({ queryKey, type: "active" });
@@ -126,7 +144,7 @@ export function useProvidersSnapshot(
       }
       void queryClient.refetchQueries({ queryKey, type: "active", stale: true });
     },
-    [queryClient, queryKey, snapshotQuery.data?.entries],
+    [queryClient, queryKey, snapshotQuery.data?.entries, supportsBundledGoose],
   );
 
   return {

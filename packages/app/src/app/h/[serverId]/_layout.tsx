@@ -1,5 +1,7 @@
 import { Redirect, Stack, useLocalSearchParams } from "expo-router";
 import { useHostRuntimeBootstrapState } from "@/app/_layout";
+import { getVscodeRuntimeConfig } from "@/desktop/vscode/host";
+import { resolvePinnedBridgeServerId } from "@/desktop/vscode/initial-target";
 import { HostRouteProvider } from "@/navigation/host-route-context";
 import { resolveStartupRoute } from "@/navigation/host-runtime-bootstrap";
 import { ThemedStack } from "@/navigation/themed-stack";
@@ -9,6 +11,8 @@ const HOST_STACK_SCREEN_OPTIONS = {
   headerShown: false,
   animation: "none" as const,
 };
+
+const SCREEN_OWNED_APPEARANCE = ["workspace/[workspaceId]/index"] as const;
 
 const AGENT_SCREEN_OPTIONS = { gestureEnabled: false };
 
@@ -26,6 +30,7 @@ function KnownHostRoute() {
     route: { kind: "host", serverId: routeServerId },
     startupBlocker: bootstrapState.startupBlocker,
     hostRegistryStatus,
+    pinnedServerId: resolvePinnedBridgeServerId(hosts, getVscodeRuntimeConfig()?.endpoint),
     hosts,
   });
 
@@ -34,7 +39,10 @@ function KnownHostRoute() {
   }
 
   const stack = (
-    <ThemedStack screenOptions={HOST_STACK_SCREEN_OPTIONS}>
+    <ThemedStack
+      screenOptions={HOST_STACK_SCREEN_OPTIONS}
+      screenOwnedAppearance={SCREEN_OWNED_APPEARANCE}
+    >
       <Stack.Screen name="index" />
       <Stack.Screen name="workspace/[workspaceId]/index" />
       <Stack.Screen name="agent/[agentId]" options={AGENT_SCREEN_OPTIONS} />

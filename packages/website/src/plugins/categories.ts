@@ -1,52 +1,77 @@
-export const CATEGORIES = [
-  {
-    slug: "daemon-management",
-    label: "Daemon management",
-    description: "Manage hosts, daemon jobs, resources, approvals, and MCP servers.",
-  },
-  {
-    slug: "themes",
-    label: "Themes",
-    description: "Change the app color scheme.",
-  },
-  {
-    slug: "providers",
-    label: "Providers",
-    description:
-      "Connect coding agents, ACP servers, and model routers, with account and quota fallback.",
-  },
-  {
-    slug: "orchestration",
-    label: "Orchestration",
-    description: "Coordinate agents, delegate work, and send messages across hosts.",
-  },
-  {
-    slug: "git",
-    label: "Git",
-    description: "Work with branches, worktrees, pull requests, stacks, diffs, and reviews.",
-  },
-  {
-    slug: "workspaces",
-    label: "Workspaces",
-    description: "Add workspace panels and tabs for boards, browsers, documents, and terminals.",
-  },
-  {
-    slug: "sidebar",
-    label: "Sidebar",
-    description: "Add sidebar items and panels for usage, notifications, pricing, and links.",
-  },
-  {
-    slug: "extras",
-    label: "Extras",
-    description: "Add presence, pets, puzzles, wellbeing reminders, and demos.",
-  },
-  {
-    slug: "utils",
-    label: "Utils",
-    description:
-      "Extend the composer and timeline with commands, prompts, skills, and small helpers.",
-  },
+import type { TFunction } from "i18next";
+import type { PluginRegistryIndex } from "@getpaseo/protocol/plugin-registry";
+
+export type PluginCategory = PluginRegistryIndex["categories"][number];
+export type CategorySlug = string;
+
+const FALLBACK_CATEGORY_SLUGS = [
+  "daemon-management",
+  "themes",
+  "providers",
+  "orchestration",
+  "git",
+  "workspaces",
+  "sidebar",
+  "extras",
+  "utils",
 ] as const;
 
-export type CategorySlug = (typeof CATEGORIES)[number]["slug"];
-export type Category = (typeof CATEGORIES)[number];
+export type KnownCategorySlug = (typeof FALLBACK_CATEGORY_SLUGS)[number];
+
+const KNOWN_CATEGORY_SLUG_SET = new Set<string>(FALLBACK_CATEGORY_SLUGS);
+
+export const FALLBACK_CATEGORIES: readonly PluginCategory[] = FALLBACK_CATEGORY_SLUGS.map(
+  (slug) => ({ slug, label: slug }),
+);
+
+const VALID_CATEGORY_SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+/**
+ * Categories from the registry index in display order, dropping non-URL-safe slugs and falling
+ * back to the built-in slug list when `index.categories` is absent, empty, or has no valid slugs.
+ */
+export function resolveCategories(
+  categories: readonly PluginCategory[] | undefined,
+): PluginCategory[] {
+  const valid = (categories ?? []).filter((category) => VALID_CATEGORY_SLUG.test(category.slug));
+  return valid.length > 0 ? valid : [...FALLBACK_CATEGORIES];
+}
+
+export function isKnownCategorySlug(slug: string): slug is KnownCategorySlug {
+  return KNOWN_CATEGORY_SLUG_SET.has(slug);
+}
+
+/** Category entry for `slug` in `categories`, or `null` when unlisted. */
+export function findCategory(
+  slug: string,
+  categories: readonly PluginCategory[] = FALLBACK_CATEGORIES,
+): PluginCategory | null {
+  return categories.find((category) => category.slug === slug) ?? null;
+}
+
+/** Category slug when `slug` exists in `categories`, or `null` when unlisted. */
+export function getCategory(
+  slug: string,
+  categories: readonly PluginCategory[] = FALLBACK_CATEGORIES,
+): CategorySlug | null {
+  return findCategory(slug, categories)?.slug ?? null;
+}
+
+/** Localized label for known site categories, falling back to the registry label or slug. */
+export function categoryLabel(
+  category: PluginCategory | string,
+  t: TFunction,
+  categories: readonly PluginCategory[] = FALLBACK_CATEGORIES,
+): string {
+  const slug = typeof category === "string" ? category : category.slug;
+  if (isKnownCategorySlug(slug)) return t(`plugins.categories.${slug}.label`);
+  if (typeof category !== "string") return category.label;
+  return findCategory(slug, categories)?.label ?? slug;
+}
+
+/** Localized description for known site categories, falling back to the registry description or label. */
+export function categoryDescription(category: PluginCategory, t: TFunction): string {
+  if (isKnownCategorySlug(category.slug))
+    return t(`plugins.categories.${category.slug}.description`);
+  return category.description ?? category.label;
+}

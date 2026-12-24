@@ -21,6 +21,14 @@ function encodeBinaryToBase64(data: Uint8Array | ArrayBuffer): string {
   return globalThis.btoa(binary);
 }
 
+function isLoopbackTcpEndpoint(endpoint: string): boolean {
+  const trimmed = endpoint.trim().toLowerCase();
+  const host = trimmed.startsWith("[")
+    ? trimmed.slice(1, trimmed.indexOf("]"))
+    : trimmed.slice(0, trimmed.lastIndexOf(":"));
+  return host === "localhost" || host === "::1" || host.startsWith("127.");
+}
+
 function decodeBase64ToBytes(base64: string): Uint8Array {
   const binary = globalThis.atob(base64);
   const bytes = new Uint8Array(binary.length);
@@ -44,6 +52,9 @@ export function buildDesktopDaemonTransportUrl(target: DesktopDaemonTransportTar
     }
   } else {
     url.searchParams.set("path", target.transportPath);
+    if (target.serverId) {
+      url.searchParams.set("serverId", target.serverId);
+    }
   }
   return url.toString();
 }
@@ -66,9 +77,11 @@ export function parseDesktopDaemonTransportUrl(url: string): DesktopDaemonTransp
   if ((transportType !== "socket" && transportType !== "pipe") || !transportPath) {
     throw new Error(`Invalid desktop transport target: ${url}`);
   }
+  const serverId = parsed.searchParams.get("serverId")?.trim() || undefined;
   return {
     transportType,
     transportPath,
+    ...(serverId ? { serverId } : {}),
   };
 }
 
@@ -181,6 +194,12 @@ export function createDesktopDaemonTransportFactory(
     })();
 
     const transport: DaemonTransport = {
+      // Remote SSH and LAN TCP forward bytes across the network; sockets, pipes,
+      // and loopback TCP (the VS Code bridge's pinned endpoint) stay on this machine.
+      local:
+        target.transportType === "tcp"
+          ? isLoopbackTcpEndpoint(target.endpoint)
+          : target.transportType !== "ssh",
       send: (data) => {
         if (!didEmitOpen) {
           return;

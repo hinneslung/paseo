@@ -1,8 +1,10 @@
 import { createHook } from "node:async_hooks";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import {
+  existsSync,
   mkdtempSync,
   mkdirSync,
+  readdirSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -11,6 +13,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { isPlatform } from "../test-utils/platform.js";
 import { startPathContainmentMetrics, stopPathContainmentMetrics } from "./path.js";
@@ -19,6 +22,7 @@ import {
   searchDirectoryEntries,
   WORKSPACE_SEARCH_HIDDEN_DIRECTORIES,
 } from "./directory-suggestions.js";
+import type { FilesystemEntry, ReadDirectory } from "./search-filesystem.js";
 
 const isWindows = isPlatform("win32");
 const filesystemRootDirectoryName = isWindows ? "Windows" : "usr";
@@ -697,6 +701,149 @@ describe("absolute directory-path configuration", () => {
   });
 });
 
+describe("home search with excluded discovery paths", () => {
+  let homeDir: string;
+  let libraryDir: string;
+
+  beforeEach(() => {
+    homeDir = realpathSync.native(mkdtempSync(path.join(tmpdir(), "directory-excluded-")));
+    libraryDir = path.join(homeDir, "Library");
+    mkdirSync(path.join(libraryDir, "sub", "match-me"), { recursive: true });
+    mkdirSync(path.join(homeDir, "projects", "other"), { recursive: true });
+  });
+
+  afterEach(() => {
+    rmSync(homeDir, { recursive: true, force: true });
+  });
+
+  function searchHome(query: string) {
+    return searchDirectoryEntries({
+      root: homeDir,
+      query,
+      pathFormat: "absolute",
+      includeDirectories: true,
+      includeFiles: false,
+      pathQueryPolicy: "rooted",
+      rootAliases: ["~"],
+      blankQueryBehavior: "none",
+      confidentResultScanThreshold: 5_000,
+      excludedDiscoveryPaths: [libraryDir],
+    }).then((entries) => entries.map((entry) => entry.path));
+  }
+
+  it("does not discover entries inside an excluded path", async () => {
+    await expect(searchHome("match")).resolves.toEqual([]);
+    await expect(searchHome("~")).resolves.toEqual([path.join(homeDir, "projects")]);
+  });
+
+  it("excludes by path, so a nested directory with the same name is still discovered", async () => {
+    const nested = path.join(homeDir, "projects", "game", "Library", "match-me");
+    mkdirSync(nested, { recursive: true });
+
+    await expect(searchHome("match")).resolves.toEqual([nested]);
+  });
+
+  // POSIX-only: creates and follows a symlink fixture.
+  it.skipIf(isWindows)("does not discover an excluded path through a symlink", async () => {
+    symlinkSync(path.join(libraryDir, "sub"), path.join(homeDir, "link"), "dir");
+
+    await expect(searchHome("match")).resolves.toEqual([]);
+  });
+
+  it("resolves an exact typed path inside an excluded path", async () => {
+    await expect(searchHome("~/Library/sub/match-me")).resolves.toEqual([
+      path.join(libraryDir, "sub", "match-me"),
+    ]);
+  });
+
+  it("lists one level when browsing inside an excluded path", async () => {
+    await expect(searchHome("~/Library/")).resolves.toEqual([
+      libraryDir,
+      path.join(libraryDir, "sub"),
+    ]);
+    await expect(searchHome("~/Library/su")).resolves.toEqual([path.join(libraryDir, "sub")]);
+  });
+});
+
+describe("rooted queries with a typed parent", () => {
+  let homeDir: string;
+
+  beforeEach(() => {
+    homeDir = realpathSync.native(mkdtempSync(path.join(tmpdir(), "directory-typed-parent-")));
+    mkdirSync(path.join(homeDir, "Developer", "pasta"), { recursive: true });
+    mkdirSync(path.join(homeDir, "Archive", "Developer", "pasta"), { recursive: true });
+  });
+
+  afterEach(() => {
+    rmSync(homeDir, { recursive: true, force: true });
+  });
+
+  it("walks only under the typed parent when it exists", async () => {
+    await expect(
+      searchAbsoluteDirectoryPaths({ homeDir, query: "~/Developer/pas" }),
+    ).resolves.toEqual([path.join(homeDir, "Developer", "pasta")]);
+  });
+
+  it.for(["~/developer/pas", "~/developer/PASTA"])(
+    "returns the on-disk spelling exactly once for %s",
+    async (query, { skip }) => {
+      if (!existsSync(path.join(homeDir, "developer"))) {
+        skip("Requires a case-insensitive filesystem");
+      }
+      await expect(searchAbsoluteDirectoryPaths({ homeDir, query })).resolves.toEqual([
+        path.join(homeDir, "Developer", "pasta"),
+      ]);
+    },
+  );
+
+  it.for(["~/developer/pas", "~/developer/pasta", "~/developer/"])(
+    "keeps the visible spelling of a symlink for %s",
+    async (query, { skip }) => {
+      const link = path.join(homeDir, "developer");
+      if (existsSync(link)) skip("Requires a case-sensitive filesystem");
+      symlinkSync(path.join(homeDir, "Developer"), link, "junction");
+
+      const suggestions = await searchAbsoluteDirectoryPaths({ homeDir, query });
+      expect(suggestions).toContain(path.join(link, "pasta"));
+      expect(suggestions).not.toContain(path.join(homeDir, "Developer", "pasta"));
+    },
+  );
+
+  it("keeps a symlink under a parent whose spelling differs from the target's parent", async ({
+    skip,
+  }) => {
+    const parent = path.join(homeDir, "developer");
+    if (existsSync(parent)) skip("Requires a case-sensitive filesystem");
+    const target = path.join(homeDir, "Developer", "pasta");
+    const link = path.join(parent, "pasta");
+    mkdirSync(parent);
+    mkdirSync(path.join(target, "children"));
+    symlinkSync(target, link, "junction");
+
+    await expect(
+      searchAbsoluteDirectoryPaths({ homeDir, query: "~/developer/pasta", limit: 1 }),
+    ).resolves.toEqual([link]);
+    await expect(
+      searchAbsoluteDirectoryPaths({ homeDir, query: "~/developer/pasta/ch" }),
+    ).resolves.toEqual([path.join(link, "children")]);
+  });
+
+  it("matches the whole tree when the typed parent does not exist", async () => {
+    await expect(searchAbsoluteDirectoryPaths({ homeDir, query: "~/Devel/pas" })).resolves.toEqual([
+      path.join(homeDir, "Developer", "pasta"),
+      path.join(homeDir, "Archive", "Developer", "pasta"),
+    ]);
+  });
+
+  it("returns the typed directory first", async () => {
+    mkdirSync(path.join(homeDir, "Developer", "pasta-extra"));
+
+    const results = await searchAbsoluteDirectoryPaths({ homeDir, query: "~/Developer/pasta" });
+
+    expect(results[0]).toBe(path.join(homeDir, "Developer", "pasta"));
+  });
+});
+
 describe("relative typed-entry configuration", () => {
   let tempRoot: string;
   let workspaceDir: string;
@@ -967,6 +1114,16 @@ describe("relative typed-entry configuration", () => {
   });
 });
 
+interface SearchProcessExit {
+  code: number | null;
+  signal: string | null;
+}
+
+interface SearchProcess {
+  child: ChildProcess;
+  exited: Promise<SearchProcessExit>;
+}
+
 // Reading a tree is cheap; re-deriving each entry's path state is not. A scan that asks whether
 // every ancestor of every entry is inside the root, or is Git-ignored, costs multiples of the
 // read and is what made large home directories exceed the client request timeout.
@@ -974,6 +1131,7 @@ describe("home-tree scan cost", () => {
   const DEPTH = 8;
   const CHAINS = 40;
   let scanRoot: string;
+  let searchProcess: SearchProcess | null = null;
 
   beforeEach(() => {
     scanRoot = realpathSync.native(mkdtempSync(path.join(tmpdir(), "directory-scan-cost-")));
@@ -984,8 +1142,16 @@ describe("home-tree scan cost", () => {
     }
   });
 
-  afterEach(() => {
-    rmSync(scanRoot, { recursive: true, force: true });
+  afterEach(async () => {
+    try {
+      if (searchProcess) {
+        searchProcess.child.kill();
+        await searchProcess.exited;
+      }
+    } finally {
+      searchProcess = null;
+      rmSync(scanRoot, { recursive: true, force: true });
+    }
   });
 
   // Nothing matches, so the scan walks the whole tree instead of stopping at a confident result.
@@ -1002,6 +1168,82 @@ describe("home-tree scan cost", () => {
     await run();
     return stopPathContainmentMetrics();
   }
+
+  // Creating the 27,000-directory fixture alone takes about 20 s on Windows
+  // runners under parallel load, and it has crossed the default 30 s deadline.
+  // The heap bound is enforced by the child's --max-old-space-size and its own
+  // 20 s timeout, so the test deadline only has to cover fixture setup.
+  it("finishes overlapping broad-tree searches within a bounded heap", async () => {
+    const broadRoot = path.join(scanRoot, "broad");
+    mkdirSync(broadRoot);
+    for (let branch = 0; branch < 30; branch += 1) {
+      const branchRoot = path.join(broadRoot, `branch-${branch}`);
+      mkdirSync(branchRoot);
+      for (let group = 0; group < 30; group += 1) {
+        const groupRoot = path.join(branchRoot, `group-${group}`);
+        mkdirSync(groupRoot);
+        for (let leaf = 0; leaf < 30; leaf += 1) {
+          mkdirSync(path.join(groupRoot, `leaf-${leaf}`));
+        }
+      }
+    }
+    // A smaller real tree and explicit heap budget keep the million-directory repro cheap in CI.
+    const moduleUrl = new URL("./directory-suggestions.ts", import.meta.url).href;
+    const source = `
+      const { searchDirectoryEntries } = await import(${JSON.stringify(moduleUrl)});
+      const results = await Promise.all(Array.from({ length: 14 }, (_, index) =>
+        searchDirectoryEntries({
+          root: ${JSON.stringify(broadRoot)},
+          query: "z".repeat(index + 1),
+          pathFormat: "absolute",
+          includeFiles: false,
+          includeDirectories: true,
+          pathQueryPolicy: "rooted",
+          rootAliases: ["~"],
+          blankQueryBehavior: "none",
+          confidentResultScanThreshold: 5000,
+          maxEntriesScanned: 2000,
+          limit: 30,
+        })
+      ));
+      process.stdout.write(JSON.stringify(results));
+    `;
+    const child = spawn(
+      process.execPath,
+      [
+        "--max-old-space-size=128",
+        "--conditions=source",
+        "--import",
+        "tsx",
+        "--input-type=module",
+        "--eval",
+        source,
+      ],
+      { stdio: ["ignore", "pipe", "pipe"], timeout: 20_000 },
+    );
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr.on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+    const exited = new Promise<SearchProcessExit>((resolve, reject) => {
+      child.on("error", reject);
+      child.on("close", (code, signal) => resolve({ code, signal }));
+    });
+    searchProcess = { child, exited };
+    const exit = await exited;
+    expect({ ...exit, outOfMemory: stderr.includes("heap out of memory") }).toEqual({
+      code: 0,
+      signal: null,
+      outOfMemory: false,
+    });
+    expect(JSON.parse(stdout)).toEqual(Array.from({ length: 14 }, () => []));
+  }, 120_000);
 
   it("derives no containment for a tree that cannot leave the root", async () => {
     const checks = await countContainmentChecks(scanWholeTree);
@@ -1027,8 +1269,8 @@ describe("home-tree scan cost", () => {
 });
 
 // Every pending fs call holds one of libuv's shared threadpool threads (4 by default). A read that
-// never returns, such as one on a hung network mount, keeps its thread, so searches that pile up
-// while the user types must not be able to take every thread from the rest of the daemon.
+// never returns, such as one on a hung network mount, keeps its thread, so search must not make its
+// filesystem calls on the daemon's pool.
 describe("filesystem threads held by concurrent searches", () => {
   const SEARCHES = 8;
   let scanRoot: string;
@@ -1073,17 +1315,159 @@ describe("filesystem threads held by concurrent searches", () => {
     );
   }
 
-  it("leaves threadpool threads free for the rest of the daemon", async () => {
+  it("takes no threadpool thread from the daemon", async () => {
     const peak = await peakPendingFilesystemRequests(searchWhileTyping);
 
-    expect(peak).toBeLessThanOrEqual(2);
+    expect(peak).toBe(0);
+  });
+});
+
+// A read on a dead network mount never returns. The folder is skipped until the read settles, the
+// reads behind it carry on, and a search answers with what it found instead of hanging.
+describe("stalled folder reads", () => {
+  const READ_TIMEOUT_MS = 150;
+  // A cap, not a measurement: five stalled folders cost about a second under load, and a CI
+  // runner running the whole suite can double that. Tests of the deadline pass their own.
+  const DEADLINE_MS = 10_000;
+  let scanRoot: string;
+  let stalledReads: Array<() => void>;
+  let mountRecovered: boolean;
+  let startedReads: string[];
+
+  beforeEach(() => {
+    scanRoot = realpathSync.native(mkdtempSync(path.join(tmpdir(), "directory-scan-stalled-")));
+    stalledReads = [];
+    mountRecovered = false;
+    startedReads = [];
   });
 
-  // Searches over one tree walk it in the same order, so searches stuck on one unreadable folder
-  // must hold one thread between them and leave the other for unrelated searches.
-  it("shares one filesystem request among searches waiting on the same path", async () => {
-    const peak = await peakPendingFilesystemRequests(searchWhileTyping);
+  afterEach(async () => {
+    // Settle every stalled read so its path is not skipped by the other tests in this file.
+    await recoverMount();
+    rmSync(scanRoot, { recursive: true, force: true });
+  });
 
-    expect(peak).toBe(1);
+  function makeFolders(names: string[]): void {
+    for (const name of names)
+      mkdirSync(path.join(scanRoot, name, "inner-match"), { recursive: true });
+  }
+
+  // The real filesystem, except that folders in `stalled` never answer until the test settles them.
+  // After the mount recovers, they answer like any other folder.
+  function recoverMount(): Promise<void> {
+    mountRecovered = true;
+    stalledReads.forEach((settle) => settle());
+    return new Promise((resolve) => setImmediate(resolve));
+  }
+
+  function readDirectoryStallingOn(stalled: string[], delayMs = 0) {
+    const stalledPaths = new Set(stalled.map((name) => path.join(scanRoot, name)));
+    return async function readDirectory(directory: string): Promise<FilesystemEntry[]> {
+      startedReads.push(path.basename(directory));
+      if (!mountRecovered && stalledPaths.has(directory))
+        return new Promise((resolve) => {
+          stalledReads.push(() => resolve([]));
+        });
+      if (delayMs) await sleep(delayMs);
+      // Read healthy folders synchronously so they settle before the event loop can fire the
+      // short READ_TIMEOUT_MS timer under runner CPU or threadpool load.
+      const entries = readdirSync(directory, { withFileTypes: true });
+      return entries.map((entry) => ({
+        name: entry.name,
+        kind: entry.isDirectory() ? "directory" : "file",
+      }));
+    };
+  }
+
+  function search(options: { readDirectory: ReadDirectory; root?: string; deadlineMs?: number }) {
+    return searchDirectoryEntries({
+      root: path.join(scanRoot, options.root ?? "."),
+      query: "match",
+      pathFormat: "relative",
+      pathQueryPolicy: "slashes",
+      blankQueryBehavior: "children",
+      readTimeoutMs: READ_TIMEOUT_MS,
+      deadlineMs: options.deadlineMs ?? DEADLINE_MS,
+      readDirectory: options.readDirectory,
+    }).then((entries) => entries.map((entry) => entry.path));
+  }
+
+  it("skips a stalled folder, keeps its healthy siblings, and reads it again once it settles", async () => {
+    makeFolders(["a-stalled", "b-healthy"]);
+    const readDirectory = readDirectoryStallingOn(["a-stalled"]);
+
+    const first = await search({ readDirectory });
+    const stalledStartsAfterFirst = startedReads.filter((name) => name === "a-stalled").length;
+    const second = await search({ readDirectory });
+    const stalledStartsAfterSecond = startedReads.filter((name) => name === "a-stalled").length;
+
+    await recoverMount();
+    const third = await search({ readDirectory });
+
+    expect({
+      first,
+      second,
+      stalledStartsAfterFirst,
+      stalledStartsAfterSecond,
+      stalledStartsAfterThird: startedReads.filter((name) => name === "a-stalled").length,
+      third,
+    }).toEqual({
+      first: ["b-healthy/inner-match"],
+      second: ["b-healthy/inner-match"],
+      stalledStartsAfterFirst: 1,
+      stalledStartsAfterSecond: 1,
+      stalledStartsAfterThird: 2,
+      third: ["a-stalled/inner-match", "b-healthy/inner-match"],
+    });
+  });
+
+  it("keeps searching other trees after one walk meets two stalled folders", async () => {
+    makeFolders(["home/a-stalled", "home/b-stalled", "home/c-match", "project/src-match"]);
+    const readDirectory = readDirectoryStallingOn(["home/a-stalled", "home/b-stalled"]);
+
+    await search({ root: "home", readDirectory });
+    const project = await search({ root: "project", readDirectory });
+
+    expect(project).toEqual(["src-match", "src-match/inner-match"]);
+  });
+
+  it("reads past more stalled folders than the daemon has threads", async () => {
+    const stalled = ["a-stalled", "b-stalled", "c-stalled", "d-stalled", "e-stalled"];
+    makeFolders([...stalled, "f-healthy"]);
+    const readDirectory = readDirectoryStallingOn(stalled);
+
+    const found = await search({ readDirectory });
+
+    expect(found).toEqual(["f-healthy/inner-match"]);
+  });
+
+  it("shares one read among searches waiting on the same folder", async () => {
+    makeFolders(["a-stalled", "b-healthy"]);
+    const readDirectory = readDirectoryStallingOn(["a-stalled"]);
+
+    await Promise.all(Array.from({ length: 8 }, () => search({ readDirectory })));
+
+    expect(startedReads.filter((name) => name === "a-stalled")).toHaveLength(1);
+  });
+
+  it("answers with partial results at the deadline", async () => {
+    makeFolders(["a-stalled", "b-match"]);
+    const readDirectory = readDirectoryStallingOn(["a-stalled"]);
+
+    const found = await search({ readDirectory, deadlineMs: 100 });
+
+    expect(found).toEqual(["b-match"]);
+  });
+
+  it("stops listing folders once the deadline has passed", async () => {
+    const names = Array.from({ length: 30 }, (_, index) => `empty-${index}`);
+    for (const name of names) mkdirSync(path.join(scanRoot, name));
+    const readDirectory = readDirectoryStallingOn([], 20);
+
+    await search({ readDirectory, deadlineMs: 150 });
+    const startedAtDeadline = startedReads.length;
+    await sleep(200);
+
+    expect(startedReads.length - startedAtDeadline).toBeLessThanOrEqual(1);
   });
 });

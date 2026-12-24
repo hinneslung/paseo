@@ -1,6 +1,21 @@
 import type { Agent, WorkspaceDescriptor } from "@/stores/session-store";
-import { buildHostRootRoute, buildHostWorkspaceRoute } from "@/utils/host-routes";
-import type { Href } from "expo-router";
+import type { HostProfile } from "@/types/host-connection";
+
+export function resolvePinnedBridgeServerId(
+  hosts: readonly Pick<HostProfile, "serverId" | "connections">[],
+  endpoint: string | null | undefined,
+): string | null | undefined {
+  if (endpoint === undefined) return undefined;
+  const pinned = (endpoint ?? "").trim().toLowerCase();
+  return (
+    hosts.find((host) =>
+      host.connections.some(
+        (connection) =>
+          connection.type === "directTcpBridge" && connection.endpoint.toLowerCase() === pinned,
+      ),
+    )?.serverId ?? null
+  );
+}
 
 export type VscodeWorkspaceMatch = { serverId: string; workspaceId: string } | { serverId: string };
 
@@ -135,7 +150,9 @@ function resolveProjectRootMatch(
   const workspaces = Array.from(host.workspaces);
   const projectIds = new Set<string>();
   for (const workspace of workspaces) {
-    if (normalizePathForMatch(workspace.projectRootPath) === folderPath) {
+    // Projectless workspaces have a null project root/id; they match by
+    // workspace directory (checked first) or agent cwd, never by project root.
+    if (workspace.projectId && normalizePathForMatch(workspace.projectRootPath) === folderPath) {
       projectIds.add(workspace.projectId);
     }
   }
@@ -264,13 +281,6 @@ export function resolveVscodeWorkspaceMatch(
   );
 }
 
-export function buildVscodeWorkspaceMatchHref(match: VscodeWorkspaceMatch): Href {
-  if ("workspaceId" in match) {
-    return buildHostWorkspaceRoute(match.serverId, match.workspaceId);
-  }
-  return buildHostRootRoute(match.serverId);
-}
-
 export function resolveVscodeStartupAction(
   input: ResolveVscodeStartupActionInput,
 ): VscodeStartupAction {
@@ -283,6 +293,14 @@ export function resolveVscodeStartupAction(
     input.autoOpen.status === "error" &&
     isAutoOpenFolder(input.autoOpen, folderPath.normalized)
   ) {
+    // A reconnect can lose the RPC reply after openProject created the workspace.
+    // A confirmed directory entry lets us finish without a second creation request.
+    if (input.hasConnectedHost) {
+      const confirmed = resolveVscodeWorkspaceMatchState(input);
+      if (confirmed.status === "ready" && confirmed.match) {
+        return { kind: "redirect", match: confirmed.match };
+      }
+    }
     return { kind: "error", message: input.autoOpen.message ?? "Couldn't open this folder." };
   }
 
@@ -301,7 +319,11 @@ export function resolveVscodeStartupAction(
     return { kind: "wait", status: "loading-workspaces", detail: null };
   }
 
-  const match = resolveVscodeWorkspaceMatch({ folders: input.folders, hosts: input.hosts });
+  const state = resolveVscodeWorkspaceMatchState(input);
+  if (state.status === "loading") {
+    return { kind: "wait", status: "loading-workspaces", detail: null };
+  }
+  const match = state.match;
   if (match) {
     return { kind: "redirect", match };
   }

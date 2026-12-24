@@ -1,6 +1,9 @@
 import path from "node:path";
 import { defineConfig } from "vitest/config";
 
+const isWindows = process.platform === "win32";
+const ciMaxWorkers = isWindows ? 2 : "100%";
+
 export default defineConfig({
   resolve: {
     alias: {
@@ -19,9 +22,15 @@ export default defineConfig({
     setupFiles: [path.resolve(__dirname, "./src/test-utils/vitest-setup.ts")],
     pool: "forks",
     fileParallelism: false,
-    // Even two concurrent Git-heavy suites can exhaust Windows test deadlines.
-    // Run files serially so their subprocesses do not compete across suites.
-    maxWorkers: process.platform === "win32" ? 1 : undefined,
-    exclude: ["**/node_modules/**", "**/dist/**", "**/.claude/**", "**/.dev/**"],
+    // On 4-CPU CI runners: non-Windows uses 100% of cores; Windows caps at 2 fork workers
+    // so 2 vCPUs remain free for spawned git/daemon/ConPTY/OS I/O. CLI --maxWorkers overrides this.
+    maxWorkers: process.env.CI ? ciMaxWorkers : undefined,
+    exclude: [
+      "**/node_modules/**",
+      "**/dist/**",
+      "**/.claude/**",
+      "**/.dev/**",
+      ...(isWindows ? ["**/*.posix.test.ts"] : []),
+    ],
   },
 });

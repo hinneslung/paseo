@@ -10,9 +10,14 @@ import {
   type WorkspaceDescriptorPayload,
 } from "@getpaseo/protocol/messages";
 import { writeFileAtomic } from "../atomic-file.js";
+import { toWireError } from "../wire-error.js";
 import { generateWorkspaceId } from "../workspace-registry-model.js";
 
 type Observer = (snapshot: CreationSnapshot) => void;
+export interface CreatedAgent {
+  agent: AgentSnapshotPayload;
+  initialPromptStarted: boolean;
+}
 interface CreationRequest {
   key: string;
   request: { [key: string]: unknown };
@@ -28,7 +33,7 @@ interface CreationRequest {
     agentId: string,
     workspace: WorkspaceDescriptorPayload | undefined,
     onReady: (agent: AgentSnapshotPayload) => Promise<void>,
-  ) => Promise<AgentSnapshotPayload>;
+  ) => Promise<CreatedAgent>;
 }
 export type CreationInput = CreationRequest &
   (
@@ -68,6 +73,7 @@ export class CreationService {
         throw new Error(`${input.kind}_request_key_conflict`);
       const running = this.active.get(identity);
       if (running && record) return { completion: running, snapshot: record.snapshot };
+      if (record && !running) await this.adoptSavedAgent(identity, record, input);
       if (record?.snapshot.phase === "completed") await this.validateCompleted(record.snapshot);
       if (record?.snapshot.phase === "completed" || record?.snapshot.outcomeUnknown) {
         return { completion: Promise.resolve(record.snapshot), snapshot: record.snapshot };
@@ -167,7 +173,7 @@ export class CreationService {
       if (input.hasAgent && input.createAgent && !record.snapshot.agent) {
         record.inFlight = "agent";
         await this.write(identity, record);
-        const agent = await input.createAgent(
+        const { agent, initialPromptStarted } = await input.createAgent(
           record.snapshot.agentId!,
           record.snapshot.workspace,
           async (readyAgent) => {
@@ -180,7 +186,7 @@ export class CreationService {
           },
         );
         record.inFlight = null;
-        if (input.hasPrompt)
+        if (initialPromptStarted)
           await this.publish(identity, record, { phase: "prompt_started", agent });
         else record.snapshot = { ...record.snapshot, agent };
       }
@@ -190,10 +196,7 @@ export class CreationService {
       const stage = record.inFlight ?? "agent";
       const resourceId =
         stage === "workspace" ? record.snapshot.workspaceId : record.snapshot.agentId;
-      const code =
-        error instanceof Error && "code" in error && typeof error.code === "string"
-          ? error.code
-          : undefined;
+      const { code, message } = toWireError(error);
       const rejectedBeforeProvision = code === "directory_not_found" || code === "source_required";
       const unknown =
         stage === "prompt" ||
@@ -204,13 +207,40 @@ export class CreationService {
       if (!unknown) record.inFlight = null;
       await this.publish(identity, record, {
         phase: "failed",
-        error: error instanceof Error ? error.message : String(error),
+        error: message,
         errorCode: code,
         failedStage: stage,
         outcomeUnknown: unknown,
       });
     }
     return record.snapshot;
+  }
+
+  /**
+   * An agent saved before its creation finished is the creation's outcome when no prompt was
+   * requested: nothing else was attempted, so the retry returns that agent instead of a failure.
+   */
+  private async adoptSavedAgent(
+    identity: string,
+    record: Record,
+    input: CreationInput,
+  ): Promise<void> {
+    const stoppedAtAgent =
+      record.inFlight === "agent" ||
+      (record.snapshot.outcomeUnknown === true && record.snapshot.failedStage === "agent");
+    if (input.kind !== "agent" || input.hasPrompt || !stoppedAtAgent) return;
+    const agent = await input.readAgent(record.snapshot.agentId!);
+    if (!agent) return;
+    record.inFlight = null;
+    await this.publish(identity, record, {
+      phase: "completed",
+      agent,
+      workspaceId: agent.workspaceId ?? record.snapshot.workspaceId,
+      error: null,
+      errorCode: undefined,
+      failedStage: undefined,
+      outcomeUnknown: undefined,
+    });
   }
 
   // COMPAT(agentRequestReceipts): added in v0.8.0, remove after 2027-03-11 once old creation receipts can expire.

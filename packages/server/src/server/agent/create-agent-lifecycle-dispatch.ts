@@ -1,40 +1,29 @@
+import type { CreatePaseoWorktreeInput, FirstAgentSelection } from "../paseo-worktree-service.js";
 import { randomUUID } from "node:crypto";
 import type pino from "pino";
 
-import type { ForgeService } from "../../services/forge-service.js";
 import { isPaseoOwnedWorktreeCwd } from "../../utils/worktree.js";
-import { archiveByScope, type ActiveWorkspaceRef } from "../workspace-archive-service.js";
+import type { WorkspaceArchive } from "../workspace-archive/index.js";
 import type {
   CreatePaseoWorktreeWorkflowFn,
   CreatePaseoWorktreeWorkflowResult,
 } from "../worktree-session.js";
-import type { WorkspaceGitService } from "../workspace-git-service.js";
 import type {
-  CreateAgentWorktreeTarget,
   FirstAgentContext,
+  CreateAgentWorktreeTarget,
   SessionOutboundMessage,
 } from "../messages.js";
 import type { AgentManager, AgentSubscriber, SubscribeOptions } from "./agent-manager.js";
-import type { AgentStorage } from "./agent-storage.js";
 
 interface CreateAgentLifecycleDispatchDependencies {
   paseoHome: string;
   worktreesRoot?: string;
-  agentManager: AgentManager;
-  agentStorage: AgentStorage;
-  github: ForgeService;
-  workspaceGitService: WorkspaceGitService;
+  agentManager: Pick<AgentManager, "subscribe">;
+  workspaceArchive: Pick<WorkspaceArchive, "archive">;
   createPaseoWorktreeWorkflow: CreatePaseoWorktreeWorkflowFn;
   archiveAgentForClose: (agentId: string) => Promise<unknown>;
-  findWorkspaceIdForCwd: (cwd: string) => Promise<string | null>;
-  listActiveWorkspaces: () => Promise<ActiveWorkspaceRef[]>;
-  archiveWorkspaceRecord: (workspaceId: string) => Promise<void>;
   emit: (message: SessionOutboundMessage) => void;
   emitAgentRemove: (agentId: string) => Promise<void>;
-  emitWorkspaceUpdatesForWorkspaceIds: (workspaceIds: Iterable<string>) => Promise<void>;
-  markWorkspaceArchiving: (workspaceIds: Iterable<string>, archivingAt: string) => void;
-  clearWorkspaceArchiving: (workspaceIds: Iterable<string>) => void;
-  killTerminalsForWorkspace: (workspaceId: string) => Promise<void>;
   logger: pino.Logger;
 }
 
@@ -61,16 +50,36 @@ export class CreateAgentLifecycleDispatch {
     cwd: string;
     target: CreateAgentWorktreeTarget | undefined;
     firstAgentContext: FirstAgentContext;
-    hasLegacyGitOptions: boolean;
+    firstAgentSelection?: FirstAgentSelection;
+    background?: boolean;
+    callerWorkspaceId?: string;
   }): Promise<CreatePaseoWorktreeWorkflowResult | null> {
-    if (input.target && input.hasLegacyGitOptions) {
-      throw new Error("create_agent_request worktree cannot be combined with git options");
+    const target = input.target;
+    if (!target) return null;
+    const placement: CreatePaseoWorktreeInput = { cwd: input.cwd };
+    switch (target.mode) {
+      case "branch-off":
+        placement.action = "branch-off";
+        placement.worktreeSlug = target.newBranch;
+        placement.refName = target.base;
+        break;
+      case "checkout-branch":
+        placement.action = "checkout";
+        placement.refName = target.branch;
+        break;
+      case "checkout-pr":
+        placement.githubPrNumber = target.prNumber;
+        break;
     }
-    if (!input.target) {
-      return null;
-    }
-
-    return this.createWorktreeForTarget(input.cwd, input.target, input.firstAgentContext);
+    return this.dependencies.createPaseoWorktreeWorkflow({
+      ...placement,
+      background: input.background,
+      callerWorkspaceId: input.callerWorkspaceId,
+      firstAgentContext: input.firstAgentContext,
+      firstAgentSelection: input.firstAgentSelection,
+      paseoHome: this.dependencies.paseoHome,
+      worktreesRoot: this.dependencies.worktreesRoot,
+    });
   }
 
   registerAutoArchiveIfRequested(input: {
@@ -109,47 +118,6 @@ export class CreateAgentLifecycleDispatch {
         "Failed to clean up worktree after create_agent_request failed",
       );
     });
-  }
-
-  private async createWorktreeForTarget(
-    cwd: string,
-    target: CreateAgentWorktreeTarget,
-    firstAgentContext: FirstAgentContext,
-  ): Promise<CreatePaseoWorktreeWorkflowResult> {
-    const baseInput = {
-      cwd,
-      firstAgentContext,
-      runSetup: false,
-      paseoHome: this.dependencies.paseoHome,
-      worktreesRoot: this.dependencies.worktreesRoot,
-    } as const;
-
-    switch (target.mode) {
-      case "branch-off":
-        return this.dependencies.createPaseoWorktreeWorkflow(
-          {
-            ...baseInput,
-            worktreeSlug: target.newBranch,
-            action: "branch-off",
-            ...(target.base ? { refName: target.base } : {}),
-          },
-          target.base ? { resolveDefaultBranch: async () => target.base! } : undefined,
-        );
-      case "checkout-branch":
-        return this.dependencies.createPaseoWorktreeWorkflow({
-          ...baseInput,
-          action: "checkout",
-          refName: target.branch,
-        });
-      case "checkout-pr":
-        return this.dependencies.createPaseoWorktreeWorkflow({
-          ...baseInput,
-          action: "checkout",
-          githubPrNumber: target.prNumber,
-        });
-      default:
-        throw new Error("Unsupported create_agent_request worktree target");
-    }
   }
 
   private registerAutoArchiveOnTerminalState(
@@ -198,28 +166,22 @@ export class CreateAgentLifecycleDispatch {
       throw new Error("Auto-created worktree is not a Paseo-owned worktree");
     }
 
-    await archiveByScope(
-      {
-        paseoHome: this.dependencies.paseoHome,
-        paseoWorktreesBaseRoot: this.dependencies.worktreesRoot,
-        github: this.dependencies.github,
-        workspaceGitService: this.dependencies.workspaceGitService,
-        agentManager: this.dependencies.agentManager,
-        agentStorage: this.dependencies.agentStorage,
-        findWorkspaceIdForCwd: this.dependencies.findWorkspaceIdForCwd,
-        listActiveWorkspaces: this.dependencies.listActiveWorkspaces,
-        archiveWorkspaceRecord: this.dependencies.archiveWorkspaceRecord,
-        emitWorkspaceUpdatesForWorkspaceIds: this.dependencies.emitWorkspaceUpdatesForWorkspaceIds,
-        markWorkspaceArchiving: this.dependencies.markWorkspaceArchiving,
-        clearWorkspaceArchiving: this.dependencies.clearWorkspaceArchiving,
-        killTerminalsForWorkspace: this.dependencies.killTerminalsForWorkspace,
-        sessionLogger: this.dependencies.logger,
-      },
-      {
-        scope: { kind: "workspace", workspaceId: createdWorktree.workspace.workspaceId },
-        requestId: randomUUID(),
-      },
-    );
+    const result = await this.dependencies.workspaceArchive.archive({
+      scope: { kind: "workspace", workspaceId: createdWorktree.workspace.workspaceId },
+      ...(options.agentId ? { actorAgentId: options.agentId } : {}),
+      requestId: randomUUID(),
+    });
+    if (result.status === "blocked") {
+      this.dependencies.logger.warn(
+        {
+          workspaceId: createdWorktree.workspace.workspaceId,
+          agentId: options.agentId,
+          warnings: result.warnings,
+        },
+        "Skipped auto-archiving worktree because archive checks returned warnings",
+      );
+      return;
+    }
 
     if (options.agentId) {
       await this.dependencies.emitAgentRemove(options.agentId);

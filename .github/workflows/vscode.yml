@@ -27,7 +27,7 @@ jobs:
       # unrelated npm ci failures when Electron's CDN returns 504.
       ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install dependencies
         uses: ./.github/actions/npm-install
@@ -47,7 +47,7 @@ jobs:
         run: npm test --workspace=@getpaseo/app -- src/runtime/host-runtime.test.ts --bail=1
 
       - name: Upload VSIX artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: paseo-vsix
           path: packages/vscode/paseo.vsix
@@ -62,7 +62,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install dependencies
         uses: ./.github/actions/npm-install
@@ -74,7 +74,7 @@ jobs:
         run: npm run build:server
 
       - name: Cache VS Code test download
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: packages/vscode/.vscode-test
           key: vscode-test-${{ runner.os }}
@@ -94,7 +94,7 @@ jobs:
     env:
       ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install dependencies
         uses: ./.github/actions/npm-install
@@ -106,7 +106,7 @@ jobs:
         run: npm run build:server
 
       - name: Cache VS Code test download
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: packages/vscode/.vscode-test
           key: vscode-test-e2e-${{ runner.os }}
@@ -117,7 +117,7 @@ jobs:
 
       - name: Upload VS Code e2e artifacts
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: vscode-e2e-artifacts
           path: packages/vscode/artifacts/vscode-e2e

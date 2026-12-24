@@ -12,14 +12,19 @@ import MaskedView from "@react-native-masked-view/masked-view";
 import Svg, { Defs, LinearGradient as SvgLinearGradient, Rect, Stop } from "react-native-svg";
 import * as Clipboard from "expo-clipboard";
 import { useTranslation } from "react-i18next";
+import { openBugReport } from "@/utils/bug-report";
 import { openExternalUrl } from "@/utils/open-external-url";
-import { BookOpen, Copy, RotateCw, TriangleAlert } from "lucide-react-native";
+import BookOpen from "lucide-react-native/icons/book-open";
+import Copy from "lucide-react-native/icons/copy";
+import RotateCw from "lucide-react-native/icons/rotate-cw";
+import TriangleAlert from "lucide-react-native/icons/triangle-alert";
 import { StyleSheet, useUnistyles } from "react-native-unistyles";
 import { PaseoLogo } from "@/components/icons/paseo-logo";
 import { Button } from "@/components/ui/button";
 import { getDesktopDaemonLogs, type DesktopDaemonLogs } from "@/desktop/daemon/desktop-daemon";
-import { TitlebarDragRegion } from "@/components/desktop/titlebar-drag-region";
+import { TitlebarDragSurface } from "@/components/desktop/titlebar-drag-surface";
 import { isNative, isWeb } from "@/constants/platform";
+import { useNativeSplashHold } from "@/native-splash";
 import { CODE_SURFACE_DATASET } from "@/styles/code-surface";
 
 export interface VscodeStartupError {
@@ -37,16 +42,13 @@ interface StartupSplashScreenProps {
   vscodeError?: VscodeStartupError | null;
 }
 
-const GITHUB_ISSUE_URL = "https://github.com/getpaseo/paseo/issues/new";
 const DOCS_URL = "https://paseo.sh/docs";
 
-const LOGO_SIZE = 96;
+// On native this screen sits under the launch splash and takes over when it fades, so its logo
+// matches the launch logo: 135dp wide, which the glyph reaches at this SVG size.
+const LOGO_SIZE = isNative ? 182 : 96;
 const SHIMMER_PEAK_WIDTH = 120;
 const SHIMMER_DURATION_MS = 1800;
-
-function openGithubIssue(): void {
-  void openExternalUrl(GITHUB_ISSUE_URL);
-}
 
 function openDocs(): void {
   void openExternalUrl(DOCS_URL);
@@ -299,6 +301,10 @@ const styles = StyleSheet.create((theme) => ({
     lineHeight: 18,
     textAlign: "center",
   },
+  logo: {
+    // Optical: the glyph sits right of the SVG's centre. The launch splash centres the glyph.
+    transform: [{ translateX: isNative ? -4 : 0 }],
+  },
   shimmerMask: {
     width: LOGO_SIZE,
     height: LOGO_SIZE,
@@ -337,6 +343,7 @@ export function StartupSplashScreen({
   const desktopError = bootstrapState?.splashError ?? null;
   const isDesktopError = desktopError !== null;
   const isVscodeError = !isDesktopError && vscodeError !== null && vscodeError !== undefined;
+  useNativeSplashHold(!isDesktopError && !isVscodeError);
 
   useEffect(() => {
     if (!isDesktopError) {
@@ -416,23 +423,23 @@ export function StartupSplashScreen({
 
   if (!isDesktopError && !isVscodeError) {
     return (
-      <View testID="startup-splash" style={styles.container}>
-        <TitlebarDragRegion />
-        <LogoShimmer />
+      <TitlebarDragSurface testID="startup-splash" style={styles.container}>
+        <View style={styles.logo}>
+          <LogoShimmer />
+        </View>
         {statusMessage || statusDetail ? (
           <View style={styles.statusContent}>
             {statusMessage ? <Text style={styles.statusMessage}>{statusMessage}</Text> : null}
             {statusDetail ? <Text style={styles.statusDetail}>{statusDetail}</Text> : null}
           </View>
         ) : null}
-      </View>
+      </TitlebarDragSurface>
     );
   }
 
   if (isVscodeError) {
     return (
-      <View style={styles.errorScreen}>
-        <TitlebarDragRegion />
+      <TitlebarDragSurface style={styles.errorScreen}>
         <ScrollView
           style={styles.errorScrollView}
           contentContainerStyle={styles.errorScrollContent}
@@ -450,7 +457,7 @@ export function StartupSplashScreen({
               <Button variant="default" leftIcon={retryIcon} onPress={vscodeError.onRetry}>
                 Retry
               </Button>
-              <Button variant="outline" leftIcon={warningIcon} onPress={openGithubIssue}>
+              <Button variant="outline" leftIcon={warningIcon} onPress={openBugReport}>
                 Open GitHub issue
               </Button>
               <Button variant="outline" leftIcon={bookIcon} onPress={openDocs}>
@@ -459,7 +466,7 @@ export function StartupSplashScreen({
             </View>
           </View>
         </ScrollView>
-      </View>
+      </TitlebarDragSurface>
     );
   }
 
@@ -467,8 +474,7 @@ export function StartupSplashScreen({
   if (!desktopBootstrapState) return null;
 
   return (
-    <View style={styles.errorScreen}>
-      <TitlebarDragRegion />
+    <TitlebarDragSurface style={styles.errorScreen}>
       <ScrollView
         style={styles.errorScrollView}
         contentContainerStyle={styles.errorScrollContent}
@@ -504,7 +510,7 @@ export function StartupSplashScreen({
             <Button variant="secondary" leftIcon={copyIcon} onPress={handleCopyLogs}>
               Copy logs
             </Button>
-            <Button variant="outline" leftIcon={warningIcon} onPress={openGithubIssue}>
+            <Button variant="outline" leftIcon={warningIcon} onPress={openBugReport}>
               Open GitHub issue
             </Button>
             <Button variant="outline" leftIcon={bookIcon} onPress={openDocs}>
@@ -516,6 +522,6 @@ export function StartupSplashScreen({
           </View>
         </View>
       </ScrollView>
-    </View>
+    </TitlebarDragSurface>
   );
 }

@@ -6,6 +6,12 @@ export interface BottomSheetController {
 export interface BottomSheetVisibilityInput {
   visible: boolean;
   isEnabled?: boolean;
+  /**
+   * Whether the sheet answers the Back press while it is on screen. A sheet kept up with nothing of
+   * its own to show, such as a dialog holding the dim for one above it, leaves Back to the screen
+   * underneath. Defaults to true.
+   */
+  handlesBack?: boolean;
 }
 
 /**
@@ -36,10 +42,16 @@ type BottomSheetPhase = "closed" | "presenting" | "presented" | "dismissing";
 export function createBottomSheetVisibilityTracker(opts: {
   onClose: () => void;
   backPress?: BackPressSource;
+  /**
+   * Offered the Back press before the sheet takes it as a close. Returns true when it handled
+   * the press itself, such as stepping back a page inside the sheet.
+   */
+  onBack?: () => boolean;
 }): BottomSheetVisibilityTracker {
   let controller: BottomSheetController | null = null;
   let visible = false;
   let isEnabled: boolean | undefined;
+  let handlesBack = true;
   let phase: BottomSheetPhase = "closed";
   let hasNotifiedClose = false;
   let releaseBackPress: (() => void) | null = null;
@@ -51,7 +63,7 @@ export function createBottomSheetVisibilityTracker(opts: {
 
   /** Holds the Back press for exactly the window the sheet is on screen, and no longer. */
   function syncBackPress(): void {
-    const wantsBackPress = phase === "presented" && controller !== null;
+    const wantsBackPress = phase === "presented" && controller !== null && handlesBack;
     if (wantsBackPress === (releaseBackPress !== null)) return;
     if (!wantsBackPress) {
       releaseBackPress?.();
@@ -60,6 +72,7 @@ export function createBottomSheetVisibilityTracker(opts: {
     }
     releaseBackPress =
       opts.backPress?.subscribe(() => {
+        if (opts.onBack?.()) return true;
         dismiss();
         return true;
       }) ?? null;
@@ -97,6 +110,8 @@ export function createBottomSheetVisibilityTracker(opts: {
     syncDesired(next) {
       visible = next.visible;
       isEnabled = next.isEnabled;
+      handlesBack = next.handlesBack ?? true;
+      syncBackPress();
       if (isEnabled === false) return;
       if (visible) {
         present();
@@ -111,8 +126,14 @@ export function createBottomSheetVisibilityTracker(opts: {
     },
     handleSheetIndexChange(index) {
       if (index !== -1) {
-        if (phase === "presenting" || phase === "dismissing") {
-          setPhase("presented");
+        // An open detent means the sheet is on screen, whatever the tracker last heard. An
+        // interrupted open can report -1 first, and an owner that hid the sheet in that window
+        // already moved the tracker to closed.
+        setPhase("presented");
+        // A dismiss sent before the sheet measured its layout is dropped, and the sheet still
+        // finishes opening. The owner wants it hidden, so it goes again.
+        if (!visible && isEnabled !== false) {
+          dismiss();
         }
         return;
       }
@@ -121,6 +142,9 @@ export function createBottomSheetVisibilityTracker(opts: {
       }
     },
     handleSheetDismiss() {
+      // Portal cleanup reports dismissal after the sheet leaves the tree. It is
+      // presentation teardown, so the owner keeps its desired state.
+      if (!controller) return;
       if (visible) {
         setPhase("dismissing");
         notifyClose();

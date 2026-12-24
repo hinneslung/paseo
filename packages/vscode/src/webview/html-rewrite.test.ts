@@ -38,7 +38,10 @@ describe("buildWebviewHtml", () => {
     expect(html).toContain(
       '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; base-uri vscode-webview://paseo;',
     );
-    expect(html).toContain("script-src vscode-webview://paseo 'nonce-test-nonce'");
+    expect(html).toContain(
+      "script-src vscode-webview://paseo 'nonce-test-nonce' 'wasm-unsafe-eval'",
+    );
+    expect(html).not.toContain("'unsafe-eval'");
     expect(html).toContain(
       '<script nonce="test-nonce">window.paseoVscode = {"endpoint":"127.0.0.1:6768","hasPassword":false,"bridgeProtocol":1,"workspaceFolders":["/workspace/paseo"]};</script>',
     );

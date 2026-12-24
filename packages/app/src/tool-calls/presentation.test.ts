@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { buildToolCallPresentation, type ToolCallPresentationIcon } from "./presentation";
 
 const fakeIcons = {
+  bot: (() => null) as ToolCallPresentationIcon,
   brain: (() => null) as ToolCallPresentationIcon,
   eye: (() => null) as ToolCallPresentationIcon,
   wrench: (() => null) as ToolCallPresentationIcon,
@@ -13,6 +14,9 @@ function fakeResolveIcon(
   toolName: string,
   detail: ToolCallDetail | undefined,
 ): ToolCallPresentationIcon {
+  if (detail?.type === "plain_text" && detail.icon === "bot") {
+    return fakeIcons.bot;
+  }
   if (detail?.type === "plan") {
     return fakeIcons.brain;
   }
@@ -49,6 +53,24 @@ describe("tool-call presentation", () => {
       canOpenDetails: true,
       openFilePath: "/tmp/repo/src/index.ts",
       isPlan: false,
+    });
+  });
+
+  it("shows a shell call awaiting its command as Shell, loading its details", () => {
+    const presentation = buildToolCallPresentation({
+      toolName: "Bash",
+      status: "running",
+      error: null,
+      detail: { type: "shell", command: "" },
+      resolveIcon: fakeResolveIcon,
+    });
+
+    expect(presentation).toMatchObject({
+      displayName: "Shell",
+      summary: undefined,
+      isLoadingDetails: true,
+      hasDetails: false,
+      canOpenDetails: true,
     });
   });
 
@@ -91,4 +113,54 @@ describe("tool-call presentation", () => {
     expect(presentation.isPlan).toBe(true);
     expect(presentation.icon).toBe(fakeIcons.brain);
   });
+});
+
+it.each([
+  ["agent_finished", "Agent finished"],
+  ["agent_errored", "Agent errored"],
+  ["agent_needs_permission", "Agent needs permission"],
+  ["agent_closed", "Agent closed"],
+] as const)("presents the %s notification from its plain-text detail", (toolName, heading) => {
+  const detail = {
+    type: "plain_text" as const,
+    label: "QA messenger",
+    text: "The delivered notification.",
+    icon: "bot" as const,
+  };
+  const presentation = buildToolCallPresentation({
+    toolName,
+    status: "completed",
+    error: null,
+    detail,
+    resolveIcon: fakeResolveIcon,
+  });
+  expect(presentation.displayName).toBe(heading);
+  expect(presentation.summary).toBe("QA messenger");
+  expect(presentation.icon).toBe(fakeIcons.bot);
+  expect(presentation.detail).toEqual(detail);
+  expect(presentation.canOpenDetails).toBe(true);
+});
+
+it("shows the target agent title as context for Paseo agent tools", () => {
+  const presentation = buildToolCallPresentation({
+    toolName: "mcp__paseo__kill_agent",
+    status: "completed",
+    error: null,
+    detail: { type: "unknown", input: { agentId: "agt_1" }, output: null },
+    targetAgentTitle: "Reviewer",
+    resolveIcon: fakeResolveIcon,
+  });
+  expect(presentation.displayName).toBe("Kill agent");
+  expect(presentation.summary).toBe("Reviewer");
+});
+
+it("labels an MCP call from its identity, not the provider's spelling", () => {
+  const presentation = buildToolCallPresentation({
+    toolName: "mcp_test_mcp_echo_ping",
+    mcp: { server: "test_mcp", tool: "echo_ping" },
+    status: "completed",
+    error: null,
+    resolveIcon: fakeResolveIcon,
+  });
+  expect(presentation.displayName).toBe("test_mcp.echo_ping");
 });

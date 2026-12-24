@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   copyAttachmentFileToManagedStorage,
   deleteManagedAttachmentFile,
+  findManagedAttachmentFile,
   garbageCollectManagedAttachmentFiles,
   readManagedFileBase64,
   writeAttachmentBase64,
@@ -102,5 +103,42 @@ describe("attachment bridge commands", () => {
 
     expect(await deleteManagedAttachmentFile(tempDir, { path: result.path })).toBe(true);
     await expect(readFile(result.path, "utf8")).rejects.toThrow();
+  });
+
+  it("finds existing managed attachments by id and returns null when missing", async () => {
+    const written = await writeAttachmentBase64(tempDir, {
+      attachmentId: "att_present",
+      base64: Buffer.from([1, 2, 3, 4]).toString("base64"),
+      extension: ".png",
+    });
+
+    await expect(
+      findManagedAttachmentFile(tempDir, { attachmentId: "att_present", extension: ".png" }),
+    ).resolves.toEqual({ path: written.path, byteSize: 4 });
+    await expect(
+      findManagedAttachmentFile(tempDir, {
+        attachmentId: "att_present",
+        extension: ".png",
+        path: written.path,
+      }),
+    ).resolves.toEqual({ path: written.path, byteSize: 4 });
+    await expect(
+      findManagedAttachmentFile(tempDir, { attachmentId: "att_missing", extension: ".png" }),
+    ).resolves.toBeNull();
+  });
+
+  it("find returns null for directories and rejects paths outside managed storage", async () => {
+    const dirPath = path.join(tempDir, "attachments", "att_dir.png");
+    await mkdir(dirPath, { recursive: true });
+
+    await expect(
+      findManagedAttachmentFile(tempDir, { attachmentId: "att_dir", extension: ".png" }),
+    ).resolves.toBeNull();
+    await expect(
+      findManagedAttachmentFile(tempDir, { path: path.join(tempDir, "source.PNG") }),
+    ).rejects.toThrow("Attachment path must stay within VS Code-managed storage.");
+    await expect(
+      findManagedAttachmentFile(tempDir, { attachmentId: "../escape", extension: ".png" }),
+    ).rejects.toThrow("Invalid attachment id:");
   });
 });

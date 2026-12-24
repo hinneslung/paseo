@@ -11,6 +11,9 @@ import {
   useLastWorkspaceSelection,
 } from "@/stores/navigation-active-workspace-store";
 
+import { VscodeFolder } from "@/desktop/vscode/open-folder";
+import { getVscodeRuntimeConfig } from "@/desktop/vscode/host";
+
 export default function HostIndexRoute() {
   const serverId = useHostRouteServerId();
   const workspaceSelection = useLastWorkspaceSelection();
@@ -24,16 +27,25 @@ export default function HostIndexRoute() {
     return <StartupSplashScreen />;
   }
 
+  const folders = getVscodeRuntimeConfig()?.workspaceFolders;
+  if (folders?.length) {
+    return <VscodeFolder key={serverId} serverId={serverId} folders={folders} />;
+  }
+
+  // The loading screen stays up until the target route paints; a redirect alone renders nothing.
   return (
-    <Redirect
-      href={resolveHostIndexRoute({
-        serverId,
-        workspaceSelection,
-        workspaceSelectionStatus: resolveWorkspaceSelectionStatus({
-          hasHydratedWorkspaces,
-          workspaceExists: workspaceSelectionExists,
-        }),
-      })}
-    />
+    <>
+      <StartupSplashScreen />
+      <Redirect
+        href={resolveHostIndexRoute({
+          serverId,
+          workspaceSelection,
+          workspaceSelectionStatus: resolveWorkspaceSelectionStatus({
+            hasHydratedWorkspaces,
+            workspaceExists: workspaceSelectionExists,
+          }),
+        })}
+      />
+    </>
   );
 }

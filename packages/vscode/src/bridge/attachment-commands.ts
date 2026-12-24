@@ -154,6 +154,38 @@ export async function copyAttachmentFileToManagedStorage(
   return { path: targetPath, byteSize: fileInfo.size };
 }
 
+export async function findManagedAttachmentFile(
+  storageRoot: string,
+  input: unknown,
+): Promise<AttachmentFileResult | null> {
+  const record = requireRecord(input);
+  let targetPath: string;
+  if (typeof record.path === "string" && record.path.trim().length > 0) {
+    targetPath = resolveManagedAttachmentPath(storageRoot, record.path);
+  } else {
+    const attachmentId = normalizeAttachmentId(record.attachmentId);
+    const extension = normalizeExtension(record.extension);
+    targetPath = path.join(attachmentsDirPath(storageRoot), `${attachmentId}${extension}`);
+  }
+  try {
+    const fileInfo = await stat(targetPath);
+    if (!fileInfo.isFile()) {
+      return null;
+    }
+    return { path: targetPath, byteSize: fileInfo.size };
+  } catch (error) {
+    if (
+      error &&
+      typeof error === "object" &&
+      "code" in error &&
+      (error as { code?: unknown }).code === "ENOENT"
+    ) {
+      return null;
+    }
+    throw error;
+  }
+}
+
 export async function readManagedFileBase64(storageRoot: string, input: unknown): Promise<string> {
   const record = requireRecord(input);
   const filePath = resolveManagedAttachmentPath(storageRoot, record.path);

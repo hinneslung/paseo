@@ -1,10 +1,10 @@
 import { createReadStream, readFileSync, statSync } from "node:fs";
 import path from "node:path";
-import type { RequestHandler, Response } from "express";
+import type { Request, RequestHandler, Response } from "express";
 import type { Logger } from "pino";
 
-const EXCLUDED_PATH_PREFIXES = ["/api/", "/mcp/", "/public/"];
-const EXCLUDED_PATHS = new Set(["/api", "/mcp", "/public"]);
+const EXCLUDED_PATH_PREFIXES = ["/api/", "/mcp/", "/_internal/", "/public/"];
+const EXCLUDED_PATHS = new Set(["/api", "/mcp", "/_internal", "/public"]);
 
 function isExcludedPath(requestPath: string): boolean {
   for (const prefix of EXCLUDED_PATH_PREFIXES) {
@@ -13,6 +13,13 @@ function isExcludedPath(requestPath: string): boolean {
     }
   }
   return EXCLUDED_PATHS.has(requestPath);
+}
+
+// RFC 8615 well-known URIs are machine-read metadata. Clients such as MCP OAuth
+// discovery (RFC 9728, RFC 8414) need a 404 for documents the daemon does not
+// serve; the SPA's index.html with a 200 reads as malformed metadata.
+function isWellKnownPath(requestPath: string): boolean {
+  return requestPath === "/.well-known" || requestPath.startsWith("/.well-known/");
 }
 
 const CONTENT_TYPES: Record<string, string> = {
@@ -40,20 +47,6 @@ function getContentType(filePath: string): string {
   return CONTENT_TYPES[ext] ?? "application/octet-stream";
 }
 
-function selectEncoding(acceptEncoding: string | undefined): "br" | "gzip" | null {
-  if (!acceptEncoding) {
-    return null;
-  }
-  const normalized = acceptEncoding.toLowerCase();
-  if (normalized.includes("br")) {
-    return "br";
-  }
-  if (normalized.includes("gzip")) {
-    return "gzip";
-  }
-  return null;
-}
-
 function isHashedAsset(filePath: string): boolean {
   const base = path.basename(filePath);
   // Match content hashes like index-abc123def456.js or main.abc123def456.css.
@@ -71,7 +64,14 @@ interface ResolvedTarget {
   isIndexHtml: boolean;
 }
 
-function resolveTargetFile(distDir: string, requestPath: string): ResolvedTarget | null {
+interface ResolveTargetFileOptions {
+  distDir: string;
+  requestPath: string;
+  spaFallback: boolean;
+}
+
+function resolveTargetFile(options: ResolveTargetFileOptions): ResolvedTarget | null {
+  const { distDir, requestPath, spaFallback } = options;
   const safePath = path.normalize(requestPath).replace(/^(\.\.[/\\])+/, "");
   let filePath = path.join(distDir, safePath);
 
@@ -82,6 +82,9 @@ function resolveTargetFile(distDir: string, requestPath: string): ResolvedTarget
 
   const finalStat = safeStat(filePath);
   if (!finalStat?.isFile()) {
+    if (!spaFallback) {
+      return null;
+    }
     filePath = path.join(distDir, "index.html");
     const fallbackStat = safeStat(filePath);
     if (!fallbackStat?.isFile()) {
@@ -112,19 +115,33 @@ interface ContentEncodingResult {
 }
 
 function resolveContentEncoding(
-  resolvedFile: string,
-  acceptEncoding: string | undefined,
-): ContentEncodingResult {
-  const encoding = selectEncoding(acceptEncoding);
-  if (!encoding) {
-    return { finalFile: resolvedFile, contentEncoding: null };
+  { resolvedFile, isIndexHtml }: ResolvedTarget,
+  req: Request,
+): ContentEncodingResult | null {
+  const identity = { finalFile: resolvedFile, contentEncoding: null };
+  const header = req.headers["accept-encoding"];
+  if (isIndexHtml || !header) return identity;
+
+  // Express recognizes only lowercase q, but HTTP weight names are case-insensitive.
+  req.headers["accept-encoding"] = header.replace(/;\s*Q=/g, ";q=");
+
+  // Browsers list gzip before br. Keep Brotli first unless the client supplies weights.
+  const offered = header.includes(";")
+    ? null
+    : req.acceptsEncodings().map((name) => name.toLowerCase());
+  const available = ["br", "gzip", "identity"];
+  while (true) {
+    const encoding = offered
+      ? available.find((name) => offered.includes(name) || offered.includes("*"))
+      : req.acceptsEncodings(available);
+    if (!encoding) return null;
+    if (encoding === "identity") return identity;
+    const compressedFile = `${resolvedFile}.${encoding === "br" ? "br" : "gz"}`;
+    if (safeStat(compressedFile)?.isFile()) {
+      return { finalFile: compressedFile, contentEncoding: encoding };
+    }
+    available.splice(available.indexOf(encoding), 1);
   }
-  const compressedFile = `${resolvedFile}.${encoding === "br" ? "br" : "gz"}`;
-  const compressedStat = safeStat(compressedFile);
-  if (compressedStat?.isFile()) {
-    return { finalFile: compressedFile, contentEncoding: encoding };
-  }
-  return { finalFile: resolvedFile, contentEncoding: null };
 }
 
 function setResponseCacheHeaders(res: Response, isIndexHtml: boolean, resolvedFile: string): void {
@@ -190,20 +207,29 @@ interface ServeWebUiFileOptions {
 function serveWebUiFile(options: ServeWebUiFileOptions): void {
   const { distDir, requestPath, label, req, res } = options;
 
-  const target = resolveTargetFile(distDir, requestPath);
+  const wellKnown = isWellKnownPath(requestPath);
+  const target = resolveTargetFile({ distDir, requestPath, spaFallback: !wellKnown });
   if (!target) {
+    if (wellKnown) {
+      res.status(404).json({ error: "Not found" });
+      return;
+    }
     res.status(404).end();
     return;
   }
 
   const { resolvedFile, isIndexHtml } = target;
-  const acceptEncoding = isIndexHtml ? undefined : req.headers["accept-encoding"];
-  const { finalFile, contentEncoding } = resolveContentEncoding(resolvedFile, acceptEncoding);
+  if (!isIndexHtml) res.vary("Accept-Encoding");
+  const representation = resolveContentEncoding(target, req);
+  if (!representation) {
+    res.status(406).end();
+    return;
+  }
+  const { finalFile, contentEncoding } = representation;
 
   res.setHeader("Content-Type", getContentType(resolvedFile));
   if (contentEncoding) {
     res.setHeader("Content-Encoding", contentEncoding);
-    res.setHeader("Vary", "Accept-Encoding");
   }
   setResponseCacheHeaders(res, isIndexHtml, resolvedFile);
 
@@ -250,6 +276,22 @@ function serializeInlineScriptJson(value: unknown): string {
     .replace(/&/g, "\\u0026");
 }
 
+/**
+ * A Host header carries no port when the client used the scheme's default one,
+ * which is what every browser sends to a proxy terminating TLS on 443. The app
+ * parses `listen` with parseHostPort, which requires an explicit port and
+ * rejects the value outright, so the hint has to spell the port out.
+ */
+function hasExplicitPort(host: string): boolean {
+  if (host.startsWith("[")) {
+    // IPv6 literals are bracketed: [::1] has no port, [::1]:443 does.
+    const end = host.indexOf("]");
+    return end !== -1 && /^:\d{1,5}$/.test(host.slice(end + 1));
+  }
+  const colon = host.indexOf(":");
+  return colon !== -1 && colon === host.lastIndexOf(":") && /^\d{1,5}$/.test(host.slice(colon + 1));
+}
+
 function injectConnectionHint(
   html: string,
   req: Parameters<RequestHandler>[0],
@@ -257,8 +299,16 @@ function injectConnectionHint(
 ): string {
   const host = typeof req.headers.host === "string" ? req.headers.host : "";
   const useTls = req.protocol === "https";
+  let listen = host;
+  if (host && !hasExplicitPort(host)) {
+    let defaultPort = 80;
+    if (useTls) {
+      defaultPort = 443;
+    }
+    listen = `${host}:${defaultPort}`;
+  }
   const hint = {
-    listen: host,
+    listen,
     useTls,
     label,
   };

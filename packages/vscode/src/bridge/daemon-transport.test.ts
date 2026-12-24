@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   DaemonTransport,
   DaemonTransportAuthError,
+  DaemonTransportUnavailableError,
   parseOpenTcpTransportSessionInput,
   verifyDaemonHelloAuth,
   type TransportEventPayload,
@@ -395,7 +396,7 @@ describe("daemon transport", () => {
 
     expect(events).toEqual([
       { sessionId, kind: "open" },
-      { sessionId, kind: "error", error: "Incorrect password", code: 4401 },
+      { sessionId, kind: "error", error: "Incorrect password", code: 4401, admitted: false },
       { sessionId, kind: "close", code: 4401, reason: "Incorrect password" },
     ]);
   });
@@ -581,6 +582,83 @@ describe("daemon transport", () => {
     sockets[0].closeFromServer(4401, "Password required");
 
     await expect(sessionPromise).rejects.toBeInstanceOf(DaemonTransportAuthError);
+  });
+
+  it("classifies pre-open 503 upgrade failures as retryable unavailable", async () => {
+    const { transport, sockets } = createTransport();
+
+    const sessionPromise = transport.openLocalTransportSession({
+      sessionId: "vscode-session-starting",
+      target: { transportType: "tcp", endpoint: "192.168.1.194:6768" },
+      password: null,
+    });
+    sockets[0].fail(new Error("Unexpected server response: 503"));
+    sockets[0].closeFromServer(1006, "");
+
+    await expect(sessionPromise).rejects.toBeInstanceOf(DaemonTransportUnavailableError);
+  });
+
+  it("marks 4401 after server_info as admitted eviction", async () => {
+    const { transport, events, sockets } = createTransport();
+    const sessionId = "vscode-session-evicted";
+
+    const sessionPromise = transport.openLocalTransportSession({
+      sessionId,
+      target: { transportType: "tcp", endpoint: "192.168.1.194:6768" },
+      password: "test-password",
+    });
+    sockets[0].open();
+    await sessionPromise;
+    sockets[0].message(
+      Buffer.from(
+        JSON.stringify({
+          type: "session",
+          message: { type: "status", payload: { status: "server_info" } },
+        }),
+      ),
+      false,
+    );
+    sockets[0].closeFromServer(4401, "password changed");
+
+    expect(events).toContainEqual(
+      expect.objectContaining({ sessionId, kind: "error", code: 4401, admitted: true }),
+    );
+  });
+
+  it("marks 4401 before server_info as unadmitted refusal", async () => {
+    const { transport, events, sockets } = createTransport();
+    const sessionId = "vscode-session-refused";
+
+    const sessionPromise = transport.openLocalTransportSession({
+      sessionId,
+      target: { transportType: "tcp", endpoint: "192.168.1.194:6768" },
+      password: "wrong-password",
+    });
+    sockets[0].open();
+    await sessionPromise;
+    sockets[0].closeFromServer(4401, "password required");
+
+    expect(events).toContainEqual(
+      expect.objectContaining({ sessionId, kind: "error", code: 4401, admitted: false }),
+    );
+  });
+
+  it("bounds a hung upgrade with the open timeout", async () => {
+    const events: TransportEventPayload[] = [];
+    const transport = new DaemonTransport({
+      openTimeoutMs: 20,
+      openAuthGraceMs: 0,
+      emitEvent: (event) => events.push(event),
+      webSocketFactory: (input) => new FakeWebSocket(input),
+    });
+
+    await expect(
+      transport.openLocalTransportSession({
+        sessionId: "vscode-session-hung-upgrade",
+        target: { transportType: "tcp", endpoint: "127.0.0.1:6767" },
+        password: null,
+      }),
+    ).rejects.toBeInstanceOf(DaemonTransportUnavailableError);
   });
 
   it("rejects a duplicate caller-owned session id without replacing the first socket", async () => {

@@ -1,5 +1,12 @@
 import * as vscode from "vscode";
-import { getPassword, clearPassword, promptForDaemonPassword } from "./auth/secret-store";
+import {
+  DaemonPasswordCancelledError,
+  DaemonPasswordIncorrectError,
+  DaemonPasswordUnavailableError,
+  getPassword,
+  clearPassword,
+  promptForDaemonPassword,
+} from "./auth/secret-store";
 import { BridgeRouter } from "./bridge/bridge-router";
 import { readDaemonListen } from "./daemon/config-reader";
 import { discoverDaemonEndpoint, type ResolvedDaemonEndpoint } from "./daemon/discovery";
@@ -15,6 +22,13 @@ interface PaseoExtensionApi {
 let lastWebviewHtml: string | null = null;
 let activePanelCount = 0;
 let disposables: vscode.Disposable[] = [];
+const activeRouters = new Set<BridgeRouter>();
+
+function emitReauthenticatedToActiveRouters(endpoint: string): void {
+  for (const router of activeRouters) {
+    router.emitReauthenticated(endpoint);
+  }
+}
 
 function getLocalResourceRoots(context: vscode.ExtensionContext): vscode.Uri[] {
   return [
@@ -66,23 +80,43 @@ async function renderWebview(
     localResourceRoots: getLocalResourceRoots(context),
   };
   const resolvedEndpoint = await resolveDaemonEndpoint();
-  // Resolve the daemon password BEFORE loading the webview app. The app's bootstrap
-  // connection probe has a short (~2.5s) timeout; if the bridge prompted lazily during that
-  // probe the interactive input box would outlive the timeout and the probe would fail. So we
-  // prompt up-front (storing the secret). EXCEPTION: when PASEO_VSCODE_TEST_PASSWORD is set
-  // (CDP/E2E harness only — never production) we skip the prompt AND the secrets write
-  // entirely; the bridge reads that env var directly. Touching SecretStorage here can hang in
-  // a headless host with no keyring, which would block the render.
+  // Ask before the renderer starts its timed probe. A cancelled prompt stays
+  // dismissed in this view until the user explicitly sets a password.
+  const testPassword =
+    context.extensionMode !== vscode.ExtensionMode.Production &&
+    process.env.PASEO_VSCODE_TEST_PASSWORD?.trim();
   if (
     resolvedEndpoint.requiresPassword &&
-    !process.env.PASEO_VSCODE_TEST_PASSWORD?.trim() &&
+    !testPassword &&
     (await getPassword(context, resolvedEndpoint.endpoint)) === null
   ) {
     try {
       await promptForDaemonPassword({ context, endpoint: resolvedEndpoint.endpoint });
-    } catch {
-      // User dismissed or entered a wrong password; render the app anyway (it will show a
-      // not-connected state). They can retry via the "Paseo: Set Daemon Password" command.
+    } catch (error) {
+      if (error instanceof DaemonPasswordCancelledError) {
+        // Quiet by design: render the app anyway (it will show a
+        // not-connected state) without nagging about a deliberate cancel.
+      } else if (error instanceof DaemonPasswordUnavailableError) {
+        const choice = await vscode.window.showWarningMessage(
+          "Paseo daemon is still starting, so the password could not be verified.",
+          "Retry",
+          "Dismiss",
+        );
+        if (choice === "Retry") {
+          await promptForDaemonPassword({
+            context,
+            endpoint: resolvedEndpoint.endpoint,
+          }).catch(() => undefined);
+        }
+      } else if (error instanceof DaemonPasswordIncorrectError) {
+        void vscode.window.showWarningMessage(
+          "Paseo daemon password was not accepted. Your saved password is unchanged. Use “Paseo: Set Daemon Password” to try again.",
+        );
+      } else {
+        void vscode.window.showWarningMessage(
+          "Paseo daemon password could not be saved. Use “Paseo: Set Daemon Password” to try again.",
+        );
+      }
     }
   }
   const runtimeConfig = await buildRuntimeConfig(context, resolvedEndpoint);
@@ -90,8 +124,13 @@ async function renderWebview(
   const router = new BridgeRouter({
     context,
     resolvedEndpoint,
+    passwordPromptDismissed:
+      resolvedEndpoint.requiresPassword &&
+      !testPassword &&
+      (await getPassword(context, resolvedEndpoint.endpoint)) === null,
     sendMessage: sendToWebview,
   });
+  activeRouters.add(router);
   const messageDisposable = webview.onDidReceiveMessage((message) => {
     void dispatchWebviewMessage({
       message,
@@ -106,7 +145,12 @@ async function renderWebview(
   });
   webview.html = html;
   lastWebviewHtml = html;
-  return vscode.Disposable.from(messageDisposable, { dispose: () => router.closeAll() });
+  return vscode.Disposable.from(messageDisposable, {
+    dispose: () => {
+      activeRouters.delete(router);
+      router.closeAll();
+    },
+  });
 }
 
 class PaseoWebviewViewProvider implements vscode.WebviewViewProvider {
@@ -139,14 +183,34 @@ async function openPaseoPanel(context: vscode.ExtensionContext): Promise<void> {
 
 async function setDaemonPassword(context: vscode.ExtensionContext): Promise<void> {
   const resolved = await resolveDaemonEndpoint();
-  await promptForDaemonPassword({ context, endpoint: resolved.endpoint });
-  await vscode.window.showInformationMessage("Paseo daemon password saved.");
+  try {
+    await promptForDaemonPassword({ context, endpoint: resolved.endpoint });
+  } catch (error) {
+    if (error instanceof DaemonPasswordCancelledError) {
+      return;
+    }
+    if (error instanceof DaemonPasswordUnavailableError) {
+      void vscode.window.showWarningMessage(
+        "Couldn't reach the Paseo daemon to verify the password. Your saved password is unchanged.",
+      );
+      return;
+    }
+    void vscode.window.showErrorMessage(
+      error instanceof Error ? error.message : "Paseo daemon password was not accepted.",
+    );
+    return;
+  }
+  // Emit before any user-facing dismissal: a parked refusal/bootstrap must
+  // be able to retry immediately on the signal, not after the toast closes.
+  emitReauthenticatedToActiveRouters(resolved.endpoint);
+  void vscode.window.showInformationMessage("Paseo daemon password saved.");
 }
 
 async function clearDaemonPassword(context: vscode.ExtensionContext): Promise<void> {
   const resolved = await resolveDaemonEndpoint();
   await clearPassword(context, resolved.endpoint);
-  await vscode.window.showInformationMessage("Paseo daemon password cleared.");
+  emitReauthenticatedToActiveRouters(resolved.endpoint);
+  void vscode.window.showInformationMessage("Paseo daemon password cleared.");
 }
 
 export function activate(context: vscode.ExtensionContext): PaseoExtensionApi {

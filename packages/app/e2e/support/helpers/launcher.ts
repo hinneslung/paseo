@@ -1,4 +1,4 @@
-import { expect, type Page } from "@playwright/test";
+import { expect, type Locator, type Page } from "@playwright/test";
 import { buildHostWorkspaceRoute } from "../../../src/utils/host-routes";
 import { createTempGitRepo } from "./workspace";
 import { getServerId } from "./server-id";
@@ -80,13 +80,6 @@ export async function pressDirectNewTabShortcut(page: Page, key: string): Promis
 
 // ─── Tab bar assertions ───────────────────────────────────────────────────
 
-/** Assert the inline plus button is visible in the tab bar. */
-export async function assertNewChatTileVisible(page: Page): Promise<void> {
-  await expect(
-    page.getByTestId("workspace-new-tab-button").filter({ visible: true }).first(),
-  ).toBeVisible();
-}
-
 /** Assert the New tab button is visible in the tab bar. */
 export async function assertNewTabMenuTriggerVisible(page: Page): Promise<void> {
   await expect(
@@ -103,6 +96,12 @@ export async function clickNewChat(page: Page): Promise<void> {
 
 /** Choose Terminal from the pane-local `+` menu. */
 export async function clickNewTerminal(page: Page): Promise<void> {
+  const item = await openNewTerminalMenuItem(page);
+  await item.click();
+}
+
+/** Open the New tab menu and return its Terminal item, for callers that time the click. */
+export async function openNewTerminalMenuItem(page: Page): Promise<Locator> {
   const trigger = page.getByTestId("workspace-new-tab-button").filter({ visible: true }).first();
   await expect(trigger).toBeVisible({ timeout: 10_000 });
   await trigger.click();
@@ -111,7 +110,7 @@ export async function clickNewTerminal(page: Page): Promise<void> {
     .filter({ visible: true })
     .first();
   await expect(item).toBeVisible({ timeout: 10_000 });
-  await item.click();
+  return item;
 }
 
 // ─── Tab title assertions ──────────────────────────────────────────────────
@@ -130,13 +129,6 @@ export async function waitForTabWithTitle(
       .filter({ visible: true })
       .first(),
   ).toBeVisible({ timeout });
-}
-
-/** Assert the inline plus button is visible in the tab bar. */
-export async function assertSingleNewTabButton(page: Page): Promise<void> {
-  const buttons = page.getByTestId("workspace-new-tab-button").filter({ visible: true });
-  const count = await buttons.count();
-  expect(count).toBeGreaterThanOrEqual(1);
 }
 
 // ─── No-flash measurement ──────────────────────────────────────────────────

@@ -116,7 +116,8 @@ function buildCsp(cspSource: string, nonce: string): string {
     `img-src ${cspSource} https: data: blob:`,
     `font-src ${cspSource} data:`,
     `style-src ${cspSource} 'unsafe-inline'`,
-    `script-src ${cspSource} 'nonce-${nonce}'`,
+    // The bundled Markdown parser compiles WebAssembly. Keep JS string evaluation disabled.
+    `script-src ${cspSource} 'nonce-${nonce}' 'wasm-unsafe-eval'`,
     `connect-src ${cspSource} https:`,
   ].join("; ");
 }

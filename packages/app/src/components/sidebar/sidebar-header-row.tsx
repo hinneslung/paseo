@@ -1,4 +1,9 @@
 import {
+  sidebarMetrics,
+  SIDEBAR_ITEM_HIT_SLOP,
+  SIDEBAR_ONE_LINE_ROW_HEIGHT,
+} from "@/components/sidebar/sidebar-metrics";
+import {
   useCallback,
   useMemo,
   useState,
@@ -6,16 +11,20 @@ import {
   type ReactNode,
   type Ref,
 } from "react";
-import { Pressable, Text, View } from "react-native";
-import { StyleSheet, withUnistyles } from "react-native-unistyles";
-import { HEADER_INNER_HEIGHT, HEADER_INNER_HEIGHT_MOBILE } from "@/constants/layout";
-import { ICON_SIZE } from "@/styles/theme";
-import type { Theme } from "@/styles/theme";
+import { Text, View } from "react-native";
+import { StyleSheet } from "react-native-unistyles";
+import {
+  HEADER_INNER_HEIGHT,
+  HEADER_INNER_HEIGHT_MOBILE,
+  useIsCompactFormFactor,
+} from "@/constants/layout";
+import { DensityIcon } from "@/components/ui/density-icon";
+import { PressHighlight } from "@/components/ui/press-highlight";
+import { PressRow } from "@/components/ui/press-row";
 import { Shortcut } from "@/components/ui/shortcut";
-import type { ShortcutKey } from "@/utils/format-shortcut";
 
-const foregroundColorMapping = (theme: Theme) => ({ color: theme.colors.foreground });
-const foregroundMutedColorMapping = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
+import { densityIconBox, type DensityIconSizes } from "@/styles/density";
+import type { ShortcutKey } from "@/utils/format-shortcut";
 
 type SidebarHeaderRowVariant = "header" | "compact" | "inline";
 
@@ -49,7 +58,7 @@ interface SidebarHeaderRowProps {
 }
 
 export function SidebarHeaderRow({
-  icon: Icon,
+  icon,
   label,
   onPress,
   isActive = false,
@@ -61,126 +70,208 @@ export function SidebarHeaderRow({
   trailing,
   rowRef,
 }: SidebarHeaderRowProps) {
+  const isCompact = useIsCompactFormFactor();
   const [isHovered, setIsHovered] = useState(false);
   const handlePointerEnter = useCallback(() => setIsHovered(true), []);
   const handlePointerLeave = useCallback(() => setIsHovered(false), []);
-  const ThemedIcon = useMemo(() => (Icon ? withUnistyles(Icon) : null), [Icon]);
   const isHighlighted = isHovered || isActive;
-  const iconSize = variant === "header" ? ICON_SIZE.md : ICON_SIZE.sm;
+  const iconSize = ROW_ICON_SIZES[variant];
 
   let right = trailing ?? null;
   if (right === null && shortcutKeys && isHovered) {
     right = <Shortcut chord={shortcutKeys} />;
   }
 
+  // Its own press target, so a press on passive content in the slot presses the row and a button
+  // inside it presses on its own.
+  const actionSlot = useMemo(
+    () =>
+      right === null ? null : (
+        <PressHighlight
+          onPress={onPress}
+          accessible={false}
+          focusable={false}
+          style={styles.trailing}
+          highlightStyle={styles.rowPressed}
+        >
+          {right}
+        </PressHighlight>
+      ),
+    [right, onPress],
+  );
+
   return (
-    <View ref={rowRef} collapsable={false} style={getContainerStyle(variant)}>
-      <View
-        style={[styles.row, isHighlighted && styles.rowHighlighted]}
+    <View ref={rowRef} collapsable={false} style={getContainerStyle(variant, isCompact)}>
+      <PressRow
+        style={[
+          styles.row,
+          variant === "compact" && styles.rowCompact,
+          isHighlighted && styles.rowHighlighted,
+        ]}
         onPointerEnter={handlePointerEnter}
         onPointerLeave={handlePointerLeave}
+        onPress={onPress}
+        hitSlop={SIDEBAR_ITEM_HIT_SLOP}
+        pressTestID={testID}
+        nativeID={nativeID}
+        accessible
+        accessibilityRole="button"
+        accessibilityLabel={accessibilityLabel ?? label}
+        accessibilityState={isActive ? SELECTED_STATE : undefined}
+        aria-selected={isActive}
+        pressTargetStyle={styles.pressTarget}
+        highlightStyle={styles.rowPressed}
+        contentStyle={[styles.button, variant === "compact" && styles.buttonCompact]}
+        actions={actionSlot}
       >
-        <Pressable
-          onPress={onPress}
-          testID={testID}
-          nativeID={nativeID}
-          accessible
-          accessibilityRole="button"
-          accessibilityLabel={accessibilityLabel ?? label}
-          accessibilityState={isActive ? SELECTED_STATE : undefined}
-          aria-selected={isActive}
-          style={styles.button}
-        >
-          {ThemedIcon ? (
-            <ThemedIcon
-              size={iconSize}
-              uniProps={isHighlighted ? foregroundColorMapping : foregroundMutedColorMapping}
-            />
-          ) : (
-            <View style={variant === "header" ? styles.iconSpacer : styles.iconSpacerCompact} />
-          )}
-          <Text style={[styles.label, isHighlighted && styles.labelHighlighted]}>{label}</Text>
-        </Pressable>
-        {right === null ? null : (
-          <Pressable onPress={onPress} accessible={false} focusable={false} style={styles.trailing}>
-            {right}
-          </Pressable>
-        )}
-      </View>
+        <SidebarRowLabel
+          icon={icon}
+          label={label}
+          iconSize={iconSize}
+          isHighlighted={isHighlighted}
+        />
+      </PressRow>
     </View>
+  );
+}
+
+/**
+ * A sidebar row's icon and label, muted until the row is highlighted. A row with its own button
+ * lays them out in a row with a `theme.spacing[2]` gap.
+ */
+export function SidebarRowLabel({
+  icon,
+  label,
+  iconSize = "sm",
+  isHighlighted,
+}: {
+  icon: SidebarRowIcon | null;
+  label: string;
+  iconSize?: DensityIconSizes;
+  isHighlighted: boolean;
+}) {
+  return (
+    <>
+      {icon ? (
+        <DensityIcon
+          icon={icon}
+          size={iconSize}
+          color={isHighlighted ? "foreground" : "foregroundMuted"}
+        />
+      ) : (
+        <View style={styles.iconSpacer(iconSize)} />
+      )}
+      <Text style={[styles.label, isHighlighted && styles.labelHighlighted]}>{label}</Text>
+    </>
   );
 }
 
 const SELECTED_STATE = { selected: true } as const;
 
-const styles = StyleSheet.create((theme) => ({
-  container: {
-    height: {
-      xs: HEADER_INNER_HEIGHT_MOBILE,
-      md: HEADER_INNER_HEIGHT,
-    },
-    paddingHorizontal: theme.spacing[2],
-    justifyContent: "center",
-    borderBottomWidth: 1,
-    borderBottomColor: theme.colors.border,
-    userSelect: "none",
-  },
-  containerCompact: {
-    paddingHorizontal: theme.spacing[2],
-    justifyContent: "center",
-    userSelect: "none",
-  },
-  containerInline: {
-    width: "100%",
-    justifyContent: "center",
-    userSelect: "none",
-  },
-  row: {
-    flexDirection: "row",
-    alignItems: "center",
-    // Same row geometry as the settings sidebar items. Shorter than the header
-    // strip so the hover highlight clears the strip's bottom separator.
-    minHeight: 28,
-    borderRadius: theme.borderRadius.lg,
-  },
-  rowHighlighted: {
-    backgroundColor: theme.colors.surfaceSidebarHover,
-  },
-  button: {
-    flex: 1,
-    minWidth: 0,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: theme.spacing[2],
-    minHeight: 28,
-    paddingVertical: theme.spacing[1],
-    // Match the project rows' inner padding so the icons align on one vertical
-    // edge with the list below.
-    paddingHorizontal: theme.spacing[2],
-  },
-  iconSpacer: { width: ICON_SIZE.md, height: ICON_SIZE.md },
-  iconSpacerCompact: { width: ICON_SIZE.sm, height: ICON_SIZE.sm },
-  label: {
-    flexShrink: 1,
-    fontSize: theme.fontSize.base,
-    fontWeight: theme.fontWeight.normal,
-    color: theme.colors.foregroundMuted,
-  },
-  labelHighlighted: {
-    color: theme.colors.foreground,
-  },
-  trailing: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: theme.spacing[1],
-    paddingRight: theme.spacing[2],
-  },
-}));
+/**
+ * Touch-sized, every row's icon is `md`, so it fills the avatar rail and the label starts on the
+ * titles' rail. Compact header rows also keep `md` (`16pt`) on pointer so plugin labels land on the
+ * same title rail (`x=40`) as workspace rows.
+ */
+const ROW_ICON_SIZES: Record<SidebarHeaderRowVariant, DensityIconSizes> = {
+  header: "md",
+  compact: "md",
+  inline: { touch: "md", pointer: "sm" },
+};
 
-function getContainerStyle(variant: SidebarHeaderRowVariant) {
+const styles = StyleSheet.create((theme) => {
+  const metrics = sidebarMetrics(theme.fontSize.base);
+  return {
+    container: {
+      paddingHorizontal: theme.spacing[2],
+      justifyContent: "center",
+      borderBottomWidth: 1,
+      borderBottomColor: theme.colors.border,
+      userSelect: "none",
+    },
+    containerHeightCompact: {
+      height: HEADER_INNER_HEIGHT_MOBILE,
+    },
+    containerHeightWide: {
+      height: HEADER_INNER_HEIGHT,
+    },
+    containerCompact: {
+      paddingHorizontal: theme.spacing[2],
+      justifyContent: "center",
+      userSelect: "none",
+    },
+    containerInline: {
+      width: "100%",
+      justifyContent: "center",
+      userSelect: "none",
+    },
+    row: {
+      flexDirection: "row",
+      alignItems: "center",
+      // A sidebar list's one-line row. Shorter than the header strip, so the hover highlight clears
+      // the strip's bottom separator.
+      minHeight: SIDEBAR_ONE_LINE_ROW_HEIGHT,
+      borderRadius: theme.borderRadius.lg,
+    },
+    rowHighlighted: {
+      backgroundColor: theme.colors.surfaceSidebarHover,
+    },
+    // The workspace rows' pressed fill.
+    rowPressed: {
+      backgroundColor: theme.colors.surfaceSidebarSelected,
+    },
+    // The press target follows the row's corners, so the fill and the Android ripple do too.
+    pressTarget: {
+      borderRadius: theme.borderRadius.lg,
+    },
+    button: {
+      flex: 1,
+      minWidth: 0,
+      flexDirection: "row",
+      alignItems: "center",
+      gap: theme.spacing[2],
+      minHeight: SIDEBAR_ONE_LINE_ROW_HEIGHT,
+      paddingVertical: theme.spacing[1],
+      // Match the project rows' inner padding so the icons align on one vertical
+      // edge with the list below.
+      paddingHorizontal: theme.spacing[2],
+    },
+    rowCompact: {
+      minHeight: metrics.compactHeight,
+    },
+    buttonCompact: {
+      minHeight: metrics.compactHeight,
+      paddingVertical: metrics.compactPadding,
+    },
+    iconSpacer: (size: DensityIconSizes) => ({
+      width: densityIconBox(size),
+      height: densityIconBox(size),
+    }),
+    label: {
+      flexShrink: 1,
+      fontSize: theme.fontSize.base,
+      fontWeight: theme.fontWeight.normal,
+      color: theme.colors.foregroundMuted,
+    },
+    labelHighlighted: {
+      color: theme.colors.foreground,
+    },
+    trailing: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: theme.spacing[1],
+      paddingRight: theme.spacing[2],
+    },
+  };
+});
+
+function getContainerStyle(variant: SidebarHeaderRowVariant, isCompact: boolean) {
   switch (variant) {
     case "header":
-      return styles.container;
+      return [
+        styles.container,
+        isCompact ? styles.containerHeightCompact : styles.containerHeightWide,
+      ];
     case "compact":
       return styles.containerCompact;
     case "inline":

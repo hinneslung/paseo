@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   discoverDaemonEndpoint,
   parseDaemonEndpointCandidate,
+  probeDaemonPasswordStatus,
   validateDaemonPassword,
   type FetchLike,
   type ProbeRequestInit,
@@ -17,6 +18,7 @@ interface FetchStep {
   status?: number;
   body?: unknown;
   error?: Error;
+  hang?: boolean;
 }
 
 class FakeResponse implements ProbeResponseLike {
@@ -44,6 +46,11 @@ function createFetch(steps: FetchStep[]): { fetch: FetchLike; calls: FetchCall[]
       if (next.error) {
         throw next.error;
       }
+      if (next.hang) {
+        return await new Promise<ProbeResponseLike>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+        });
+      }
       return new FakeResponse(next.status ?? 200, next.body ?? {});
     },
   };
@@ -68,7 +75,10 @@ describe("daemon discovery", () => {
       serverId: "server-1",
       version: "0.1.96",
     });
-    expect(calls).toEqual([{ url: "http://192.168.1.194:6768/api/status", init: undefined }]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.url).toBe("http://192.168.1.194:6768/api/status");
+    expect(calls[0]?.init?.headers).toBeUndefined();
+    expect(calls[0]?.init?.signal).toBeInstanceOf(AbortSignal);
   });
 
   it("marks a live 401 endpoint as requiring a password", async () => {
@@ -131,9 +141,65 @@ describe("daemon discovery", () => {
     await expect(
       validateDaemonPassword({ endpoint: "192.168.1.194:6768", password: "test-password", fetch }),
     ).resolves.toBe(true);
-    expect(calls[0]).toEqual({
-      url: "http://192.168.1.194:6768/api/status",
-      init: { headers: { Authorization: "Bearer test-password" } },
-    });
+    expect(calls[0]?.url).toBe("http://192.168.1.194:6768/api/status");
+    expect(calls[0]?.init?.headers).toEqual({ Authorization: "Bearer test-password" });
+    expect(calls[0]?.init?.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it.each([503, 429])(
+    "pins a busy (%s) candidate instead of falling through to the next one",
+    async (status) => {
+      const { fetch, calls } = createFetch([
+        { status },
+        { status: 200, body: { serverId: "server-other", version: "0.1.97" } },
+      ]);
+
+      const result = await discoverDaemonEndpoint({
+        settingEndpoint: "127.0.0.1:6767",
+        configListen: "192.168.1.194:6768",
+        fetch,
+      });
+
+      expect(result).toMatchObject({
+        endpoint: "127.0.0.1:6767",
+        source: "setting",
+        available: true,
+        requiresPassword: false,
+        serverId: null,
+      });
+      expect(calls).toHaveLength(1);
+    },
+  );
+
+  it("distinguishes invalid, valid, and unavailable password probes", async () => {
+    await expect(
+      probeDaemonPasswordStatus({
+        endpoint: "127.0.0.1:6767",
+        password: "wrong-password",
+        fetch: createFetch([{ status: 401 }]).fetch,
+      }),
+    ).resolves.toBe("invalid");
+    await expect(
+      probeDaemonPasswordStatus({
+        endpoint: "127.0.0.1:6767",
+        password: "right-password",
+        fetch: createFetch([{ status: 200, body: {} }]).fetch,
+      }),
+    ).resolves.toBe("valid");
+    await expect(
+      probeDaemonPasswordStatus({
+        endpoint: "127.0.0.1:6767",
+        password: "right-password",
+        fetch: createFetch([{ status: 503 }]).fetch,
+      }),
+    ).resolves.toBe("unavailable");
+    await expect(
+      probeDaemonPasswordStatus({
+        endpoint: "127.0.0.1:6767",
+        password: "right-password",
+        fetch: createFetch([{ hang: true }]).fetch,
+        timeoutMs: 20,
+      }),
+    ).resolves.toBe("unavailable");
   });
 });

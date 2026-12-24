@@ -1,3 +1,5 @@
+import { clickNewChat, gotoWorkspace } from "../../app/e2e/support/helpers/launcher";
+import { clickSettingsBackToWorkspace } from "../../app/e2e/support/helpers/settings";
 import type { Page } from "@playwright/test";
 import { test, expect } from "../../app/e2e/support/fixtures";
 import { gotoAppShell, openSettings } from "../../app/e2e/support/helpers/app";
@@ -7,7 +9,13 @@ import { openSettingsSection } from "../../app/e2e/support/helpers/settings";
 // settings-screen.tsx), and the gate reads `getIsElectronRuntime()`, which only
 // checks for `window.paseoDesktop` -- so this belongs in the desktop suite even
 // though no `.electron.*` module sits in the surface's import path.
-const SHORTCUTS_ROW = "show-shortcuts";
+const SHORTCUTS_ROW = "paseo/shortcuts-dialog.toggle";
+const INTERRUPT_ROW = "paseo/agent.interrupt";
+const JUMP_TO_TAB_ROW = "paseo/workspace.tab.navigate.index";
+
+function shortcutRow(page: Page, action: string) {
+  return page.getByTestId(`shortcut-row-${action}`);
+}
 
 /**
  * The smallest bridge that makes the app believe it is Electron. The built-in
@@ -82,23 +90,23 @@ async function captureShortcut(page: Page, label: string, action: string, keys: 
 }
 
 async function expectInterruptShortcut(page: Page, chord: string) {
-  const row = page.getByText("Interrupt agent", { exact: true }).locator("..");
+  const row = shortcutRow(page, INTERRUPT_ROW);
   await expect(row.getByText(chord, { exact: true })).toBeVisible();
 }
 
 async function finishInterruptCapture(page: Page, action: "Done" | "Cancel") {
-  const row = page.getByText("Interrupt agent", { exact: true }).locator("..");
+  const row = shortcutRow(page, INTERRUPT_ROW);
   await row.getByRole("button", { name: action }).click();
 }
 
 async function eraseLastCapturedCombo(page: Page, firstCombo: string, secondCombo: string) {
-  await captureShortcut(page, "Interrupt agent", "agent-interrupt", "Alt+K");
+  await captureShortcut(page, "Interrupt agent", INTERRUPT_ROW, "Alt+K");
   await page.keyboard.press("Alt+J");
   await expectInterruptShortcut(page, firstCombo);
   await expectInterruptShortcut(page, secondCombo);
   await page.keyboard.press("Backspace");
   await expectInterruptShortcut(page, firstCombo);
-  const row = page.getByText("Interrupt agent", { exact: true }).locator("..");
+  const row = shortcutRow(page, INTERRUPT_ROW);
   await expect(row.getByText(secondCombo, { exact: true })).toHaveCount(0);
 }
 
@@ -202,8 +210,8 @@ for (const { platform, keys, label, firstCombo, secondCombo } of [
     page,
   }) => {
     await openShortcutsSettings(page, platform);
-    await clearShortcut(page, "Archive workspace", "archive-workspace");
-    await captureShortcut(page, "Interrupt agent", "agent-interrupt", keys);
+    await clearShortcut(page, "Archive workspace", "paseo/workspace.archive");
+    await captureShortcut(page, "Interrupt agent", "paseo/agent.interrupt", keys);
     await expectInterruptShortcut(page, label);
     await finishInterruptCapture(page, "Done");
     await expectInterruptShortcut(page, label);
@@ -211,5 +219,85 @@ for (const { platform, keys, label, firstCombo, secondCombo } of [
     await eraseLastCapturedCombo(page, firstCombo, secondCombo);
     await finishInterruptCapture(page, "Cancel");
     await expectInterruptShortcut(page, label);
+  });
+}
+
+async function rebindTabNumbers(page: Page) {
+  await captureShortcut(page, "Jump to tab", JUMP_TO_TAB_ROW, "Control+1");
+  await page.getByRole("button", { name: "Done", exact: true }).click();
+}
+
+async function expectTabNumberRange(page: Page) {
+  const row = shortcutRow(page, JUMP_TO_TAB_ROW);
+  await expect(row.getByText("⌃1-9", { exact: true })).toBeVisible();
+}
+
+async function openTwoDraftTabs(page: Page, workspaceId: string) {
+  await installDesktopBridge(page);
+  await gotoWorkspace(page, workspaceId);
+  await clickNewChat(page);
+  await clickNewChat(page);
+  await expect(
+    page.locator('[data-testid^="workspace-tab-draft_"]').filter({ visible: true }),
+  ).toHaveCount(2);
+  await openSettings(page);
+  await openSettingsSection(page, "shortcuts");
+}
+
+async function expectTabNumberNavigation(page: Page) {
+  const tabs = page.locator('[data-testid^="workspace-tab-draft_"]').filter({ visible: true });
+  await expect(page.getByTestId("settings-sidebar")).not.toBeVisible();
+  await expect(tabs.nth(1)).toHaveAttribute("aria-selected", "true");
+  await page.keyboard.press("Control+1");
+  await expect(tabs.nth(0)).toHaveAttribute("aria-selected", "true");
+  await page.keyboard.press("Control+2");
+  await expect(tabs.nth(1)).toHaveAttribute("aria-selected", "true");
+}
+
+test("rebinding Jump to tab preserves the number group after reload", async ({
+  page,
+  withWorkspace,
+}) => {
+  const workspace = await withWorkspace({ prefix: "tab-number-rebind-" });
+  await openTwoDraftTabs(page, workspace.workspaceId);
+  await rebindTabNumbers(page);
+  await clickSettingsBackToWorkspace(page);
+  await expectTabNumberNavigation(page);
+  await page.reload();
+  await expectTabNumberNavigation(page);
+  await openSettings(page);
+  await openSettingsSection(page, "shortcuts");
+  await expectTabNumberRange(page);
+});
+
+async function expectNumberRequiredBeforeSaving(page: Page, action: string) {
+  const row = shortcutRow(page, action);
+  await expect(row.getByRole("button", { name: "Done", exact: true })).toBeDisabled();
+  await expect(row.getByText("End with a number from 1 to 9.", { exact: true })).toBeVisible();
+}
+
+async function completeNumberShortcut(page: Page, action: string) {
+  const row = shortcutRow(page, action);
+  await page.keyboard.press("Backspace");
+  await page.keyboard.press("Control+2");
+  await expect(row.getByRole("button", { name: "Done", exact: true })).toBeEnabled();
+  await row.getByRole("button", { name: "Done", exact: true }).click();
+  await expect(row.getByText("⌃K", { exact: true })).toBeVisible();
+  await expect(row.getByText("⌃1-9", { exact: true })).toBeVisible();
+}
+
+for (const { label, action } of [
+  { label: "Jump to tab", action: JUMP_TO_TAB_ROW },
+  { label: "Jump to workspace", action: "paseo/workspace.navigate.index" },
+]) {
+  test(`${label} requires a final number before a recorded shortcut can be saved`, async ({
+    page,
+  }) => {
+    await openShortcutsSettings(page);
+    await captureShortcut(page, label, action, "Control+K");
+    await expectNumberRequiredBeforeSaving(page, action);
+    await page.keyboard.press("Control+0");
+    await expectNumberRequiredBeforeSaving(page, action);
+    await completeNumberShortcut(page, action);
   });
 }

@@ -10,8 +10,9 @@ import {
   retargetTextReveal,
   type TextRevealState,
   visibleRevealedText,
+  withholdPartialClosingFence,
 } from "@/agent-stream/text-reveal";
-import type { MarkdownPhase } from "@/components/markdown/fence/types";
+export type MarkdownPhase = "streaming" | "complete";
 
 /**
  * Binds the paced reveal in @/agent-stream/text-reveal to a frame clock.
@@ -81,7 +82,13 @@ export function useRevealedText(text: string, phase: MarkdownPhase): string {
     };
   }, [text, pacingSupported, phase]);
 
-  return pacingSupported
-    ? visibleRevealedText(stateRef.current, { streaming: phase === "streaming" })
-    : text;
+  if (pacingSupported) {
+    if (phase !== "streaming") {
+      stateRef.current = completeTextReveal(stateRef.current);
+      return text;
+    }
+    return visibleRevealedText(stateRef.current, { streaming: true });
+  }
+  // Painted whole as it arrives, an arrival can still end inside a closing fence.
+  return phase === "streaming" ? withholdPartialClosingFence(text) : text;
 }

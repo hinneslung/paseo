@@ -81,6 +81,140 @@ afterEach(() => {
   }
 });
 
+it("undoes and redoes a programmatic edit in the focused composer", () => {
+  const recorder = createTextRecorder();
+  const { inputRef, textarea } = mountInput(recorder.onChangeText);
+  const input = inputRef.current!;
+  const query = "Review @README";
+  const mention = 'Review "README.md" ';
+  act(() => {
+    input.focus();
+    document.execCommand("insertText", false, query);
+  });
+  expect(textarea.value).toBe(query);
+
+  act(() =>
+    input.replaceText(mention, { start: mention.length, end: mention.length }, { undoable: true }),
+  );
+  expect(textarea.value).toBe(mention);
+  expect(textarea.selectionStart).toBe(mention.length);
+  expect(recorder.changes).toEqual([query]);
+
+  act(() => {
+    document.execCommand("undo");
+  });
+  expect(textarea.value).toBe(query);
+  expect(textarea.selectionStart).toBe(query.length);
+  expect(textarea.selectionEnd).toBe(query.length);
+  expect(recorder.changes).toEqual([query, query]);
+
+  act(() => {
+    document.execCommand("redo");
+  });
+  expect(textarea.value).toBe(mention);
+  expect(recorder.changes).toEqual([query, query, mention]);
+
+  act(() => {
+    document.execCommand("undo");
+    document.execCommand("undo");
+  });
+  expect(textarea.value).toBe("");
+});
+
+it("puts the caret after each restored query when two completions are undone", () => {
+  const { inputRef, textarea } = mountInput(createTextRecorder().onChangeText);
+  const input = inputRef.current!;
+  act(() => {
+    input.focus();
+    document.execCommand("insertText", false, "A @one");
+  });
+  act(() => input.replaceText('A "one.md"', undefined, { undoable: true }));
+  act(() => {
+    document.execCommand("insertText", false, " B @two");
+  });
+  act(() => input.replaceText('A "one.md" B "two.md"', undefined, { undoable: true }));
+
+  act(() => {
+    document.execCommand("undo");
+  });
+  expect(textarea.value).toBe('A "one.md" B @two');
+  expect(textarea.selectionStart).toBe(textarea.value.length);
+
+  act(() => {
+    document.execCommand("undo");
+  });
+  expect(textarea.value).toBe("A @one");
+  expect(textarea.selectionStart).toBe(textarea.selectionEnd);
+  expect(textarea.selectionEnd).toBe("A @one".length);
+});
+
+it("forgets picked suggestions once the editor resets", () => {
+  const { inputRef, textarea } = mountInput(createTextRecorder().onChangeText);
+  const input = inputRef.current!;
+  act(() => {
+    input.focus();
+    document.execCommand("insertText", false, "Review @README");
+  });
+  act(() => input.replaceText('Review "README.md"', undefined, { undoable: true }));
+  act(() => input.reset());
+  act(() => {
+    document.execCommand("insertText", false, "Review @README");
+  });
+  // Typing over the same range an old pick replaced, then undoing, re-selects that range.
+  act(() => {
+    textarea.setSelectionRange(7, 14);
+    document.execCommand("insertText", false, "x");
+  });
+  act(() => {
+    document.execCommand("undo");
+  });
+  expect(textarea.value).toBe("Review @README");
+  expect(textarea.selectionStart).toBe(7);
+  expect(textarea.selectionEnd).toBe(14);
+});
+
+it("keeps the user's selection when Undo reverts ordinary typing", () => {
+  const { inputRef, textarea } = mountInput(createTextRecorder().onChangeText);
+  const input = inputRef.current!;
+  act(() => {
+    input.focus();
+    document.execCommand("insertText", false, "Review @README");
+  });
+  act(() => input.replaceText('Review "README.md"', undefined, { undoable: true }));
+  act(() => {
+    document.execCommand("undo");
+  });
+  expect(textarea.value).toBe("Review @README");
+  act(() => {
+    textarea.setSelectionRange(0, 6);
+    document.execCommand("insertText", false, "x");
+  });
+  act(() => {
+    document.execCommand("undo");
+  });
+  expect(textarea.value).toBe("Review @README");
+  expect(textarea.selectionStart).toBe(0);
+  expect(textarea.selectionEnd).toBe(6);
+});
+
+it("keeps an edit that is not undoable out of the native undo history", () => {
+  const recorder = createTextRecorder();
+  const { inputRef, textarea } = mountInput(recorder.onChangeText);
+  const input = inputRef.current!;
+  act(() => {
+    input.focus();
+    document.execCommand("insertText", false, "typed");
+  });
+
+  act(() => input.replaceText("recalled message"));
+  expect(textarea.value).toBe("recalled message");
+
+  act(() => {
+    document.execCommand("undo");
+  });
+  expect(textarea.value).toBe("recalled message");
+});
+
 describe("ComposerTextInput web IME composition", () => {
   it("resets the composer text while preserving focus", () => {
     const mounted = mountInput(ignoreTextChange);
@@ -94,6 +228,35 @@ describe("ComposerTextInput web IME composition", () => {
     expect(mounted.textarea.value).toBe("");
     expect(mounted.inputRef.current?.getText()).toBe("");
     expect(document.activeElement).toBe(mounted.textarea);
+  });
+
+  it("keeps its editing handle and selection across a rerender during composition", () => {
+    const recorder = createTextRecorder();
+    const mounted = mountInput(recorder.onChangeText);
+    const handle = mounted.inputRef.current;
+    act(() => {
+      handle?.focus();
+      dispatchComposition(mounted.textarea, "compositionstart");
+      typeFromIme(mounted.textarea, "你好");
+      mounted.textarea.setSelectionRange(1, 2);
+      mounted.root.render(
+        <ComposerTextInput
+          ref={mounted.inputRef}
+          initialValue="stale publication"
+          multiline
+          onChangeText={recorder.onChangeText}
+          placeholder="updated presentation"
+        />,
+      );
+    });
+    expect(mounted.inputRef.current).toBe(handle);
+    expect(handle?.getNativeRef()).toBe(mounted.textarea);
+    expect([mounted.textarea.selectionStart, mounted.textarea.selectionEnd]).toEqual([1, 2]);
+    expect(document.activeElement).toBe(mounted.textarea);
+    expect(recorder.changes).toEqual([]);
+    act(() => dispatchComposition(mounted.textarea, "compositionend"));
+    expect(recorder.changes).toEqual(["你好"]);
+    expect(handle?.getText()).toBe("你好");
   });
 
   it("keeps locally typed text when its parent rerenders with a stale value", () => {
