@@ -1,60 +1,140 @@
 ---
 name: paseo
-description: Paseo reference for managing agents and worktrees. Load whenever you need to create agents, send them prompts, or manage worktrees.
+description: Paseo reference for managing hosts, projects, workspaces, workspace scripts, agents, schedules, and heartbeats.
 ---
 
-Paseo is a daemon that supervises AI coding agents on your machine. Control it through tools or a CLI.
+Paseo is a remote daemon that manages coding agents, terminals. Control it through MCP tools or the CLI.
 
-## Worktrees
+## Connected hosts
 
-**`create_worktree`** — same target union as `create_agent.workspace.source.worktree.target`:
+Call `list_hosts` to discover the calling daemon (`self`) and its registered destinations (`hosts`). Use a destination's `serverId` for tool calls; labels are display names.
 
-- From a PR: `{ target: { kind: "checkout-pr", githubPrNumber: 503 } }`.
-- Branch off a base: `{ target: { kind: "branch-off", worktreeSlug: "foo", branchName: "fix/foo", baseBranch: "main" } }`.
-- Checkout an existing branch: `{ target: { kind: "checkout-branch", branch: "feat/bar" } }`.
+`create_workspace`, `list_workspaces`, `inspect_workspace`, `update_workspace`, `create_agent`, `send_agent_prompt`, `subscribe_agent`, `unsubscribe_agent`, `get_agent_status`, `get_agent_activity`, and `list_agents` accept `serverId`. Omit it for the calling daemon. Other MCP tools operate on the calling daemon.
 
-Returns `{ branchName, worktreePath, workspaceId }`. Pass `cwd` to target a specific repo.
+Keep an agent's `{ serverId, agentId }` together. For example, call `send_agent_prompt` with:
 
-In `branch-off`, `worktreeSlug` controls the worktree path slug and `branchName` controls the git branch. If `branchName` is omitted, Paseo defaults it from `worktreeSlug`. The returned `branchName` is authoritative; checkout and PR flows may return a branch name that differs from any requested slug.
+```json
+{ "serverId": "srv_build", "agentId": "agent_123", "prompt": "Continue" }
+```
 
-**`list_worktrees`** — current repo (or pass `cwd`).
-**`archive_worktree`** — `{ worktreePath }` or `{ worktreeSlug }`. Removes worktree and branch.
+Remote paths and workspace IDs belong to the destination. `list_agents` searches the whole target host unless you pass `cwd` or `workspaceId`.
+
+Manage registrations through the CLI; use the returned `registrationId` for updates and removal:
+
+```bash
+paseo --host localhost:6768 host add localhost:6779 --label build
+paseo --host localhost:6768 host ls --json
+```
+
+## Projects
+
+Manage the daemon's project registry through the CLI:
+
+```bash
+paseo project create [path]
+paseo project ls
+paseo project rename <project-id> <name>
+paseo project rename <project-id> --reset
+paseo project delete <project-id> [--force]
+```
+
+For a local daemon, `project create` defaults to the current directory and resolves relative paths on the CLI machine. With `--host` or `PASEO_HOST`, always provide a path; the target daemon interprets it on its own machine. Deleting a project archives its active workspaces, disposes Paseo-managed worktrees, and removes the project from Paseo without deleting the project directory. If any workspace warns (such as uncommitted changes, a running agent, or a plugin guard), `project delete` exits `1` with `PROJECT_REMOVE_BLOCKED` without changing anything — report the warnings to the user and pass `--force` only when the user agreed or the work is known to be disposable.
+
+## Workspaces
+
+**`create_workspace`** — create a workspace independently of any agent. Required: `isolation` (`local`, `worktree`, or `managed`). `managed` creates a standalone directory without a project (`path` and `projectId` must be omitted). Worktree isolation supports `mode: "branch-off" | "checkout-branch" | "checkout-pr"`: use `branchName`/`baseBranch` for a new branch, `branch` for an existing branch, or `prNumber` plus optional `forge` for a change request. Use `path` for a local directory or source checkout and `projectId` for the owning project; when no path is supplied, a worktree may resolve its source from `projectId`. `worktreeSlug` controls the managed path, and `metadata` attaches initial structured JSON metadata. Returns the workspace descriptor centered on `workspaceId` (including `metadata`).
+
+`background` hides the workspace from the UI. It inherits your visibility when omitted. Omit it unless the user asks for a specific value.
+
+Choose `baseBranch` explicitly: `origin/main` selects the remote-tracking branch; `refs/heads/main` selects local main. Bare `main` prefers local main when it exists, otherwise origin/main. Paseo retains the resolved ref for workspace comparisons, even after rebasing the branch or changing its PR target.
+
+**`list_workspaces`** — list active workspaces as compact rows without inline `metadata` (up to `limit`, default `20`, max `100`, with `totalCount` and `hasMore`). Filter by `query`, `projectId`, or `cwd` (expands `~`); set `includeBackground: true` to include background workspaces.
+
+**`inspect_workspace`** — `{ workspaceId?, serverId? }`. Inspect one active workspace in full detail, including `metadata`, branches, labels, status, and timestamps. Omit `workspaceId` on the calling daemon to inspect your current workspace.
+
+**`update_workspace`** — `{ workspaceId?, title?, metadata? }`. Update a workspace's user-visible title (`null` clears it back to the derived name) and/or patch its structured metadata. Omit `workspaceId` to update your current workspace on the calling daemon (pass `workspaceId` when targeting a remote `serverId`). `metadata` is a top-level JSON patch: keys replace their values, and `null` removes a key. Common keys include `issues` (array of issue URLs or refs) and `body`/`summary`/`notes`, alongside any custom JSON keys.
+
+**`archive_workspace`** — `{ workspaceId, force? }`. Archives the workspace, its agents, and its terminals. Local directories remain; Paseo removes an owned worktree only after its final active workspace reference is archived. If archiving would delete or interrupt something (such as uncommitted changes or another running agent), the call fails and lists the warnings without changing anything — report them to the user and pass `force: true` only when the user agreed or the work is known to be disposable.
+
+**`rename_workspace`** — `{ workspaceId?, title }`. Rename workspace (kept for backward compatibility; prefer `update_workspace` when also updating metadata).
+
+## Workspace scripts
+
+Configured `paseo.json` scripts use the same supervised lifecycle from tools and the CLI.
+
+**`list_workspace_scripts`** — `{ workspaceId }`. Lists configured scripts with lifecycle, service port, proxy URLs, health, exit code, and terminal ID.
+
+**`start_workspace_script`** — `{ workspaceId, scriptName }`. Starts one configured script through Paseo's managed workspace-script launcher and returns its status metadata.
+
+**`stop_workspace_script`** — `{ workspaceId, scriptName }`. Stops a running script through its supervised terminal and returns the stopped status metadata.
+
+The matching CLI surface accepts either an explicit workspace ID or resolves the current directory:
+
+```bash
+paseo script ls [--cwd <path> | --workspace <workspace-id>]
+paseo script start <name> [--cwd <path> | --workspace <workspace-id>]
+paseo script stop <name> [--cwd <path> | --workspace <workspace-id>]
+```
 
 ## Agents
 
-**`create_agent`** — required: `relationship`, `workspace`, `title`, `provider` (`claude/opus`, `codex/gpt-5.4`, …), `initialPrompt`. Common: `notifyOnFinish`, `settings`, `labels`. Returns `{ agentId, … }`.
+**`create_agent`** — required: `title`, `provider` (`claude/opus`, `codex/gpt-5.4`, …), `initialPrompt`. Optional: `workspaceId`, `detached`, `subscribe`, `settings`, `labels`. Returns `{ agentId, workspaceId, detached, subscribed, guidance, … }`.
 
-Initial runtime settings live under `settings`: `modeId`, `thinkingOptionId`, and provider-specific `features`. For Codex fast mode, pass `settings: { features: { "fast_mode": true } }` when creating the agent.
+Initial runtime settings live under `settings`: `modeId`, `thinkingOptionId`, and provider-specific `features`. Agent profiles are the preferred source for these values. For Codex fast mode, pass `settings: { features: { "fast_mode": true } }` when creating the agent.
 
-To create a new worktree and launch an agent in it, use `create_agent.workspace.source.kind = "worktree"`. Use `create_worktree` separately only when you need a worktree without launching an agent, or when you need a split flow; in a split flow, pass the returned `workspaceId` to `create_agent` with `workspace: { kind: "existing", workspaceId }`.
+Agent-scoped creation creates your subagent by default (`detached: false`). Pass `detached: true` to create an independent agent with no parent link, UI nesting, or archive cascade. On your own host, omit `workspaceId` to use your current workspace. On another host, first list or create a workspace with that `serverId`, then pass its `workspaceId` and the same `serverId` to `create_agent`. Placement never changes parentage.
 
-### Agent relationships
+Detach on an existing subagent is an explicit user action in the subagents track, not an agent tool; detaching also clears parent-bound subscriptions. A cross-workspace child remains your subagent even though it also appears as a normal tab in its workspace.
 
-`relationship` controls parentage only:
+Agent-scoped `create_agent` defaults `subscribe` to `true` when attached (`detached: false`) and `false` when `detached: true`. Pass `subscribe` explicitly to override either default. Subscriptions are durable across turns and restarts.
 
-- `{ kind: "subagent" }` — child under your subagents track. Use for advisors, committee members, planners, implementers, auditors, loop workers, and any agent whose lifetime belongs to your task.
-- `{ kind: "detached" }` — root/sibling agent. Use for handoffs and fire-and-forget delegations the user may continue after you are archived.
+**`subscribe_agent`** — `{ agentId, serverId? }`. Create a durable subscription to receive updates when an agent settles (idle with no active work or PR watches), errors, needs input, or closes while active.
 
-`workspace` controls placement only:
+**`unsubscribe_agent`** — `{ agentId, serverId? }`. Remove a durable subscription (idempotent).
 
-- `{ kind: "current" }` — same workspace as the caller, with optional `cwd`.
-- `{ kind: "existing", workspaceId: string, cwd?: string }` — attach to an existing workspace, usually from `create_worktree`.
-- `{ kind: "create", source: { kind: "directory", path?: string } }` — new workspace rooted at a directory.
-- `{ kind: "create", source: { kind: "worktree", cwd?: string, target: { kind: "branch-off", worktreeSlug?: string, branchName?: string, baseBranch?: string } } }`
-- `{ kind: "create", source: { kind: "worktree", cwd?: string, target: { kind: "checkout-branch", branch: string } } }`
-- `{ kind: "create", source: { kind: "worktree", cwd?: string, target: { kind: "checkout-pr", githubPrNumber: number } } }`
-
-Agent-scoped `create_agent` defaults `notifyOnFinish` to true. Set it to `false` only for truly fire-and-forget agents.
-
-**`send_agent_prompt`** — `{ agentId, prompt }`. Use for follow-ups to an existing agent. Agent-scoped prompt calls default to `background: true` and `notifyOnFinish: true`; top-level calls default to blocking with no callback. For a synchronous follow-up, pass `background: false` and use the returned result.
+**`list_agent_subscriptions`** — `{}`. List your active durable agent subscriptions.
 
 **`update_agent`** — `{ agentId, name?, labels?, settings? }`. Use `settings` for runtime changes on an existing agent: `modeId`, `model`, `thinkingOptionId`, and provider-specific `features`. For Codex fast mode, pass `settings: { features: { "fast_mode": true } }`.
 
-**`list_agents`** — filter by `cwd`, `statuses`, `sinceHours`, `includeArchived`.
+**`list_agents`** — list compact agent rows across the host (up to `limit`, default `20`, max `100`, with `totalCount` and `hasMore`). Filter by `query`, `workspaceId`, `cwd` (expands `~`), `statuses`, `labels`, `includeArchived`, or `includeBackground`. Omitting `cwd` searches the whole host, and `sinceHours` is removed.
 
 **`archive_agent`** — `{ agentId }`. Interrupts if running, removes from active list.
 
-## Provider discovery
+### Agent delegation
+
+- Create a managed child from its intended Paseo parent using agent-scoped `create_agent`. Use `workspaceId` to place the child in another workspace. If a provider-native child cannot confirm its Paseo caller scope, have the intended parent make the call.
+- Before delegating with the CLI, verify that `PASEO_AGENT_ID` identifies the intended parent on the target daemon. If the ID is missing or differs, have the intended parent make an agent-scoped call. User-initiated top-level launches can run without a caller.
+- Read the created child on its host. Compare `get_agent_status` → `snapshot.labels["paseo.parent-agent-id"]` or `paseo agent inspect <child-id> --json` → `ParentAgentId` with the intended parent ID. If the relationship cannot be verified, report the child ID and observed state and pause creation retries until the existing child is accounted for.
+
+## Sending prompts to agents
+
+**`send_agent_prompt`** — `{ agentId, prompt, activeTurnBehavior? }`. Sends a follow-up to an existing agent and returns at once.
+
+Leave `activeTurnBehavior` out unless you want non-default handling when the agent is mid-turn:
+
+- `steer` (default): the agent reads the message at its next step and keeps working. If its provider cannot steer (or refuses steering mid-turn), the message waits until the turn ends instead of interrupting it.
+- `queue`: wait until the running turn ends.
+- `interrupt`: stop the running turn and start a new turn with the message.
+
+Read `guidance` in the response. If your message is waiting for turn end and cannot wait, send a short `interrupt` follow-up instead of resending (agent follow-ups carry earlier agent-queued messages ahead of them).
+
+A steer the agent has not read is lost if its turn stops or is interrupted, along with the messages it carried. For a message that must arrive, use `queue` or `interrupt`.
+
+## Agent profiles and provider discovery
+
+**`list_profiles`** — named launch bundles configured by the human. Before choosing how to launch a delegated agent, call this tool and read every profile's `notes`. When usage reporting is enabled, matching profiles reference the top-level `usage` map through `usageReportIds`; consider quota, balances, reset times, and staleness when choosing. Pick a named profile the user requested, or the profile whose notes best match the work.
+
+There is no `profile` parameter on `create_agent`. Materialize the selected profile into the call:
+
+- combine `provider` and `model` as the `provider/model` value for `create_agent.provider`
+- copy `modeId` to `settings.modeId`
+- copy `thinkingOptionId` to `settings.thinkingOptionId`
+- copy `systemPrompt` to `settings.systemPrompt`
+- copy `options` to `settings.features`
+
+Omit absent values. Do not remember a selected profile or infer drift later; a profile is only launch configuration.
+
+If no profile fits, or no profiles are configured, use the provider discovery tools below rather than guessing. Tell the user when you fall back because no configured profile fits.
 
 **`list_providers`** — compact provider availability and modes.
 
@@ -66,90 +146,37 @@ Only set feature IDs returned by `inspect_provider`. For Codex fast mode, look f
 
 ## Schedules and heartbeats
 
-**`create_schedule`** — starts a new agent on a cron cadence. Required: `prompt`, `cron`, `provider`. Optional: `timezone`, `name`, `cwd`, `maxRuns`, `expiresIn`. Use when the recurring work should live in fresh agents.
+**`create_schedule`** — starts a new agent on a cron cadence. Required: `prompt`, `cron`, `provider`. Optional: `timezone`, `name`, `cwd`, `archiveOnFinish`, `maxRuns`, `expiresIn`. Use when the recurring work should live in fresh agents. Runs archive their workspace when they end; pass `archiveOnFinish: false` when someone reads or answers the run afterward.
 
 **`create_heartbeat`** — sends you a prompt on a cron cadence. Required: `prompt`, `cron`. Optional: `timezone`, `name`, `maxRuns`, `expiresIn`. Use for reminders, PR/build babysitting, and status checks that should return to this conversation.
 
-## Models
+**`delete_heartbeat`** stops it. MCP intentionally exposes no heartbeat update tool; delete and recreate when its task or cadence changes.
 
-`claude/sonnet` (default), `claude/opus` (harder reasoning), `codex/gpt-5.4` (frontier coding), `claude/haiku` (tests only).
-
-## Orchestration preferences
-
-User-specific configuration at `~/.paseo/orchestration-preferences.json`. **Before any Paseo skill chooses a provider or creates an agent, it must read this file.** Reading means an actual file read, not relying on these examples or defaults. Never hardcode a provider string in another skill — resolve through this file.
-
-Two parts:
-
-- `providers` — map of role categories to provider strings. Pass straight to `create_agent`'s `provider` field.
-- `preferences` — freeform string array. Read on startup; weave into agent prompts contextually.
-
-Categories: `impl`, `ui`, `research`, `planning`, `audit`. Skills pick the category that matches the role they're launching.
-
-```json
-{
-  "providers": {
-    "impl": "codex/gpt-5.4",
-    "ui": "claude/opus",
-    "research": "codex/gpt-5.4",
-    "planning": "codex/gpt-5.4",
-    "audit": "codex/gpt-5.4"
-  },
-  "preferences": [
-    "Claude Opus is the right choice for anything artistic or human-skill-oriented: copywriting, naming, UX copy, visual design, styling. Codex is the workhorse for mechanical work."
-  ]
-}
-```
-
-If the file is missing, use sensible defaults and tell the user once.
+Schedules have the full list/inspect/update/pause/resume/run-once/log/delete surface. Heartbeats deliberately do not.
 
 ## Waiting
 
-Agents take time — 10–30+ minutes is routine. Favor asynchronous workflows.
+Attached subagents created with `create_agent` start with a durable subscription (`subscribe: true`) that notifies you when they settle (idle with no active work or PR watches), error, need input, or close while active — including across hosts.
+`send_agent_prompt` never changes subscriptions and returns `subscribed: true | false`; call `subscribe_agent` if you want updates from an unsubscribed agent, and `unsubscribe_agent` to stop receiving them.
+Finish your turn and wait for notifications instead of polling.
 
-For agent-scoped `create_agent` and background `send_agent_prompt`, leave `notifyOnFinish` omitted or set it to `true` unless the work is truly fire-and-forget. You will get notified when the target agent finishes, errors, or needs permission. **You must not call `wait_for_agent` on a notify-on-finish agent.** Move on to other work. The notification arrives on its own.
+## CLI semantics
 
-Don't poll `list_agents` or `get_agent_status` to "check on" a running agent. The notification will tell you.
-
-## CLI parity
-
-The `paseo` CLI is a thin wrapper over the same daemon. Same surface:
+The CLI and tools use the same ownership semantics even where their syntax differs:
 
 ```bash
-paseo run --provider codex/gpt-5.4 --mode full-access --worktree feat/x "<prompt>"
+paseo workspace create --isolation worktree --mode branch-off --new-branch fix-x --base origin/main
+paseo workspace create --isolation worktree --mode checkout-branch --branch existing-work
+paseo workspace create --isolation worktree --mode checkout-pr --pr-number 42
+paseo run --provider codex/gpt-5.4 --mode full-access --workspace <workspace-id> "<prompt>"
+paseo run --provider codex/gpt-5.4 --mode full-access --new-workspace worktree --worktree-mode branch-off --new-branch fix-x --base origin/main "<prompt>"
 paseo send <agent-id> "<follow-up>"
+paseo send <agent-id> --behavior steer "<follow-up that cannot wait>"
 paseo ls
-paseo worktree ls
 paseo schedule create --cron "*/15 * * * *" "ping main build"
+paseo heartbeat create --cron "*/15 * * * *" "check the build"
 ```
 
 Discover with `paseo --help` and `paseo <cmd> --help`.
 
-**If `paseo` isn't on PATH but the desktop app is installed**, the bundled CLI is at:
-
-- macOS: `/Applications/Paseo.app/Contents/Resources/bin/paseo`
-- Linux: `<install-dir>/resources/bin/paseo`
-- Windows: `C:\Program Files\Paseo\resources\bin\paseo.cmd`
-
-The desktop app's first-run hook (`installCli`) symlinks this to `~/.local/bin/paseo` (macOS/Linux) or drops a `.cmd` trampoline (Windows) and adds `~/.local/bin` to PATH via shell rc files. If that didn't take, offer to symlink it — don't do it silently.
-
-## Ops and debugging
-
-Daemon-client architecture: the daemon owns agent lifecycle, state, and the WebSocket API. Tools, CLI, mobile, and desktop apps are all clients.
-
-|                | Default                                                         |
-| -------------- | --------------------------------------------------------------- |
-| Listen address | `127.0.0.1:6767` (override `PASEO_LISTEN`)                      |
-| Home           | `~/.paseo` (override `PASEO_HOME`)                              |
-| Daemon log     | `$PASEO_HOME/daemon.log`                                        |
-| Agent state    | `$PASEO_HOME/agents/<id>.json`                                  |
-| Worktrees      | `$PASEO_HOME/worktrees/` (or `worktrees.root` in `config.json`) |
-| PID file       | `$PASEO_HOME/paseo.pid`                                         |
-| Health         | `GET http://127.0.0.1:6767/api/health`                          |
-
-Debug order:
-
-1. `tail -n 200 ~/.paseo/daemon.log`.
-2. `paseo daemon status` for liveness.
-3. `curl -s localhost:6767/api/health` if the CLI itself is suspect.
-
-**Never restart the daemon without explicit user approval** — it kills every running agent, including, often, the one asking.
+For product questions, setup, logs, version problems, or troubleshooting, use the **paseo-help** skill.

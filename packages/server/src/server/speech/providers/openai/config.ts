@@ -5,124 +5,62 @@ import type { RequestedSpeechProviders } from "../../speech-types.js";
 import type { STTConfig } from "./stt.js";
 import type { TTSConfig } from "./tts.js";
 
-export const DEFAULT_OPENAI_REALTIME_TRANSCRIPTION_MODEL = "gpt-4o-transcribe";
 export const DEFAULT_OPENAI_TTS_MODEL = "tts-1";
+export type OpenAiSttFeature = "dictation" | "voiceMode";
 
 export interface OpenAiSpeechProviderConfig {
-  apiKey?: string;
-  stt?: Partial<STTConfig> & { apiKey?: string };
-  tts?: Partial<TTSConfig> & { apiKey?: string };
-  realtimeTranscriptionModel?: string;
+  dictationStt?: Partial<STTConfig>;
+  stt?: Partial<STTConfig>;
+  tts?: Partial<TTSConfig>;
 }
 
-const OpenAiTtsVoiceSchema = z.enum(["alloy", "echo", "fable", "onyx", "nova", "shimmer"]);
+const OptionalFiniteNumberSchema = z
+  .union([z.number(), z.string().trim().min(1)])
+  .pipe(z.coerce.number<string | number>().finite())
+  .optional();
 
-const OpenAiTtsModelSchema = z.enum(["tts-1", "tts-1-hd"]);
-
-const NumberLikeSchema = z.union([z.number(), z.string().trim().min(1)]);
-
-const OptionalFiniteNumberSchema = NumberLikeSchema.pipe(
-  z.coerce.number<string | number>().finite(),
-).optional();
-
-const OptionalTrimmedStringSchema = z
-  .string()
-  .trim()
-  .optional()
-  .transform((value) => (value && value.length > 0 ? value : undefined));
-
-const OpenAiSpeechResolutionSchema = z.object({
-  apiKey: OptionalTrimmedStringSchema,
-  sttConfidenceThreshold: OptionalFiniteNumberSchema,
-  sttModel: OptionalTrimmedStringSchema,
-  ttsVoice: z.string().trim().toLowerCase().pipe(OpenAiTtsVoiceSchema).default("alloy"),
-  ttsModel: z
-    .string()
-    .trim()
-    .toLowerCase()
-    .pipe(OpenAiTtsModelSchema)
-    .default(DEFAULT_OPENAI_TTS_MODEL),
-  realtimeTranscriptionModel: OptionalTrimmedStringSchema.default(
-    DEFAULT_OPENAI_REALTIME_TRANSCRIPTION_MODEL,
-  ),
-});
-
-function isOpenAiProviderActive(provider: { enabled?: boolean; provider: string }): boolean {
-  return provider.enabled !== false && provider.provider === "openai";
+function firstString(...values: (string | undefined)[]): string | undefined {
+  return values.map((value) => value?.trim()).find((value) => Boolean(value));
 }
 
-function pickIfOpenAi<T>(
-  provider: { enabled?: boolean; provider: string },
-  value: T | undefined,
-): T | undefined {
-  return isOpenAiProviderActive(provider) ? value : undefined;
-}
+type Features = NonNullable<PersistedConfig["features"]>;
+type SttSite = NonNullable<NonNullable<Features["dictation"]>["stt"]>;
+type TtsSite = NonNullable<NonNullable<Features["voiceMode"]>["tts"]>;
 
-function firstDefined<T>(values: Array<T | null | undefined>): T | undefined {
-  for (const value of values) {
-    if (value !== undefined && value !== null) {
-      return value;
-    }
-  }
-  return undefined;
-}
-
-function buildOpenAiSttInput(params: {
-  env: NodeJS.ProcessEnv;
-  persisted: PersistedConfig;
-  providers: RequestedSpeechProviders;
-}): Record<string, unknown> {
-  const { env, persisted, providers } = params;
+function resolveStt(
+  site: SttSite | undefined,
+  env: NodeJS.ProcessEnv,
+): Partial<STTConfig> | undefined {
+  const config = site?.provider === "openai" ? site : undefined;
+  const apiKey = firstString(config?.apiKey, env.OPENAI_STT_API_KEY, env.OPENAI_API_KEY);
+  if (!apiKey) return undefined;
+  const baseUrl = firstString(config?.baseUrl, env.OPENAI_STT_BASE_URL, env.OPENAI_BASE_URL);
+  const model = firstString(env.STT_MODEL, config?.model);
+  const confidenceThreshold = OptionalFiniteNumberSchema.parse(
+    firstString(env.STT_CONFIDENCE_THRESHOLD) ?? config?.confidenceThreshold,
+  );
   return {
-    sttConfidenceThreshold: firstDefined<string | number>([
-      env.STT_CONFIDENCE_THRESHOLD,
-      persisted.features?.dictation?.stt?.confidenceThreshold,
-    ]),
-    sttModel: firstDefined<string>([
-      env.STT_MODEL,
-      pickIfOpenAi(providers.voiceStt, persisted.features?.voiceMode?.stt?.model),
-      pickIfOpenAi(providers.dictationStt, persisted.features?.dictation?.stt?.model),
-    ]),
-    realtimeTranscriptionModel: firstDefined<string>([
-      env.OPENAI_REALTIME_TRANSCRIPTION_MODEL,
-      pickIfOpenAi(providers.dictationStt, persisted.features?.dictation?.stt?.model),
-      DEFAULT_OPENAI_REALTIME_TRANSCRIPTION_MODEL,
-    ]),
+    apiKey,
+    ...(baseUrl ? { baseUrl } : {}),
+    ...(model ? { model } : {}),
+    ...(confidenceThreshold !== undefined ? { confidenceThreshold } : {}),
   };
 }
 
-function buildOpenAiTtsInput(params: {
-  env: NodeJS.ProcessEnv;
-  persisted: PersistedConfig;
-  providers: RequestedSpeechProviders;
-}): Record<string, unknown> {
-  const { env, persisted, providers } = params;
+function resolveTts(
+  site: TtsSite | undefined,
+  env: NodeJS.ProcessEnv,
+): Partial<TTSConfig> | undefined {
+  const config = site?.provider === "openai" ? site : undefined;
+  const apiKey = firstString(config?.apiKey, env.OPENAI_TTS_API_KEY, env.OPENAI_API_KEY);
+  if (!apiKey) return undefined;
+  const baseUrl = firstString(config?.baseUrl, env.OPENAI_TTS_BASE_URL, env.OPENAI_BASE_URL);
   return {
-    ttsVoice: firstDefined<string>([
-      env.TTS_VOICE,
-      pickIfOpenAi(providers.voiceTts, persisted.features?.voiceMode?.tts?.voice),
-      "alloy",
-    ]),
-    ttsModel: firstDefined<string>([
-      env.TTS_MODEL,
-      pickIfOpenAi(providers.voiceTts, persisted.features?.voiceMode?.tts?.model),
-      DEFAULT_OPENAI_TTS_MODEL,
-    ]),
-  };
-}
-
-function buildOpenAiResolutionInput(params: {
-  env: NodeJS.ProcessEnv;
-  persisted: PersistedConfig;
-  providers: RequestedSpeechProviders;
-}): Record<string, unknown> {
-  return {
-    apiKey: firstDefined<string>([
-      params.env.OPENAI_API_KEY,
-      params.persisted.providers?.openai?.apiKey,
-    ]),
-    ...buildOpenAiSttInput(params),
-    ...buildOpenAiTtsInput(params),
+    apiKey,
+    ...(baseUrl ? { baseUrl } : {}),
+    model: firstString(env.TTS_MODEL, config?.model) ?? DEFAULT_OPENAI_TTS_MODEL,
+    voice: firstString(env.TTS_VOICE, config?.voice) ?? "alloy",
+    responseFormat: "pcm",
   };
 }
 
@@ -131,27 +69,14 @@ export function resolveOpenAiSpeechConfig(params: {
   persisted: PersistedConfig;
   providers: RequestedSpeechProviders;
 }): OpenAiSpeechProviderConfig | undefined {
-  const parsed = OpenAiSpeechResolutionSchema.parse(buildOpenAiResolutionInput(params));
-
-  if (!parsed.apiKey) {
-    return undefined;
-  }
-
+  const { env, persisted } = params;
+  const dictationStt = resolveStt(persisted.features?.dictation?.stt, env);
+  const stt = resolveStt(persisted.features?.voiceMode?.stt, env);
+  const tts = resolveTts(persisted.features?.voiceMode?.tts, env);
+  if (!dictationStt && !stt && !tts) return undefined;
   return {
-    apiKey: parsed.apiKey,
-    stt: {
-      apiKey: parsed.apiKey,
-      ...(parsed.sttConfidenceThreshold !== undefined
-        ? { confidenceThreshold: parsed.sttConfidenceThreshold }
-        : {}),
-      ...(parsed.sttModel ? { model: parsed.sttModel } : {}),
-    },
-    tts: {
-      apiKey: parsed.apiKey,
-      voice: parsed.ttsVoice,
-      model: parsed.ttsModel,
-      responseFormat: "pcm",
-    },
-    realtimeTranscriptionModel: parsed.realtimeTranscriptionModel,
+    ...(dictationStt ? { dictationStt } : {}),
+    ...(stt ? { stt } : {}),
+    ...(tts ? { tts } : {}),
   };
 }

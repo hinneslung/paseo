@@ -5,7 +5,7 @@ import {
   resolveSideFileOpenPlacement,
 } from "@/screens/workspace/workspace-pane-state";
 import type { WorkspaceLayout } from "@/stores/workspace-layout-store";
-import type { WorkspaceTab } from "@/stores/workspace-tabs-store";
+import type { WorkspaceTab } from "@/workspace-tabs/model";
 
 function createTab(tabId: string, target: WorkspaceTab["target"]): WorkspaceTab {
   return {
@@ -104,6 +104,79 @@ describe("workspace-pane-state", () => {
       kind: "file",
       path: "/repo/README.md",
     });
+  });
+
+  it("does not locate a file by an id retained from a previous target", () => {
+    const layout: WorkspaceLayout = {
+      root: {
+        kind: "pane",
+        pane: {
+          id: "main",
+          tabIds: ["file_/repo/a.ts", "agent_agent-a"],
+          focusedTabId: "agent_agent-a",
+        },
+      },
+      focusedPaneId: "main",
+    };
+    const tabs = [
+      createTab("file_/repo/a.ts", { kind: "file", path: "/repo/b.ts" }),
+      createTab("agent_agent-a", { kind: "agent", agentId: "agent-a" }),
+    ];
+    const target: WorkspaceTab["target"] = { kind: "file", path: "/repo/a.ts" };
+
+    expect(resolveSideFileOpenPlacement({ layout, sourcePaneId: "main", tabs, target })).toEqual({
+      kind: "split-side-pane",
+      paneId: "main",
+    });
+    expect(deriveWorkspacePaneState({ layout, tabs, preferredTarget: target }).activeTabId).toBe(
+      "agent_agent-a",
+    );
+  });
+
+  it("matches a retained file instance when only the requested line range differs", () => {
+    const pane = {
+      id: "main",
+      tabIds: ["retained-file", "agent_agent-a"],
+      focusedTabId: "agent_agent-a",
+    };
+    const layout: WorkspaceLayout = { root: { kind: "pane", pane }, focusedPaneId: "main" };
+    const tabs = [
+      createTab("retained-file", { kind: "file", path: "/repo/a.ts", lineStart: 2 }),
+      createTab("agent_agent-a", { kind: "agent", agentId: "agent-a" }),
+    ];
+    const target: WorkspaceTab["target"] = {
+      kind: "file",
+      path: "/repo/a.ts",
+      lineStart: 12,
+      lineEnd: 20,
+    };
+
+    expect(resolveSideFileOpenPlacement({ layout, sourcePaneId: "main", tabs, target })).toEqual({
+      kind: "open-in-source",
+    });
+    expect(deriveWorkspacePaneState({ layout, tabs, preferredTarget: target }).activeTabId).toBe(
+      "retained-file",
+    );
+  });
+
+  it("prefers an exact file navigation target over another instance of the same resource", () => {
+    const pane = {
+      id: "main",
+      tabIds: ["first", "second"],
+      focusedTabId: "first",
+    };
+    const tabs = [
+      createTab("first", { kind: "file", path: "/repo/a.ts", lineStart: 2 }),
+      createTab("second", { kind: "file", path: "/repo/a.ts", lineStart: 12 }),
+    ];
+
+    expect(
+      deriveWorkspacePaneState({
+        pane,
+        tabs,
+        preferredTarget: { kind: "file", path: "/repo/a.ts", lineStart: 12 },
+      }).activeTabId,
+    ).toBe("second");
   });
 
   it("resolves side file opens to an existing file tab", () => {

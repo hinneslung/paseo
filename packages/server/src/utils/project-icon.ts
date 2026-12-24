@@ -1,25 +1,36 @@
 import { readdir, readFile, stat } from "fs/promises";
-import { extname, join } from "path";
+import { extname, join, resolve } from "path";
+import type { DaemonStateGuard } from "../server/daemon-state-guard.js";
 
 /**
  * Icon file patterns to search for, in priority order.
  * Patterns starting with '*' are glob patterns (e.g., icon-*.png).
+ *
+ * SVG and PNG outrank ICO across all known names: every client renders them
+ * and they scale better. ICO is the final fallback because native clients
+ * cannot decode containers whose frames use the legacy bitmap format.
  */
 export const ICON_PATTERNS = [
-  "favicon.ico",
-  "favicon.png",
   "favicon.svg",
-  "favico.ico",
-  "favico.png",
+  "favicon.png",
+  "favicon-*.svg",
+  "favicon-*.png",
   "favico.svg",
-  "icon.png",
+  "favico.png",
   "icon.svg",
-  "app-icon.png",
+  "icon.png",
   "app-icon.svg",
+  "app-icon.png",
   "apple-touch-icon.png",
+  "apple-touch-icon-*.png",
   "icon-*.png",
-  "logo.png",
+  "android-chrome-*.png",
+  "safari-pinned-tab.svg",
+  "mstile-*.png",
   "logo.svg",
+  "logo.png",
+  "favicon.ico",
+  "favico.ico",
 ];
 
 /**
@@ -58,9 +69,22 @@ export interface ProjectIcon {
   mimeType: string;
 }
 
+export interface ProjectIconSearchOptions {
+  daemonState?: DaemonStateGuard;
+}
+
+export interface FindProjectIconOptions extends ProjectIconSearchOptions {
+  maxDepth?: number;
+}
+
+function isBlockedByDaemonState(candidatePath: string, daemonState?: DaemonStateGuard): boolean {
+  if (!daemonState) return false;
+  return daemonState.reachesDaemonState({ cwd: resolve(candidatePath) });
+}
+
 const MAX_ICON_SIZE = 32 * 1024; // 32KB max
 
-interface ImageDimensions {
+export interface ImageDimensions {
   width: number;
   height: number;
 }
@@ -136,7 +160,7 @@ function getWebpDimensions(buffer: Buffer): ImageDimensions | null {
   return null;
 }
 
-function getImageDimensions(buffer: Buffer, mimeType: string): ImageDimensions | null {
+export function getImageDimensions(buffer: Buffer, mimeType: string): ImageDimensions | null {
   switch (mimeType) {
     case "image/png":
       return getPngDimensions(buffer);
@@ -161,6 +185,85 @@ function isSquareImage(buffer: Buffer, mimeType: string): boolean {
   const dimensions = getImageDimensions(buffer, mimeType);
   if (!dimensions) return false;
   return dimensions.width === dimensions.height;
+}
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/**
+ * Detect the mime type from the file's magic bytes. Extensions lie: a large
+ * share of real-world favicon.ico files are PNG data renamed, which browsers
+ * render regardless — but native clients key off the reported mime type, so
+ * mislabelling them image/x-icon needlessly drops the icon there.
+ */
+function sniffMimeType(buffer: Buffer): string | null {
+  if (buffer.length >= 8 && buffer.subarray(0, 8).equals(PNG_SIGNATURE)) {
+    return "image/png";
+  }
+  if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (buffer.length >= 6 && buffer.toString("ascii", 0, 3) === "GIF") {
+    return "image/gif";
+  }
+  if (
+    buffer.length >= 12 &&
+    buffer.toString("ascii", 0, 4) === "RIFF" &&
+    buffer.toString("ascii", 8, 12) === "WEBP"
+  ) {
+    return "image/webp";
+  }
+  if (
+    buffer.length >= 6 &&
+    buffer.readUInt16LE(0) === 0 &&
+    buffer.readUInt16LE(2) === 1 &&
+    buffer.readUInt16LE(4) > 0
+  ) {
+    return "image/x-icon";
+  }
+  return null;
+}
+
+/**
+ * ICO is a container; modern favicons usually carry a PNG-encoded frame for the
+ * larger sizes. Native <Image> can't decode ICO but decodes PNG fine, so when a
+ * PNG frame exists, serve the largest one as image/png instead of the container.
+ */
+export function unwrapIcoPngFrame(
+  buffer: Buffer,
+  mimeType: string,
+): { buffer: Buffer; mimeType: string } {
+  if (mimeType !== "image/x-icon") return { buffer, mimeType };
+  const pngFrame = extractIcoPngFrame(buffer);
+  return pngFrame ? { buffer: pngFrame, mimeType: "image/png" } : { buffer, mimeType };
+}
+
+function extractIcoPngFrame(buffer: Buffer): Buffer | null {
+  if (buffer.length < 6 || buffer.readUInt16LE(0) !== 0 || buffer.readUInt16LE(2) !== 1) {
+    return null;
+  }
+  const frameCount = buffer.readUInt16LE(4);
+  let best: Buffer | null = null;
+  let bestWidth = -1;
+  for (let index = 0; index < frameCount; index += 1) {
+    const entryOffset = 6 + index * 16;
+    if (entryOffset + 16 > buffer.length) {
+      break;
+    }
+    // Directory entry: width(1) height(1) colors(1) reserved(1) planes(2)
+    // bpp(2) dataSize(4 LE) dataOffset(4 LE). Width byte 0 means 256.
+    const width = buffer[entryOffset] === 0 ? 256 : (buffer[entryOffset] ?? 0);
+    const dataSize = buffer.readUInt32LE(entryOffset + 8);
+    const dataOffset = buffer.readUInt32LE(entryOffset + 12);
+    if (dataOffset + dataSize > buffer.length) {
+      continue;
+    }
+    const frame = buffer.subarray(dataOffset, dataOffset + dataSize);
+    if (frame.length >= 8 && frame.subarray(0, 8).equals(PNG_SIGNATURE) && width > bestWidth) {
+      best = frame;
+      bestWidth = width;
+    }
+  }
+  return best;
 }
 
 function getMimeType(filename: string): string {
@@ -193,79 +296,106 @@ function matchesPattern(filename: string, pattern: string): boolean {
   return filename === pattern;
 }
 
-async function isExistingFile(fullPath: string): Promise<boolean> {
+async function isExistingFile(fullPath: string, daemonState?: DaemonStateGuard): Promise<boolean> {
   try {
     const stats = await stat(fullPath);
-    return stats.isFile();
+    if (!stats.isFile()) return false;
   } catch {
     return false;
   }
+  return !isBlockedByDaemonState(fullPath, daemonState);
 }
 
-async function isExistingDirectory(fullPath: string): Promise<boolean> {
+async function isExistingDirectory(
+  fullPath: string,
+  daemonState?: DaemonStateGuard,
+): Promise<boolean> {
   try {
     const stats = await stat(fullPath);
-    return stats.isDirectory();
+    if (!stats.isDirectory()) return false;
   } catch {
     return false;
   }
+  return !isBlockedByDaemonState(fullPath, daemonState);
 }
 
-async function findIconInDir(dir: string, patterns: string[]): Promise<string | null> {
+/**
+ * Decides whether a candidate path is usable. Returning null rejects it and
+ * the search moves on to the next candidate in priority order.
+ */
+type CandidateCheck<T> = (fullPath: string) => Promise<T | null>;
+
+async function findIconInDir<T>(input: {
+  dir: string;
+  patterns: string[];
+  check: CandidateCheck<T>;
+}): Promise<T | null> {
   let entries: string[];
   try {
-    entries = await readdir(dir);
+    entries = await readdir(input.dir);
   } catch {
     return null;
   }
 
-  // Collect candidate paths in priority order (pattern, then entry)
-  const candidatePaths: string[] = [];
-  for (const pattern of patterns) {
+  for (const pattern of input.patterns) {
     for (const entry of entries) {
-      if (matchesPattern(entry, pattern)) {
-        candidatePaths.push(join(dir, entry));
-      }
+      if (!matchesPattern(entry, pattern)) continue;
+      const result = await input.check(join(input.dir, entry));
+      if (result !== null) return result;
     }
   }
-
-  const existsResults = await Promise.all(candidatePaths.map((p) => isExistingFile(p)));
-  const foundIndex = existsResults.findIndex((exists) => exists);
-  return foundIndex === -1 ? null : (candidatePaths[foundIndex] ?? null);
+  return null;
 }
 
-async function searchPriorityDirs(
-  basePath: string,
-  ignoredDirsSet: Set<string>,
-  remainingDepth: number,
-): Promise<string | null> {
-  const priorityPaths = PRIORITY_DIRS.map((priorityDir) => join(basePath, priorityDir));
+async function searchPriorityDirs<T>(input: {
+  basePath: string;
+  ignoredDirsSet: Set<string>;
+  remainingDepth: number;
+  daemonState?: DaemonStateGuard;
+  check: CandidateCheck<T>;
+}): Promise<T | null> {
+  const priorityPaths = PRIORITY_DIRS.map((priorityDir) => join(input.basePath, priorityDir));
   const existenceResults = await Promise.all(
-    priorityPaths.map((priorityPath) => isExistingDirectory(priorityPath)),
+    priorityPaths.map((priorityPath) => isExistingDirectory(priorityPath, input.daemonState)),
   );
   const searchResults = await Promise.all(
     priorityPaths.map((priorityPath, index) =>
       existenceResults[index]
-        ? searchDirRecursively(priorityPath, ICON_PATTERNS, ignoredDirsSet, remainingDepth)
+        ? searchDirRecursively({
+            dir: priorityPath,
+            patterns: ICON_PATTERNS,
+            ignoredDirs: input.ignoredDirsSet,
+            maxDepth: input.remainingDepth,
+            currentDepth: 0,
+            daemonState: input.daemonState,
+            check: input.check,
+          })
         : Promise.resolve(null),
     ),
   );
-  return searchResults.find((result): result is string => result !== null) ?? null;
+  return searchResults.find((result): result is Awaited<T> => result !== null) ?? null;
 }
 
-async function searchDirRecursively(
-  dir: string,
-  patterns: string[],
-  ignoredDirs: Set<string>,
-  maxDepth: number,
-  currentDepth: number = 0,
-): Promise<string | null> {
-  if (currentDepth > maxDepth) {
+async function searchDirRecursively<T>(input: {
+  dir: string;
+  patterns: string[];
+  ignoredDirs: Set<string>;
+  maxDepth: number;
+  currentDepth?: number;
+  daemonState?: DaemonStateGuard;
+  check: CandidateCheck<T>;
+}): Promise<T | null> {
+  const currentDepth = input.currentDepth ?? 0;
+  if (currentDepth > input.maxDepth) {
     return null;
   }
 
   // First check this directory for icons
-  const found = await findIconInDir(dir, patterns);
+  const found = await findIconInDir({
+    dir: input.dir,
+    patterns: input.patterns,
+    check: input.check,
+  });
   if (found) {
     return found;
   }
@@ -273,25 +403,33 @@ async function searchDirRecursively(
   // Then recurse into subdirectories
   let entries: string[];
   try {
-    entries = await readdir(dir);
+    entries = await readdir(input.dir);
   } catch {
     return null;
   }
 
   const candidatePaths = entries
-    .filter((entry) => !ignoredDirs.has(entry))
-    .map((entry) => join(dir, entry));
+    .filter((entry) => !input.ignoredDirs.has(entry))
+    .map((entry) => join(input.dir, entry));
   const isDirResults = await Promise.all(
-    candidatePaths.map((fullPath) => isExistingDirectory(fullPath)),
+    candidatePaths.map((fullPath) => isExistingDirectory(fullPath, input.daemonState)),
   );
   const recursionResults = await Promise.all(
     candidatePaths.map((fullPath, index) =>
       isDirResults[index]
-        ? searchDirRecursively(fullPath, patterns, ignoredDirs, maxDepth, currentDepth + 1)
+        ? searchDirRecursively({
+            dir: fullPath,
+            patterns: input.patterns,
+            ignoredDirs: input.ignoredDirs,
+            maxDepth: input.maxDepth,
+            currentDepth: currentDepth + 1,
+            daemonState: input.daemonState,
+            check: input.check,
+          })
         : Promise.resolve(null),
     ),
   );
-  return recursionResults.find((result): result is string => result !== null) ?? null;
+  return recursionResults.find((result): result is Awaited<T> => result !== null) ?? null;
 }
 
 /**
@@ -299,25 +437,55 @@ async function searchDirRecursively(
  * Searches priority directories first, then falls back to scanning the root.
  *
  * @param projectDir - The root directory of the project to search
- * @param maxDepth - Maximum depth to search (default: 3)
+ * @param options - Optional search configuration including maxDepth and daemonState guard
  * @returns The absolute path to the found icon, or null if not found
  */
 export async function findProjectIcon(
   projectDir: string,
-  maxDepth: number = 3,
+  options?: FindProjectIconOptions,
 ): Promise<string | null> {
+  const daemonState = options?.daemonState;
+  return searchProjectIcon({
+    projectDir,
+    maxDepth: options?.maxDepth ?? 3,
+    daemonState,
+    check: async (fullPath) => ((await isExistingFile(fullPath, daemonState)) ? fullPath : null),
+  });
+}
+
+async function searchProjectIcon<T>(input: {
+  projectDir: string;
+  maxDepth: number;
+  daemonState?: DaemonStateGuard;
+  check: CandidateCheck<T>;
+}): Promise<T | null> {
+  const { projectDir, maxDepth, daemonState, check } = input;
+  if (isBlockedByDaemonState(projectDir, daemonState)) {
+    return null;
+  }
+
   const ignoredDirsSet = new Set(IGNORED_DIRS);
 
   // First search priority directories
-  const priorityResult = await searchPriorityDirs(projectDir, ignoredDirsSet, maxDepth - 1);
+  const priorityResult = await searchPriorityDirs({
+    basePath: projectDir,
+    ignoredDirsSet,
+    remainingDepth: maxDepth - 1,
+    daemonState,
+    check,
+  });
   if (priorityResult) {
     return priorityResult;
   }
 
   // Then search monorepo package directories (packages/*, apps/*)
   const monoPaths = MONOREPO_PACKAGE_DIRS.map((monoDir) => join(projectDir, monoDir));
+  const monoIsDirs = await Promise.all(
+    monoPaths.map((monoPath) => isExistingDirectory(monoPath, daemonState)),
+  );
   const monoEntries = await Promise.all(
-    monoPaths.map(async (monoPath): Promise<string[] | null> => {
+    monoPaths.map(async (monoPath, idx): Promise<string[] | null> => {
+      if (!monoIsDirs[idx]) return null;
       try {
         return await readdir(monoPath);
       } catch {
@@ -326,35 +494,41 @@ export async function findProjectIcon(
     }),
   );
   const monoResults = await Promise.all(
-    monoPaths.map(async (monoPath, monoIdx): Promise<string | null> => {
+    monoPaths.map(async (monoPath, monoIdx): Promise<T | null> => {
       const packageEntries = monoEntries[monoIdx];
       if (!packageEntries) return null;
       const packagePaths = packageEntries.map((packageName) => join(monoPath, packageName));
       const isDirResults = await Promise.all(
-        packagePaths.map((packagePath) => isExistingDirectory(packagePath)),
+        packagePaths.map((packagePath) => isExistingDirectory(packagePath, daemonState)),
       );
       const packageResults = await Promise.all(
-        packagePaths.map(async (packagePath, idx): Promise<string | null> => {
+        packagePaths.map(async (packagePath, idx): Promise<T | null> => {
           if (!isDirResults[idx]) return null;
-          const packagePriorityResult = await searchPriorityDirs(
-            packagePath,
+          const packagePriorityResult = await searchPriorityDirs({
+            basePath: packagePath,
             ignoredDirsSet,
-            maxDepth - 1,
-          );
+            remainingDepth: maxDepth - 1,
+            daemonState,
+            check,
+          });
           if (packagePriorityResult) return packagePriorityResult;
-          return await findIconInDir(packagePath, ICON_PATTERNS);
+          return await findIconInDir({
+            dir: packagePath,
+            patterns: ICON_PATTERNS,
+            check,
+          });
         }),
       );
-      return packageResults.find((result): result is string => result !== null) ?? null;
+      return packageResults.find((result): result is Awaited<T> => result !== null) ?? null;
     }),
   );
-  const monoMatch = monoResults.find((result): result is string => result !== null);
+  const monoMatch = monoResults.find((result): result is Awaited<T> => result !== null);
   if (monoMatch) {
     return monoMatch;
   }
 
   // Then search root and any other non-priority directories
-  const found = await findDirRecursively(projectDir);
+  const found = await findDirRecursively({ dir: projectDir, daemonState, check });
   if (found) {
     return found;
   }
@@ -362,11 +536,15 @@ export async function findProjectIcon(
   return null;
 }
 
-async function findDirRecursively(
-  dir: string,
-  maxDepth: number = 2,
-  currentDepth: number = 0,
-): Promise<string | null> {
+async function findDirRecursively<T>(input: {
+  dir: string;
+  maxDepth?: number;
+  currentDepth?: number;
+  daemonState?: DaemonStateGuard;
+  check: CandidateCheck<T>;
+}): Promise<T | null> {
+  const maxDepth = input.maxDepth ?? 2;
+  const currentDepth = input.currentDepth ?? 0;
   const ignoredDirsSet = new Set(IGNORED_DIRS);
   const priorityDirsSet = new Set(PRIORITY_DIRS);
 
@@ -375,7 +553,11 @@ async function findDirRecursively(
   }
 
   // Check root for icons
-  const found = await findIconInDir(dir, ICON_PATTERNS);
+  const found = await findIconInDir({
+    dir: input.dir,
+    patterns: ICON_PATTERNS,
+    check: input.check,
+  });
   if (found) {
     return found;
   }
@@ -387,48 +569,68 @@ async function findDirRecursively(
 
   let entries: string[];
   try {
-    entries = await readdir(dir);
+    entries = await readdir(input.dir);
   } catch {
     return null;
   }
 
   const candidatePaths = entries
     .filter((entry) => !ignoredDirsSet.has(entry) && !priorityDirsSet.has(entry))
-    .map((entry) => join(dir, entry));
+    .map((entry) => join(input.dir, entry));
   const isDirResults = await Promise.all(
-    candidatePaths.map((fullPath) => isExistingDirectory(fullPath)),
+    candidatePaths.map((fullPath) => isExistingDirectory(fullPath, input.daemonState)),
   );
   const recursionResults = await Promise.all(
     candidatePaths.map((fullPath, index) =>
       isDirResults[index]
-        ? findDirRecursively(fullPath, maxDepth, currentDepth + 1)
+        ? findDirRecursively({
+            dir: fullPath,
+            maxDepth,
+            currentDepth: currentDepth + 1,
+            daemonState: input.daemonState,
+            check: input.check,
+          })
         : Promise.resolve(null),
     ),
   );
-  return recursionResults.find((result): result is string => result !== null) ?? null;
+  return recursionResults.find((result): result is Awaited<T> => result !== null) ?? null;
 }
 
 /**
  * Find and read a project icon/favicon, returning it as base64.
- * Only returns square icons smaller than MAX_ICON_SIZE (32KB).
+ * Only returns square icons smaller than MAX_ICON_SIZE (32KB). A candidate that
+ * fails these checks is skipped and the search moves on to the next one.
  *
  * @param projectDir - The root directory of the project to search
+ * @param options - Optional search configuration including daemon-state guarding
  * @returns The icon data with mime type, or null if not found
  */
-export async function getProjectIcon(projectDir: string): Promise<ProjectIcon | null> {
-  const iconPath = await findProjectIcon(projectDir);
-  if (!iconPath) {
-    return null;
-  }
+export async function getProjectIcon(
+  projectDir: string,
+  options?: ProjectIconSearchOptions,
+): Promise<ProjectIcon | null> {
+  const daemonState = options?.daemonState;
+  return searchProjectIcon({
+    projectDir,
+    maxDepth: 3,
+    daemonState,
+    check: async (iconPath) =>
+      (await isExistingFile(iconPath, daemonState)) ? loadIcon(iconPath) : null,
+  });
+}
 
+async function loadIcon(iconPath: string): Promise<ProjectIcon | null> {
   try {
     const stats = await stat(iconPath);
     if (stats.size > MAX_ICON_SIZE) {
       return null;
     }
 
-    const buffer = await readFile(iconPath);
-    const mimeType = getMimeType(iconPath);
+    const fileBuffer = await readFile(iconPath);
+    const { buffer, mimeType } = unwrapIcoPngFrame(
+      fileBuffer,
+      sniffMimeType(fileBuffer) ?? getMimeType(iconPath),
+    );
 
     // Only return square images
     if (!isSquareImage(buffer, mimeType)) {

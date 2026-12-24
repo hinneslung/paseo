@@ -44,9 +44,10 @@ async function ensureDirectory(fileSystem: AttachmentFileSystem, uri: string): P
   await fileSystem.makeDirectory(uri, { intermediates: true });
 }
 
-async function dataUrlToBytes(dataUrl: string): Promise<Uint8Array> {
-  const response = await fetch(dataUrl);
-  return new Uint8Array(await response.arrayBuffer());
+function dataUrlToBytes(dataUrl: string): Uint8Array {
+  // React Native's fetch cannot read data URLs. Decode the embedded bytes locally.
+  const { base64 } = parseDataUrl(dataUrl);
+  return Uint8Array.from(atob(base64), (character) => character.charCodeAt(0));
 }
 
 async function blobToBytes(blob: Blob): Promise<Uint8Array> {
@@ -70,7 +71,7 @@ async function writeFromSource(input: {
 
   let bytes: Uint8Array;
   if (input.source.kind === "data_url") {
-    bytes = await dataUrlToBytes(input.source.dataUrl);
+    bytes = dataUrlToBytes(input.source.dataUrl);
   } else if (input.source.kind === "blob") {
     bytes = await blobToBytes(input.source.blob);
   } else {
@@ -141,15 +142,31 @@ export function createLocalFileAttachmentStore(params: {
 
     async save(input): Promise<AttachmentMetadata> {
       const target = await resolveTarget(input);
-      await writeFromSource({
-        fileSystem,
-        source: input.source,
-        targetUri: target.targetUri,
-        mimeType: target.mimeType,
-      });
-
-      const info = await fileSystem.getInfo(target.targetUri);
-      const byteSize = info.exists ? info.size : null;
+      let byteSize: number | null = null;
+      if (
+        input.id !== undefined &&
+        input.source.kind === "bytes" &&
+        input.source.bytes.byteLength > 0
+      ) {
+        const existing = await fileSystem.getInfo(target.targetUri);
+        if (
+          existing.exists &&
+          !existing.isDirectory &&
+          existing.size === input.source.bytes.byteLength
+        ) {
+          byteSize = existing.size;
+        }
+      }
+      if (byteSize === null) {
+        await writeFromSource({
+          fileSystem,
+          source: input.source,
+          targetUri: target.targetUri,
+          mimeType: target.mimeType,
+        });
+        const info = await fileSystem.getInfo(target.targetUri);
+        byteSize = info.exists ? info.size : null;
+      }
       return {
         id: target.id,
         mimeType: target.mimeType,
@@ -161,8 +178,37 @@ export function createLocalFileAttachmentStore(params: {
       };
     },
 
+    async find(input): Promise<AttachmentMetadata | null> {
+      if (!baseDirectory) {
+        return null;
+      }
+      const mimeType = normalizeMimeType(input.mimeType);
+      const fileName = input.fileName ?? null;
+      const extension = extensionForAttachment({ fileName, mimeType });
+      const targetUri = input.storageKey
+        ? pathToFileUri(input.storageKey)
+        : `${baseDirectory}${input.id}${extension}`;
+      const info = await fileSystem.getInfo(targetUri);
+      if (!info.exists || info.isDirectory) {
+        return null;
+      }
+      return {
+        id: input.id,
+        mimeType,
+        storageType: params.storageType,
+        storageKey: fileUriToPath(targetUri),
+        fileName,
+        byteSize: info.size,
+        createdAt: Date.now(),
+      };
+    },
+
     async encodeBase64({ attachment }): Promise<string> {
       return await fileSystem.readAsBase64(attachmentUri(attachment));
+    },
+
+    async readBytes({ attachment }): Promise<Uint8Array> {
+      return await fileSystem.readBytes(attachmentUri(attachment));
     },
 
     async resolvePreviewUrl({ attachment }): Promise<string> {

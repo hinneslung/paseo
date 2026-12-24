@@ -1,8 +1,20 @@
-import type { AgentProvider, ToolCallDetail } from "@getpaseo/protocol/agent-types";
+import type { AgentMessage } from "@getpaseo/protocol/agent-message";
+import type {
+  AgentMetric,
+  AgentProvider,
+  AgentTimelineItem,
+  JsonValue,
+  ProviderSwitchContextSummary,
+  ToolCallDetail,
+  UploadedImage,
+  McpToolIdentity,
+} from "@getpaseo/protocol/agent-types";
+import { timelineItemIdentity } from "@getpaseo/protocol/timeline-identity";
 import type { AgentAttachment, AgentStreamEventPayload } from "@getpaseo/protocol/messages";
 import type { AttachmentMetadata } from "@/attachments/types";
+import type { OverviewSummary } from "@/tool-calls/detail-level/overview/model";
+import { stampCompletedTurnMetrics } from "@/timeline/turn-metrics";
 import { extractTaskEntriesFromToolCall } from "../utils/tool-call-parsers";
-import { splitMarkdownBlocks } from "@/utils/split-markdown-blocks";
 
 /**
  * Simple hash function for deterministic ID generation
@@ -43,45 +55,870 @@ function createUniqueTimelineId(
   return `${base}_${suffixSeed.toString(36)}`;
 }
 
-export type StreamItem =
+function createAssistantItemId(
+  state: StreamItem[],
+  messageId: string | undefined,
+  text: string,
+  timestamp: Date,
+  reservedItemIds?: ReadonlySet<string>,
+): string {
+  if (!messageId) {
+    return createUniqueTimelineId(state, "assistant", text, timestamp);
+  }
+
+  const isOccupied = (id: string) =>
+    reservedItemIds?.has(id) === true || state.some((item) => item.id === id);
+  if (!isOccupied(messageId)) {
+    return messageId;
+  }
+
+  const segmentId = `${messageId}:segment:${timestamp.getTime().toString(36)}`;
+  if (!isOccupied(segmentId)) {
+    return segmentId;
+  }
+
+  let suffix = 1;
+  while (isOccupied(`${segmentId}:${suffix.toString(36)}`)) {
+    suffix += 1;
+  }
+  return `${segmentId}:${suffix.toString(36)}`;
+}
+
+export type StreamItem = { turnMetrics?: AgentMetric[] } & (
   | UserMessageItem
   | AssistantMessageItem
   | ThoughtItem
   | ToolCallItem
   | TodoListItem
-  | ActivityLogItem
-  | CompactionItem;
+  | NotificationItem
+  | CompactionItem
+  | ProviderSwitchItem
+  | PluginTimelineStreamItem
+  | TurnSummaryItem
+);
 
-export type UserMessageImageAttachment = AttachmentMetadata;
+export interface ProviderSwitchItem {
+  kind: "provider_switch";
+  id: string;
+  /** Present only while optimistically shown for an in-flight provider switch submission. */
+  pendingClientMessageId?: string;
+  timelineCursor?: TimelinePosition;
+  turnId?: string;
+  timestamp: Date;
+  fromProvider: AgentProvider;
+  toProvider: AgentProvider;
+  fromModel?: string | null;
+  toModel?: string | null;
+  fromSessionId?: string | null;
+  toSessionId?: string | null;
+  context?: ProviderSwitchContextSummary;
+}
+
+export function createPendingProviderSwitchItem(params: {
+  clientMessageId: string;
+  fromProvider: AgentProvider;
+  toProvider: AgentProvider;
+  fromModel?: string | null;
+  toModel?: string | null;
+  timestamp: Date;
+}): ProviderSwitchItem {
+  return {
+    kind: "provider_switch",
+    id: `provider_switch:pending:${params.clientMessageId}`,
+    pendingClientMessageId: params.clientMessageId,
+    timestamp: params.timestamp,
+    fromProvider: params.fromProvider,
+    toProvider: params.toProvider,
+    ...(params.fromModel !== undefined ? { fromModel: params.fromModel } : {}),
+    ...(params.toModel !== undefined ? { toModel: params.toModel } : {}),
+  };
+}
+
+export interface DaemonUploadedImageAttachment extends UploadedImage {
+  storageType: "daemon-upload";
+}
+
+export type UserMessageImageAttachment = AttachmentMetadata | DaemonUploadedImageAttachment;
+
+export function toDaemonUploadedImageAttachments(
+  images: readonly UploadedImage[] | undefined,
+): DaemonUploadedImageAttachment[] | undefined {
+  if (!images || images.length === 0) {
+    return undefined;
+  }
+  return images.map((image) => ({
+    ...image,
+    storageType: "daemon-upload" as const,
+  }));
+}
 
 export interface UserMessageItem {
+  /** Attribution added by presentation for received agent messages. */
+  sender?: AgentMessage["sender"];
   kind: "user_message";
   id: string;
-  text: string;
-  timestamp: Date;
-  optimistic?: true;
-  images?: UserMessageImageAttachment[];
-  attachments?: AgentAttachment[];
-}
-
-export interface OptimisticUserMessageInput {
-  id: string;
+  clientMessageId?: string;
+  messageId?: string;
+  turnId?: string;
+  timelineCursor?: TimelinePosition;
   text: string;
   timestamp: Date;
   images?: UserMessageImageAttachment[];
   attachments?: AgentAttachment[];
 }
 
-export type OptimisticUserMessagePlacement = "tail" | "active-head";
+export interface UserMessageInput {
+  id?: string;
+  clientMessageId?: string;
+  messageId?: string;
+  turnId?: string;
+  timelineCursor?: TimelinePosition;
+  text: string;
+  timestamp: Date;
+  images?: UserMessageImageAttachment[];
+  attachments?: AgentAttachment[];
+}
+
+export function createUserMessage(input: UserMessageInput): UserMessageItem {
+  const id = input.id ?? input.clientMessageId ?? input.messageId;
+  if (!id) {
+    throw new Error("User message identity is required");
+  }
+  return {
+    kind: "user_message",
+    id,
+    ...(input.clientMessageId ? { clientMessageId: input.clientMessageId } : {}),
+    ...(input.messageId ? { messageId: input.messageId } : {}),
+    ...(input.turnId ? { turnId: input.turnId } : {}),
+    ...(input.timelineCursor ? { timelineCursor: input.timelineCursor } : {}),
+    text: input.text,
+    timestamp: input.timestamp,
+    ...(input.images && input.images.length > 0 ? { images: input.images } : {}),
+    ...(input.attachments && input.attachments.length > 0
+      ? { attachments: input.attachments }
+      : {}),
+  };
+}
+
+export function isUnreconciledLocalUserMessage(message: UserMessageItem): boolean {
+  return (
+    message.clientMessageId !== undefined &&
+    message.messageId === undefined &&
+    message.timelineCursor === undefined
+  );
+}
+
+export function appendSubmittedUserMessage(input: {
+  tail: StreamItem[];
+  head: StreamItem[];
+  message: UserMessageItem;
+  providerSwitch?: ProviderSwitchItem;
+}): { tail: StreamItem[]; head: StreamItem[] } {
+  const clientMessageId = input.message.clientMessageId;
+  if (!clientMessageId) {
+    throw new Error("Submitted user message requires client identity");
+  }
+  const alreadyExists = [...input.tail, ...input.head].some(
+    (item) => item.kind === "user_message" && item.clientMessageId === clientMessageId,
+  );
+  if (alreadyExists) {
+    throw new Error(`Submitted user message already exists: ${clientMessageId}`);
+  }
+  const appended: StreamItem[] = input.providerSwitch
+    ? [input.providerSwitch, input.message]
+    : [input.message];
+  return input.head.length > 0
+    ? { tail: input.tail, head: [...input.head, ...appended] }
+    : { tail: [...input.tail, ...appended], head: input.head };
+}
+
+export function removeSubmittedUserMessage(input: {
+  tail: StreamItem[];
+  head: StreamItem[];
+  clientMessageId: string;
+}): { tail: StreamItem[]; head: StreamItem[] } {
+  const remove = (items: StreamItem[]) => {
+    const next = items.filter((item) => {
+      if (
+        item.kind === "provider_switch" &&
+        item.pendingClientMessageId === input.clientMessageId &&
+        item.timelineCursor === undefined
+      ) {
+        return false;
+      }
+      return (
+        item.kind !== "user_message" ||
+        item.clientMessageId !== input.clientMessageId ||
+        !isUnreconciledLocalUserMessage(item)
+      );
+    });
+    return next.length === items.length ? items : next;
+  };
+  return { tail: remove(input.tail), head: remove(input.head) };
+}
+
+// COMPAT(userMessageClientId): added in v0.2.0, remove after 2027-01-20 once the
+// supported daemon floor emits clientMessageId on submitted user messages. Until then a
+// locally submitted row (clientMessageId, no messageId) and its canonical twin from an
+// old daemon (messageId, no clientMessageId) share no identifier, so canonical ingestion
+// may match an explicit local candidate by the id supplied over the wire or by text.
+function matchesLegacyCanonicalUserMessage(
+  submitted: UserMessageItem,
+  canonical: UserMessageItem,
+): boolean {
+  if (submitted.clientMessageId === undefined || submitted.messageId !== undefined) return false;
+  if (canonical.messageId === undefined) return false;
+  return canonical.messageId === submitted.clientMessageId || canonical.text === submitted.text;
+}
+
+type UserMessageMatchPolicy = "canonical-incoming" | "handoff";
+
+function matchesUserMessage(
+  existing: UserMessageItem,
+  incoming: UserMessageItem,
+  policy: UserMessageMatchPolicy,
+): boolean {
+  if (existing.clientMessageId && incoming.clientMessageId) {
+    return existing.clientMessageId === incoming.clientMessageId;
+  }
+  if (existing.messageId && incoming.messageId) {
+    return existing.messageId === incoming.messageId;
+  }
+  if (matchesLegacyCanonicalUserMessage(existing, incoming)) return true;
+  return policy === "handoff" && matchesLegacyCanonicalUserMessage(incoming, existing);
+}
+
+export function upsertUserMessage(
+  items: StreamItem[],
+  incoming: UserMessageItem,
+  insertAt = items.length,
+): StreamItem[] {
+  return produceUserMessage(items, incoming, insertAt, "existing").items;
+}
+
+type UserMessagePresentationPolicy = "existing" | "incoming";
+
+interface UserMessageProductionResult {
+  items: StreamItem[];
+  index: number;
+  message: UserMessageItem;
+  matched: boolean;
+}
+
+function areUserMessagesEqual(existing: UserMessageItem, merged: UserMessageItem): boolean {
+  return (
+    existing.id === merged.id &&
+    existing.clientMessageId === merged.clientMessageId &&
+    existing.messageId === merged.messageId &&
+    existing.turnId === merged.turnId &&
+    existing.timelineCursor === merged.timelineCursor &&
+    existing.text === merged.text &&
+    existing.timestamp === merged.timestamp &&
+    existing.images === merged.images &&
+    existing.attachments === merged.attachments
+  );
+}
+
+function produceUserMessage(
+  items: StreamItem[],
+  incoming: UserMessageItem,
+  insertAt: number | null,
+  presentationPolicy: UserMessagePresentationPolicy,
+  matchPolicy: UserMessageMatchPolicy = "canonical-incoming",
+): UserMessageProductionResult {
+  const index = items.findIndex(
+    (item) => item.kind === "user_message" && matchesUserMessage(item, incoming, matchPolicy),
+  );
+  if (index < 0) {
+    if (insertAt === null) {
+      return { items, index: -1, message: incoming, matched: false };
+    }
+    return {
+      items: [...items.slice(0, insertAt), incoming, ...items.slice(insertAt)],
+      index: insertAt,
+      message: incoming,
+      matched: false,
+    };
+  }
+
+  const existing = items[index];
+  if (!existing || existing.kind !== "user_message") {
+    throw new Error("User message upsert matched a non-user row");
+  }
+  const presentation = presentationPolicy === "incoming" ? incoming : existing;
+  const fallback = presentationPolicy === "incoming" ? existing : incoming;
+  const merged = createUserMessage({
+    ...presentation,
+    images: presentation.images ?? fallback.images,
+    clientMessageId: incoming.clientMessageId ?? existing.clientMessageId,
+    messageId: incoming.messageId ?? existing.messageId,
+    turnId: incoming.turnId ?? existing.turnId,
+    ...advanceTimelinePosition(existing.timelineCursor, incoming.timelineCursor),
+  });
+  if (areUserMessagesEqual(existing, merged)) {
+    return { items, index, message: existing, matched: true };
+  }
+  const next = [...items];
+  next[index] = merged;
+  return { items: next, index, message: merged, matched: true };
+}
+
+export interface UserMessageStreamUpsertInput {
+  tail: StreamItem[];
+  head: StreamItem[];
+  message: UserMessageItem;
+  insert: "tail" | "head" | "prepend-tail" | "none";
+  presentation: UserMessagePresentationPolicy;
+  matchPolicy?: UserMessageMatchPolicy;
+}
+
+export interface UserMessageStreamUpsertResult extends ApplyStreamEventResult {
+  location: {
+    lane: "tail" | "head";
+    index: number;
+    message: UserMessageItem;
+    matched: boolean;
+  } | null;
+}
+
+export function upsertUserMessageAcrossStream(
+  input: UserMessageStreamUpsertInput,
+): UserMessageStreamUpsertResult {
+  const tailResult = produceUserMessage(
+    input.tail,
+    input.message,
+    null,
+    input.presentation,
+    input.matchPolicy,
+  );
+  if (tailResult.matched) {
+    return {
+      tail: tailResult.items,
+      head: input.head,
+      changedTail: tailResult.items !== input.tail,
+      changedHead: false,
+      location: {
+        lane: "tail",
+        index: tailResult.index,
+        message: tailResult.message,
+        matched: true,
+      },
+    };
+  }
+  const headResult = produceUserMessage(
+    input.head,
+    input.message,
+    null,
+    input.presentation,
+    input.matchPolicy,
+  );
+  if (headResult.matched) {
+    return {
+      tail: input.tail,
+      head: headResult.items,
+      changedTail: false,
+      changedHead: headResult.items !== input.head,
+      location: {
+        lane: "head",
+        index: headResult.index,
+        message: headResult.message,
+        matched: true,
+      },
+    };
+  }
+  if (input.insert === "none") {
+    return {
+      tail: input.tail,
+      head: input.head,
+      changedTail: false,
+      changedHead: false,
+      location: null,
+    };
+  }
+  if (input.insert === "head") {
+    const inserted = produceUserMessage(
+      input.head,
+      input.message,
+      input.head.length,
+      input.presentation,
+      input.matchPolicy,
+    );
+    return {
+      tail: input.tail,
+      head: inserted.items,
+      changedTail: false,
+      changedHead: true,
+      location: {
+        lane: "head",
+        index: inserted.index,
+        message: inserted.message,
+        matched: false,
+      },
+    };
+  }
+  const inserted = produceUserMessage(
+    input.tail,
+    input.message,
+    input.insert === "prepend-tail" ? 0 : input.tail.length,
+    input.presentation,
+    input.matchPolicy,
+  );
+  return {
+    tail: inserted.items,
+    head: input.head,
+    changedTail: true,
+    changedHead: false,
+    location: {
+      lane: "tail",
+      index: inserted.index,
+      message: inserted.message,
+      matched: false,
+    },
+  };
+}
+
+function isCanonicalRow(item: StreamItem): boolean {
+  return item.kind !== "user_message" || !isUnreconciledLocalUserMessage(item);
+}
+
+function isOvertakenByLaterCanonicalWork(items: readonly StreamItem[], index: number): boolean {
+  if (index >= items.length - 1) return false;
+  const previous = index > 0 ? items[index - 1] : undefined;
+  for (let i = index + 1; i < items.length; i += 1) {
+    const after = items[i];
+    if (!isCanonicalRow(after)) continue;
+    if (!previous) return true;
+    if (after.kind === "user_message") return true;
+    if (previous.turnId && after.turnId && after.turnId !== previous.turnId) return true;
+  }
+  return false;
+}
+
+function reconcileLiveUserMessage(
+  tail: StreamItem[],
+  message: UserMessageItem,
+  insertWhenUnmatched: boolean,
+): Pick<UserMessageProductionResult, "items" | "message" | "matched"> {
+  const produced = produceUserMessage(
+    tail,
+    message,
+    insertWhenUnmatched ? tail.length : null,
+    "existing",
+  );
+  if (!produced.matched || !isOvertakenByLaterCanonicalWork(produced.items, produced.index)) {
+    return produced;
+  }
+  const preceding = [
+    ...produced.items.slice(0, produced.index),
+    ...produced.items.slice(produced.index + 1),
+  ];
+  return {
+    items: [...preceding, produced.message],
+    message: produced.message,
+    matched: true,
+  };
+}
+
+function placeCanonicalUserMessageAtTail(
+  tail: StreamItem[],
+  message: UserMessageItem,
+  insertWhenUnmatched: boolean,
+): Pick<UserMessageProductionResult, "items" | "message" | "matched"> {
+  const produced = produceUserMessage(tail, message, null, "existing");
+  if (!produced.matched && !insertWhenUnmatched) {
+    return produced;
+  }
+  const preceding = produced.matched
+    ? [...produced.items.slice(0, produced.index), ...produced.items.slice(produced.index + 1)]
+    : produced.items;
+  return {
+    items: [...preceding, produced.message],
+    message: produced.message,
+    matched: produced.matched,
+  };
+}
+
+export interface CanonicalStreamReplacementInput {
+  canonical: StreamItem[];
+  previousTail: StreamItem[];
+  previousHead: StreamItem[];
+  sendingClientMessageIds: readonly string[];
+  preserveContinuity: boolean;
+  canonicalCoverage: { epoch: string; endSeq: number | null };
+}
+
+export interface CanonicalStreamReplacementResult {
+  tail: StreamItem[];
+  head: StreamItem[];
+  acknowledgedClientMessageIds: string[];
+}
+
+function isAfterCanonicalCoverage(
+  position: TimelinePosition,
+  coverage: CanonicalStreamReplacementInput["canonicalCoverage"],
+): boolean {
+  return (
+    position.epoch === coverage.epoch &&
+    (coverage.endSeq === null || position.seq > coverage.endSeq)
+  );
+}
+
+function removeUserMessageAt(items: UserMessageItem[], index: number): UserMessageItem[] {
+  return [...items.slice(0, index), ...items.slice(index + 1)];
+}
+
+// Older starts can stay unmatched in history after an interrupted attempt.
+function newestLoadingCompactionIndex(items: StreamItem[]): number {
+  return items.findLastIndex((item) => item.kind === "compaction" && item.status === "loading");
+}
+
+function mergeRetainedLifecycleItem(tail: StreamItem[], retained: StreamItem): StreamItem[] | null {
+  if (retained.kind === "plugin") {
+    return replaceTimelineIdentityItem(tail, retained);
+  }
+  if (!retained.timelineCursor) {
+    return null;
+  }
+  if (isAgentToolCallItem(retained)) {
+    const identity = agentToolCallIdentity({
+      callId: retained.payload.data.callId,
+      turnId: retained.turnId,
+    });
+    const tailIndex = findExistingTimelineIdentityIndex(tail, identity);
+    const existing = tail[tailIndex];
+    if (tailIndex < 0 || !existing || !isAgentToolCallItem(existing)) {
+      return null;
+    }
+    const next = [...tail];
+    next[tailIndex] = mergeAgentToolCallItem(
+      existing,
+      retained.payload.data,
+      retained.timestamp,
+      retained.timelineCursor,
+    );
+    return next;
+  }
+  if (retained.kind === "todo_list") {
+    const tailIndex = tail.length - 1;
+    const existing = tail[tailIndex];
+    if (!existing || existing.kind !== "todo_list" || existing.provider !== retained.provider) {
+      return null;
+    }
+    const next = [...tail];
+    next[tailIndex] = {
+      ...existing,
+      ...advanceTimelinePosition(existing.timelineCursor, retained.timelineCursor),
+      timestamp: retained.timestamp,
+      items: retained.items,
+    };
+    return next;
+  }
+  if (retained.kind === "compaction" && retained.status === "completed") {
+    const tailIndex = newestLoadingCompactionIndex(tail);
+    const existing = tail[tailIndex];
+    if (tailIndex < 0 || !existing || existing.kind !== "compaction") {
+      return null;
+    }
+    const next = [...tail];
+    next[tailIndex] = {
+      ...existing,
+      ...advanceTimelinePosition(existing.timelineCursor, retained.timelineCursor),
+      status: "completed",
+      trigger: retained.trigger ?? existing.trigger,
+      preTokens: retained.preTokens ?? existing.preTokens,
+    };
+    return next;
+  }
+  return null;
+}
+
+function replaceTimelineIdentityItem(
+  items: StreamItem[],
+  retained: PluginTimelineStreamItem,
+): StreamItem[] | null {
+  const identity = streamTimelineItemIdentity(retained);
+  if (identity === null) return null;
+  const index = findExistingTimelineIdentityIndex(items, identity);
+  const existing = items[index];
+  if (index < 0 || !existing || existing.kind !== "plugin") return null;
+  const next = [...items];
+  next[index] = {
+    ...retained,
+    ...advanceTimelinePosition(existing.timelineCursor, retained.timelineCursor),
+  };
+  return next;
+}
+
+function reconcileReplacementHeadAgainstTail(
+  tail: StreamItem[],
+  retainedHead: StreamItem[],
+): { tail: StreamItem[]; head: StreamItem[] } {
+  let reconciledTail = tail;
+  const reconciledHeadIndexes = new Set<number>();
+  for (const [headIndex, item] of retainedHead.entries()) {
+    const nextTail = mergeRetainedLifecycleItem(reconciledTail, item);
+    if (!nextTail) {
+      continue;
+    }
+    reconciledTail = nextTail;
+    reconciledHeadIndexes.add(headIndex);
+  }
+
+  const tailIds = new Set(reconciledTail.map((item) => item.id));
+  return {
+    tail: reconciledTail,
+    head: retainedHead.filter(
+      (item, index) =>
+        !reconciledHeadIndexes.has(index) &&
+        (item.kind === "assistant_message" || !tailIds.has(item.id)),
+    ),
+  };
+}
+
+function preserveReplacementHead(
+  tail: StreamItem[],
+  currentHead: StreamItem[],
+  preserveContinuity: boolean,
+  sendingClientMessageIds: ReadonlySet<string>,
+  canonicalCoverage: CanonicalStreamReplacementInput["canonicalCoverage"],
+): CanonicalStreamReplacementResult {
+  const canonicalTailAssistant = tail.at(-1);
+  const retainedHead = preserveContinuity
+    ? currentHead.filter(
+        (item) =>
+          !item.timelineCursor ||
+          isAfterCanonicalCoverage(item.timelineCursor, canonicalCoverage) ||
+          (item.kind === "assistant_message" &&
+            canonicalTailAssistant?.kind === "assistant_message" &&
+            item.text.startsWith(canonicalTailAssistant.text)),
+      )
+    : currentHead.filter(
+        (item) =>
+          item.kind === "user_message" &&
+          item.clientMessageId !== undefined &&
+          sendingClientMessageIds.has(item.clientMessageId),
+      );
+  const { tail: reconciledTail, head: unreconciledHead } = reconcileReplacementHeadAgainstTail(
+    tail,
+    retainedHead,
+  );
+  const liveAssistantIndex = unreconciledHead[0]?.kind === "assistant_message" ? 0 : -1;
+  if (liveAssistantIndex < 0) {
+    return { tail: reconciledTail, head: unreconciledHead, acknowledgedClientMessageIds: [] };
+  }
+
+  const liveAssistant = unreconciledHead[liveAssistantIndex];
+  const tailAssistant = reconciledTail.at(-1);
+  if (
+    liveAssistant.kind !== "assistant_message" ||
+    !tailAssistant ||
+    tailAssistant.kind !== "assistant_message"
+  ) {
+    return { tail: reconciledTail, head: unreconciledHead, acknowledgedClientMessageIds: [] };
+  }
+
+  const hasNewerCursor =
+    liveAssistant.timelineCursor !== undefined &&
+    tailAssistant.timelineCursor !== undefined &&
+    liveAssistant.timelineCursor.epoch === tailAssistant.timelineCursor.epoch &&
+    liveAssistant.timelineCursor.seq > tailAssistant.timelineCursor.seq;
+  const hasMatchingProviderMessageId =
+    liveAssistant.messageId !== undefined && liveAssistant.messageId === tailAssistant.messageId;
+  const hasIdlessTextContinuation =
+    liveAssistant.messageId === undefined &&
+    tailAssistant.messageId === undefined &&
+    liveAssistant.text.startsWith(tailAssistant.text);
+  const isNewerContinuation =
+    hasNewerCursor && (hasMatchingProviderMessageId || hasIdlessTextContinuation);
+  if (isNewerContinuation) {
+    const text = liveAssistant.text.startsWith(tailAssistant.text)
+      ? liveAssistant.text
+      : `${tailAssistant.text}${liveAssistant.text}`;
+    const head = [
+      ...unreconciledHead.slice(0, liveAssistantIndex),
+      {
+        ...liveAssistant,
+        text,
+        ...advanceTimelinePosition(tailAssistant.timelineCursor, liveAssistant.timelineCursor),
+      },
+      ...unreconciledHead.slice(liveAssistantIndex + 1),
+    ];
+    return {
+      tail: reconciledTail.slice(0, -1),
+      head,
+      acknowledgedClientMessageIds: [],
+    };
+  }
+  if (!liveAssistant.text.startsWith(tailAssistant.text)) {
+    return { tail: reconciledTail, head: unreconciledHead, acknowledgedClientMessageIds: [] };
+  }
+
+  const head = [
+    ...unreconciledHead.slice(0, liveAssistantIndex),
+    {
+      ...liveAssistant,
+      text: tailAssistant.text,
+      ...(liveAssistant.timelineCursor
+        ? advanceTimelinePosition(tailAssistant.timelineCursor, liveAssistant.timelineCursor)
+        : {}),
+    },
+    ...unreconciledHead.slice(liveAssistantIndex + 1),
+  ];
+  return {
+    tail: reconciledTail.slice(0, -1),
+    head,
+    acknowledgedClientMessageIds: [],
+  };
+}
+
+function collectPendingProviderSwitches(
+  tail: readonly StreamItem[],
+  head: readonly StreamItem[],
+): Map<string, ProviderSwitchItem> {
+  const byClientId = new Map<string, ProviderSwitchItem>();
+  for (const item of [...tail, ...head]) {
+    if (
+      item.kind === "provider_switch" &&
+      item.pendingClientMessageId !== undefined &&
+      item.timelineCursor === undefined
+    ) {
+      byClientId.set(item.pendingClientMessageId, item);
+    }
+  }
+  return byClientId;
+}
+
+function appendPendingProviderSwitchIfUncommitted(
+  nextTail: StreamItem[],
+  local: UserMessageItem,
+  pendingSwitchesByClientId: ReadonlyMap<string, ProviderSwitchItem>,
+): void {
+  const pendingSwitch = local.clientMessageId
+    ? pendingSwitchesByClientId.get(local.clientMessageId)
+    : undefined;
+  if (!pendingSwitch) return;
+  const lastCanonical = nextTail.at(-1);
+  const alreadyCommittedAtTail =
+    lastCanonical?.kind === "provider_switch" &&
+    lastCanonical.fromProvider === pendingSwitch.fromProvider &&
+    lastCanonical.toProvider === pendingSwitch.toProvider;
+  if (!alreadyCommittedAtTail) {
+    nextTail.push(pendingSwitch);
+  }
+}
+
+export function replaceWithCanonicalStream(
+  input: CanonicalStreamReplacementInput,
+): CanonicalStreamReplacementResult {
+  const sendingClientMessageIds = new Set(input.sendingClientMessageIds);
+  const pendingSwitchesByClientId = collectPendingProviderSwitches(
+    input.previousTail,
+    input.previousHead,
+  );
+  let unmatchedTailMessages = input.previousTail.filter(
+    (item): item is UserMessageItem =>
+      item.kind === "user_message" && item.clientMessageId !== undefined,
+  );
+  let nextHead = input.previousHead;
+  const nextTail: StreamItem[] = [];
+  const acknowledgedClientMessageIds = new Set<string>();
+
+  for (const item of input.canonical) {
+    if (item.kind !== "user_message") {
+      nextTail.push(item);
+      continue;
+    }
+
+    const tailResult = produceUserMessage(unmatchedTailMessages, item, null, "existing");
+    if (tailResult.matched) {
+      unmatchedTailMessages = removeUserMessageAt(unmatchedTailMessages, tailResult.index);
+      nextTail.push(tailResult.message);
+      if (tailResult.message.clientMessageId) {
+        acknowledgedClientMessageIds.add(tailResult.message.clientMessageId);
+      }
+      continue;
+    }
+
+    const headResult = produceUserMessage(nextHead, item, null, "existing");
+    if (headResult.matched) {
+      nextHead = [
+        ...headResult.items.slice(0, headResult.index),
+        ...headResult.items.slice(headResult.index + 1),
+      ];
+      nextTail.push(headResult.message);
+      if (headResult.message.clientMessageId) {
+        acknowledgedClientMessageIds.add(headResult.message.clientMessageId);
+      }
+      continue;
+    }
+
+    nextTail.push(item);
+  }
+
+  const retainedTailMessages: UserMessageItem[] = [];
+  for (const local of unmatchedTailMessages) {
+    const preserveLocal = input.preserveContinuity
+      ? isUnreconciledLocalUserMessage(local)
+      : local.clientMessageId !== undefined && sendingClientMessageIds.has(local.clientMessageId);
+    if (preserveLocal) {
+      appendPendingProviderSwitchIfUncommitted(nextTail, local, pendingSwitchesByClientId);
+      nextTail.push(local);
+    } else if (
+      input.preserveContinuity &&
+      local.timelineCursor &&
+      isAfterCanonicalCoverage(local.timelineCursor, input.canonicalCoverage)
+    ) {
+      retainedTailMessages.push(local);
+    }
+  }
+  nextHead = [...retainedTailMessages, ...nextHead];
+
+  const replacement = preserveReplacementHead(
+    nextTail,
+    nextHead,
+    input.preserveContinuity,
+    sendingClientMessageIds,
+    input.canonicalCoverage,
+  );
+  return {
+    ...replacement,
+    acknowledgedClientMessageIds: [...acknowledgedClientMessageIds],
+  };
+}
 
 export interface AssistantMessageItem {
   kind: "assistant_message";
   id: string;
   messageId?: string;
+  turnId?: string;
+  timelineCursor?: TimelinePosition;
   text: string;
   timestamp: Date;
-  blockGroupId?: string;
-  blockIndex?: number;
+}
+
+export interface TimelinePosition {
+  epoch: string;
+  /** The latest seq that changed this row. */
+  seq: number;
+  /** The seq the row started at. Updates never move it; rewinds retire rows by it. */
+  anchorSeq: number;
+}
+
+/**
+ * The position of a row after an update: it moves to the update's seq and stays anchored where it
+ * started. Without an incoming position the row keeps the one it has.
+ */
+export function advanceTimelinePosition(
+  existing: TimelinePosition | undefined,
+  incoming: TimelinePosition | undefined,
+): { timelineCursor?: TimelinePosition } {
+  if (!incoming) return existing ? { timelineCursor: existing } : {};
+  if (!existing || existing.epoch !== incoming.epoch) return { timelineCursor: incoming };
+  const anchorSeq = Math.min(existing.anchorSeq, incoming.anchorSeq);
+  if (existing.seq === incoming.seq && existing.anchorSeq === anchorSeq) {
+    return { timelineCursor: existing };
+  }
+  return { timelineCursor: { ...incoming, anchorSeq } };
 }
 
 export type ThoughtStatus = "loading" | "ready";
@@ -89,6 +926,8 @@ export type ThoughtStatus = "loading" | "ready";
 export interface ThoughtItem {
   kind: "thought";
   id: string;
+  timelineCursor?: TimelinePosition;
+  turnId?: string;
   text: string;
   timestamp: Date;
   status: ThoughtStatus;
@@ -107,9 +946,11 @@ interface OrchestratorToolCallData {
 }
 
 export interface AgentToolCallData {
+  agentMessage?: AgentMessage;
   provider: AgentProvider;
   callId: string;
   name: string;
+  mcp?: McpToolIdentity;
   status: AgentToolCallStatus;
   error: unknown;
   detail: ToolCallDetail;
@@ -123,6 +964,8 @@ export type ToolCallPayload =
 export interface ToolCallItem {
   kind: "tool_call";
   id: string;
+  timelineCursor?: TimelinePosition;
+  turnId?: string;
   timestamp: Date;
   payload: ToolCallPayload;
 }
@@ -131,50 +974,129 @@ export type AgentToolCallItem = ToolCallItem & {
   payload: { source: "agent"; data: AgentToolCallData };
 };
 
+/** Find and scrolling address a plugin row by the source it replaces. */
+export function getStreamItemMessageId(item: StreamItem): string {
+  if (item.kind === "plugin") return item.source?.id ?? item.id;
+  return item.id;
+}
+
 export function isAgentToolCallItem(item: StreamItem): item is AgentToolCallItem {
   return item.kind === "tool_call" && item.payload.source === "agent";
 }
 
-type ActivityLogType = "system" | "info" | "success" | "error";
+/** The incoming agent message presented as a user bubble. */
+export function getIncomingAgentMessage(item: StreamItem): AgentMessage | null {
+  const message = isAgentToolCallItem(item) ? item.payload.data.agentMessage : undefined;
+  return message?.event === "message" ? message : null;
+}
 
-export interface ActivityLogItem {
-  kind: "activity_log";
+/** The assistant reply a row shows: the row itself, or the reply a timeline plugin replaced. */
+export function getAssistantReply(
+  item: StreamItem | null | undefined,
+): AssistantMessageItem | null {
+  if (item?.kind === "assistant_message") return item;
+  if (item?.kind === "plugin" && item.source?.kind === "assistant_message") return item.source;
+  return null;
+}
+
+type NotificationLevel = "info" | "warning" | "error";
+
+export interface NotificationItem {
+  kind: "notification";
+  sourceType: "error" | "notification";
   id: string;
+  timelineCursor?: TimelinePosition;
+  turnId?: string;
   timestamp: Date;
-  activityType: ActivityLogType;
+  level: NotificationLevel;
   message: string;
-  metadata?: Record<string, unknown>;
 }
 
 export interface CompactionItem {
   kind: "compaction";
   id: string;
+  timelineCursor?: TimelinePosition;
+  turnId?: string;
   timestamp: Date;
   status: "loading" | "completed";
   trigger?: "auto" | "manual";
   preTokens?: number;
 }
 
+export interface PluginTimelineStreamItem {
+  kind: "plugin";
+  id: string;
+  /**
+   * The row a timeline transformer replaced; set only by projection. Turn folding, timing, and the
+   * turn footer read the replaced row through it, so a transformed reply keeps its copy, fork,
+   * duration, and stats.
+   */
+  source?: StreamItem;
+  timelineCursor?: TimelinePosition;
+  turnId?: string;
+  timestamp: Date;
+  pluginId: string;
+  pluginItemId: string;
+  itemKind: string;
+  version: number;
+  data: JsonValue;
+}
+
+/**
+ * The row a folded turn leaves between its host and its reply, standing in for the work it
+ * hides. Turn collapse produces it from the loaded rows; it is never stored.
+ */
+export interface TurnSummaryItem {
+  kind: "turn_summary";
+  id: string;
+  timelineCursor?: TimelinePosition;
+  turnId?: string;
+  timestamp: Date;
+  /**
+   * The prompt the turn folds under, or its first loaded tool call when the prompt is above the
+   * loaded history. Keys the reader's expanded turns.
+   */
+  hostId: string;
+  expanded: boolean;
+  tools: OverviewSummary;
+}
+
 export interface TodoEntry {
   text: string;
   completed: boolean;
+  id?: string;
+  status?: "pending" | "in_progress" | "completed";
+  activeForm?: string;
 }
+
+export type TaskActivity =
+  | { type: "created"; count: number }
+  | { type: "added" | "started" | "completed"; task: string };
 
 export interface TodoListItem {
   kind: "todo_list";
   id: string;
+  timelineCursor?: TimelinePosition;
+  turnId?: string;
   timestamp: Date;
   provider: AgentProvider;
   items: TodoEntry[];
+  activity: TaskActivity;
 }
 
 export type StreamUpdateSource = "live" | "canonical";
+
+interface StreamUpdateOptions {
+  source?: StreamUpdateSource;
+  reservedItemIds?: ReadonlySet<string>;
+  timelineCursor?: TimelinePosition;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function normalizeChunk(text: string): { chunk: string; hasContent: boolean } {
+export function normalizeChunk(text: string): { chunk: string; hasContent: boolean } {
   if (!text) {
     return { chunk: "", hasContent: false };
   }
@@ -195,123 +1117,67 @@ function markThoughtReady(item: ThoughtItem): ThoughtItem {
   };
 }
 
-function buildUserMessageItem(input: {
-  id: string;
-  text: string;
-  timestamp: Date;
-  optimistic?: UserMessageItem | null;
-}): UserMessageItem {
-  if (input.optimistic) {
-    return {
-      kind: "user_message",
-      id: input.id,
-      text: input.optimistic.text,
-      timestamp: input.optimistic.timestamp,
-      ...(input.optimistic.images && input.optimistic.images.length > 0
-        ? { images: input.optimistic.images }
-        : {}),
-      ...(input.optimistic.attachments && input.optimistic.attachments.length > 0
-        ? { attachments: input.optimistic.attachments }
-        : {}),
-    };
-  }
-
-  return {
-    kind: "user_message",
-    id: input.id,
-    text: input.text,
-    timestamp: input.timestamp,
-  };
-}
-
-export function buildOptimisticUserMessage(input: OptimisticUserMessageInput): UserMessageItem {
-  return {
-    kind: "user_message",
-    id: input.id,
-    text: input.text,
-    timestamp: input.timestamp,
-    optimistic: true,
-    ...(input.images && input.images.length > 0 ? { images: input.images } : {}),
-    ...(input.attachments && input.attachments.length > 0
-      ? { attachments: input.attachments }
-      : {}),
-  };
-}
-
-function hasUserMessage(state: StreamItem[]): boolean {
-  return state.some((item) => item.kind === "user_message");
-}
-
-export function appendOptimisticUserMessageToStream(params: {
+export function handoffCreatedAgentUserMessageToStream(params: {
   tail: StreamItem[];
   head: StreamItem[];
   message: UserMessageItem;
-  placement: OptimisticUserMessagePlacement;
-  skipIfUserMessageExists?: boolean;
 }): ApplyStreamEventResult {
-  const { tail, head, message, placement } = params;
-  if (
-    tail.some((item) => item.id === message.id) ||
-    head.some((item) => item.id === message.id) ||
-    (params.skipIfUserMessageExists && (hasUserMessage(tail) || hasUserMessage(head)))
-  ) {
-    return { tail, head, changedTail: false, changedHead: false };
-  }
-
-  if (placement === "active-head" && head.length > 0) {
-    return {
-      tail,
-      head: [...head, message],
-      changedTail: false,
-      changedHead: true,
-    };
-  }
-
-  return {
-    tail: [...tail, message],
-    head,
-    changedTail: true,
-    changedHead: false,
-  };
+  return upsertUserMessageAcrossStream({
+    ...params,
+    insert: "tail",
+    presentation: "incoming",
+    matchPolicy: "handoff",
+  });
 }
 
 function appendUserMessage(
   state: StreamItem[],
   text: string,
   timestamp: Date,
+  _source: StreamUpdateSource,
   messageId?: string,
+  clientMessageId?: string,
+  timelineCursor?: TimelinePosition,
+  turnId?: string,
+  images?: UserMessageImageAttachment[],
 ): StreamItem[] {
   const { chunk, hasContent } = normalizeChunk(text);
-  if (!hasContent) {
+  const hasImages = Boolean(images && images.length > 0);
+  if (!hasContent && !hasImages) {
     return state;
   }
 
-  const chunkSeed = chunk.trim() || chunk;
-  const entryId = messageId ?? createUniqueTimelineId(state, "user", chunkSeed, timestamp);
-  const optimisticIndex = state.findIndex(
-    (entry) => entry.kind === "user_message" && entry.optimistic,
-  );
-  const optimistic = optimisticIndex >= 0 ? (state[optimisticIndex] as UserMessageItem) : null;
-
-  const nextItem = buildUserMessageItem({
-    id: entryId,
+  const chunkSeed = chunk.trim() || chunk || images?.[0]?.id || "image";
+  const nextItem = createUserMessage({
+    id: clientMessageId || messageId || createUniqueTimelineId(state, "user", chunkSeed, timestamp),
+    clientMessageId,
+    messageId,
+    timelineCursor,
+    turnId,
     text: chunk,
+    images,
     timestamp,
-    optimistic,
   });
-
-  if (optimisticIndex >= 0) {
-    const next = [...state];
-    next[optimisticIndex] = nextItem;
-    return next;
-  }
-
-  return [...state, nextItem];
+  return upsertUserMessage(state, nextItem);
 }
 
-export function clearOptimisticUserMessages(state: StreamItem[]): StreamItem[] {
-  const next = state.filter((item) => item.kind !== "user_message" || !item.optimistic);
-  return next.length === state.length ? state : next;
+function findContinuedAssistantIndex(
+  items: StreamItem[],
+  messageId: string,
+  turnId: string | undefined,
+): number {
+  let index = items.length - 1;
+  // Skip notices recorded mid-stream, but never cross a user_message boundary.
+  while (items[index]?.kind === "notification" || items[index]?.kind === "plugin") {
+    index -= 1;
+  }
+  const candidate = items[index];
+  return index < items.length - 1 &&
+    candidate?.kind === "assistant_message" &&
+    candidate.messageId === messageId &&
+    candidate.turnId === turnId
+    ? index
+    : -1;
 }
 
 function appendAssistantMessage(
@@ -320,41 +1186,36 @@ function appendAssistantMessage(
   timestamp: Date,
   source: StreamUpdateSource,
   messageId?: string,
+  reservedItemIds?: ReadonlySet<string>,
+  timelineCursor?: TimelinePosition,
+  turnId?: string,
 ): StreamItem[] {
   const { chunk, hasContent } = normalizeChunk(text);
   if (!chunk) {
     return state;
   }
 
-  const last = state[state.length - 1];
-  const shouldAppendToLast =
-    last &&
-    last.kind === "assistant_message" &&
-    (messageId === undefined || last.messageId === messageId);
-  if (shouldAppendToLast) {
-    const updated: AssistantMessageItem = {
-      ...last,
-      text: `${last.text}${chunk}`,
-      timestamp,
-    };
-    return [...state.slice(0, -1), updated];
+  const lastIndex = state.length - 1;
+  const last = state[lastIndex];
+  let index = -1;
+  if (
+    last?.kind === "assistant_message" &&
+    (messageId === undefined || last.messageId === messageId)
+  ) {
+    index = lastIndex;
+  } else if (source === "live" && messageId !== undefined) {
+    index = findContinuedAssistantIndex(state, messageId, turnId);
   }
 
-  // If the last item is a user_message (optimistic append to head during
-  // interrupt), look one further back for the streaming assistant_message.
-  const secondLast = state[state.length - 2];
-  if (
-    source === "live" &&
-    last?.kind === "user_message" &&
-    secondLast?.kind === "assistant_message" &&
-    (messageId === undefined || secondLast.messageId === messageId)
-  ) {
+  const previous = state[index];
+  if (previous?.kind === "assistant_message") {
     const updated: AssistantMessageItem = {
-      ...secondLast,
-      text: `${secondLast.text}${chunk}`,
+      ...previous,
+      text: `${previous.text}${chunk}`,
       timestamp,
+      ...advanceTimelinePosition(previous.timelineCursor, timelineCursor),
     };
-    return [...state.slice(0, -2), updated, last];
+    return [...state.slice(0, index), updated, ...state.slice(index + 1)];
   }
 
   if (!hasContent) {
@@ -362,27 +1223,43 @@ function appendAssistantMessage(
   }
 
   const idSeed = chunk.trim() || chunk;
-  const entryId = messageId ?? createUniqueTimelineId(state, "assistant", idSeed, timestamp);
+  const entryId = createAssistantItemId(state, messageId, idSeed, timestamp, reservedItemIds);
   const item: AssistantMessageItem = {
     kind: "assistant_message",
     id: entryId,
     ...(messageId ? { messageId } : {}),
+    ...(timelineCursor ? { timelineCursor } : {}),
     text: chunk,
     timestamp,
   };
   return [...state, item];
 }
 
-function appendThought(state: StreamItem[], text: string, timestamp: Date): StreamItem[] {
-  const { chunk, hasContent } = normalizeChunk(text);
-  if (!chunk) {
-    return state;
-  }
+function continuesThoughtChunk(
+  last: StreamItem | undefined,
+  turnId: string | undefined,
+  cursor: TimelinePosition | undefined,
+): last is ThoughtItem {
+  if (last?.kind !== "thought" || last.turnId !== turnId) return false;
+  const previous = last.timelineCursor;
+  if (!previous || !cursor) return true;
+  // An invisible event (such as an empty todo) still splits daemon reasoning rows.
+  return previous.epoch === cursor.epoch && previous.seq + 1 === cursor.anchorSeq;
+}
 
+function appendThought(
+  state: StreamItem[],
+  text: string,
+  timestamp: Date,
+  timelineCursor?: TimelinePosition,
+  turnId?: string,
+): StreamItem[] {
+  const { chunk, hasContent } = normalizeChunk(text);
   const last = state[state.length - 1];
-  if (last && last.kind === "thought") {
+  if (continuesThoughtChunk(last, turnId, timelineCursor)) {
     const updated: ThoughtItem = {
       ...last,
+      ...advanceTimelinePosition(last.timelineCursor, timelineCursor),
       text: `${last.text}${chunk}`,
       timestamp,
       status: "loading",
@@ -398,6 +1275,7 @@ function appendThought(state: StreamItem[], text: string, timestamp: Date): Stre
   const item: ThoughtItem = {
     kind: "thought",
     id: createUniqueTimelineId(state, "thought", idSeed, timestamp),
+    ...(timelineCursor ? { timelineCursor } : {}),
     text: chunk,
     timestamp,
     status: "loading",
@@ -405,26 +1283,46 @@ function appendThought(state: StreamItem[], text: string, timestamp: Date): Stre
   return [...state, item];
 }
 
-function finalizeActiveThoughts(state: StreamItem[]): StreamItem[] {
-  let mutated = false;
-  const nextState = state.map((entry) => {
-    if (entry.kind === "thought" && entry.status !== "ready") {
-      mutated = true;
-      return markThoughtReady(entry);
-    }
-    return entry;
-  });
-
-  return mutated ? nextState : state;
+export function finalizeActiveThoughts(state: StreamItem[], active?: StreamItem): StreamItem[] {
+  let next = state;
+  for (let index = 0; index < state.length; index++) {
+    const entry = state[index];
+    if (entry === active || entry.kind !== "thought") continue;
+    if (entry.status === "ready") continue;
+    if (next === state) next = state.slice();
+    next[index] = markThoughtReady(entry);
+  }
+  return next;
 }
 
-function findExistingAgentToolCallIndex(state: StreamItem[], callId: string): number {
-  return state.findIndex(
-    (entry) =>
-      entry.kind === "tool_call" &&
-      entry.payload.source === "agent" &&
-      entry.payload.data.callId === callId,
-  );
+// Stream items are replaced, never mutated, so an item's identity never changes. Looking an item
+// up scans every earlier row; without the cache each scan rebuilt every row's identity string.
+const streamItemIdentities = new WeakMap<StreamItem, string>();
+
+export function streamTimelineItemIdentity(item: StreamItem): string | null {
+  if (item.kind !== "plugin" && !isAgentToolCallItem(item)) return null;
+  const cached = streamItemIdentities.get(item);
+  if (cached !== undefined) return cached;
+  const identity =
+    item.kind === "plugin"
+      ? `${item.pluginId}/${item.pluginItemId}`
+      : agentToolCallIdentity({ callId: item.payload.data.callId, turnId: item.turnId });
+  streamItemIdentities.set(item, identity);
+  return identity;
+}
+
+interface AgentToolCallIdentityInput {
+  callId: string;
+  turnId?: string;
+}
+
+function agentToolCallIdentity(input: AgentToolCallIdentityInput): string {
+  if (!input.turnId) return input.callId;
+  return `turn:${encodeURIComponent(input.turnId)}/${encodeURIComponent(input.callId)}`;
+}
+
+function findExistingTimelineIdentityIndex(state: StreamItem[], identity: string): number {
+  return state.findIndex((entry) => streamTimelineItemIdentity(entry) === identity);
 }
 
 function hasNonEmptyObject(value: unknown): boolean {
@@ -533,6 +1431,7 @@ export function mergeAgentToolCallItem(
   existing: AgentToolCallItem,
   data: AgentToolCallData,
   timestamp: Date,
+  timelineCursor?: TimelinePosition,
 ): AgentToolCallItem {
   const mergedStatus = mergeAgentToolCallStatus(existing.payload.data.status, data.status);
   const mergedError =
@@ -544,6 +1443,7 @@ export function mergeAgentToolCallItem(
 
   return {
     ...existing,
+    ...advanceTimelinePosition(existing.timelineCursor, timelineCursor),
     timestamp,
     payload: {
       source: "agent",
@@ -559,29 +1459,44 @@ export function mergeAgentToolCallItem(
   };
 }
 
-function appendAgentToolCall(
-  state: StreamItem[],
-  data: AgentToolCallData,
-  timestamp: Date,
-): StreamItem[] {
-  const existingIndex = findExistingAgentToolCallIndex(state, data.callId);
+function isUnchangedAgentToolCall(existing: AgentToolCallItem, merged: AgentToolCallItem): boolean {
+  const before = existing.payload.data;
+  const after = merged.payload.data;
+  return (
+    after.provider === before.provider &&
+    after.callId === before.callId &&
+    after.name === before.name &&
+    after.mcp?.server === before.mcp?.server &&
+    after.mcp?.tool === before.mcp?.tool &&
+    after.status === before.status &&
+    after.error === before.error &&
+    after.detail === before.detail &&
+    after.metadata === before.metadata &&
+    merged.timelineCursor === existing.timelineCursor
+  );
+}
+
+interface AppendAgentToolCallInput {
+  state: StreamItem[];
+  data: AgentToolCallData;
+  timestamp: Date;
+  turnId?: string;
+  timelineCursor?: TimelinePosition;
+}
+
+function appendAgentToolCall(input: AppendAgentToolCallInput): StreamItem[] {
+  const { state, data, timestamp, turnId, timelineCursor } = input;
+  const identity = agentToolCallIdentity({ callId: data.callId, turnId });
+  const existingIndex = findExistingTimelineIdentityIndex(state, identity);
 
   if (existingIndex >= 0) {
     const existing = state[existingIndex];
     if (!existing || !isAgentToolCallItem(existing)) {
       return state;
     }
-    const merged = mergeAgentToolCallItem(existing, data, timestamp);
+    const merged = mergeAgentToolCallItem(existing, data, timestamp, timelineCursor);
 
-    if (
-      merged.payload.data.provider === existing.payload.data.provider &&
-      merged.payload.data.callId === existing.payload.data.callId &&
-      merged.payload.data.name === existing.payload.data.name &&
-      merged.payload.data.status === existing.payload.data.status &&
-      merged.payload.data.error === existing.payload.data.error &&
-      merged.payload.data.detail === existing.payload.data.detail &&
-      merged.payload.data.metadata === existing.payload.data.metadata
-    ) {
+    if (isUnchangedAgentToolCall(existing, merged)) {
       return state;
     }
 
@@ -592,7 +1507,9 @@ function appendAgentToolCall(
 
   const item: ToolCallItem = {
     kind: "tool_call",
-    id: `agent_tool_${data.callId}`,
+    id: `agent_tool_${identity}`,
+    ...(timelineCursor ? { timelineCursor } : {}),
+    ...(turnId ? { turnId } : {}),
     timestamp,
     payload: {
       source: "agent",
@@ -606,7 +1523,7 @@ function appendAgentToolCall(
   return [...state, item];
 }
 
-function appendActivityLog(state: StreamItem[], entry: ActivityLogItem): StreamItem[] {
+function appendNotification(state: StreamItem[], entry: NotificationItem): StreamItem[] {
   const index = state.findIndex((existing) => existing.id === entry.id);
   if (index >= 0) {
     const next = [...state];
@@ -616,41 +1533,147 @@ function appendActivityLog(state: StreamItem[], entry: ActivityLogItem): StreamI
   return [...state, entry];
 }
 
+function appendPluginTimelineItem(
+  state: StreamItem[],
+  item: Extract<AgentTimelineItem, { type: "plugin" }>,
+  timestamp: Date,
+  timelineCursor?: TimelinePosition,
+  turnId?: string,
+): StreamItem[] {
+  const identity = timelineItemIdentity(item);
+  if (identity === null) return state;
+  const nextItem: PluginTimelineStreamItem = {
+    kind: "plugin",
+    id: identity,
+    pluginId: item.pluginId,
+    pluginItemId: item.id,
+    itemKind: item.kind,
+    version: item.version,
+    data: item.data,
+    timestamp,
+    ...(timelineCursor ? { timelineCursor } : {}),
+  };
+  const existingIndex = findExistingTimelineIdentityIndex(state, identity);
+  if (existingIndex < 0) return [...state, nextItem];
+  const existing = state[existingIndex];
+  if (!existing || existing.kind !== "plugin") return state;
+  const next = [...state];
+  next[existingIndex] = {
+    ...nextItem,
+    ...(existing.turnId === turnId && existing.turnMetrics
+      ? { turnMetrics: existing.turnMetrics }
+      : {}),
+    id: existing.id,
+    ...advanceTimelinePosition(existing.timelineCursor, timelineCursor),
+  };
+  return next;
+}
+
 function appendTodoList(
   state: StreamItem[],
   provider: AgentProvider,
   items: TodoEntry[],
   timestamp: Date,
+  timelineCursor?: TimelinePosition,
 ): StreamItem[] {
   const normalizedItems = items.map((item) => ({
     text: item.text,
     completed: item.completed,
+    ...(item.id ? { id: item.id } : {}),
+    ...(item.status ? { status: item.status } : {}),
+    ...(item.activeForm ? { activeForm: item.activeForm } : {}),
   }));
 
-  const lastItem = state[state.length - 1];
-  if (lastItem && lastItem.kind === "todo_list" && lastItem.provider === provider) {
+  const previousIndex = state.findLastIndex(
+    (item) => item.kind === "todo_list" && item.provider === provider,
+  );
+  const previous = state[previousIndex];
+  const previousItems = previous?.kind === "todo_list" ? previous.items : [];
+  const activities = deriveTaskActivities(previousItems, normalizedItems);
+
+  if (activities.length === 0) {
+    if (!previous || previous.kind !== "todo_list") return state;
     const next = [...state];
-    const updated: TodoListItem = {
-      ...lastItem,
+    next[previousIndex] = {
+      ...previous,
+      ...advanceTimelinePosition(previous.timelineCursor, timelineCursor),
       items: normalizedItems,
       timestamp,
     };
-    next[next.length - 1] = updated;
     return next;
   }
 
-  const idSeed = `${provider}:${JSON.stringify(normalizedItems)}`;
-  const entryId = createUniqueTimelineId(state, "todo", idSeed, timestamp);
+  const lastItem = state[state.length - 1];
+  if (
+    activities.length === 1 &&
+    activities[0]?.type === "added" &&
+    lastItem?.kind === "todo_list" &&
+    lastItem.provider === provider &&
+    lastItem.activity.type === "created" &&
+    normalizedItems.every((item) => taskStatus(item) === "pending")
+  ) {
+    const next = [...state];
+    next[next.length - 1] = {
+      ...lastItem,
+      ...advanceTimelinePosition(lastItem.timelineCursor, timelineCursor),
+      items: normalizedItems,
+      activity: { type: "created", count: normalizedItems.length },
+      timestamp,
+    };
+    return next;
+  }
 
-  const entry: TodoListItem = {
-    kind: "todo_list",
-    id: entryId,
-    timestamp,
-    provider,
-    items: normalizedItems,
-  };
+  const next = [...state];
+  for (const activity of activities) {
+    const idSeed = `${provider}:${JSON.stringify(activity)}:${JSON.stringify(normalizedItems)}`;
+    next.push({
+      kind: "todo_list",
+      id: createUniqueTimelineId(next, "todo", idSeed, timestamp),
+      ...(timelineCursor ? { timelineCursor } : {}),
+      timestamp,
+      provider,
+      items: normalizedItems,
+      activity,
+    });
+  }
+  return next;
+}
 
-  return [...state, entry];
+function taskStatus(task: TodoEntry): NonNullable<TodoEntry["status"]> {
+  if (task.completed || task.status === "completed") return "completed";
+  return task.status === "in_progress" ? "in_progress" : "pending";
+}
+
+function taskKey(task: TodoEntry, index: number): string {
+  return task.id ?? `${index}:${task.text}`;
+}
+
+function deriveTaskActivities(
+  previous: readonly TodoEntry[],
+  current: readonly TodoEntry[],
+): TaskActivity[] {
+  if (previous.length === 0) {
+    return current.length > 0 ? [{ type: "created", count: current.length }] : [];
+  }
+
+  const previousByKey = new Map(previous.map((task, index) => [taskKey(task, index), task]));
+  const activities: TaskActivity[] = [];
+  for (const [index, task] of current.entries()) {
+    const prior = previousByKey.get(taskKey(task, index));
+    if (!prior) {
+      activities.push({ type: "added", task: task.text });
+      continue;
+    }
+    const before = taskStatus(prior);
+    const after = taskStatus(task);
+    if (before === after) continue;
+    if (after === "completed") {
+      activities.push({ type: "completed", task: task.text });
+    } else if (after === "in_progress") {
+      activities.push({ type: "started", task: task.text });
+    }
+  }
+  return activities;
 }
 
 function reduceTimelineToolCall(
@@ -661,15 +1684,12 @@ function reduceTimelineToolCall(
     { type: "tool_call" }
   >,
   timestamp: Date,
+  timelineCursor?: TimelinePosition,
 ): StreamItem[] {
   const normalizedToolName = item.name
     .trim()
     .replace(/[.\s-]+/g, "_")
     .toLowerCase();
-  if (event.provider === "claude" && normalizedToolName === "exitplanmode") {
-    return state;
-  }
-
   if (
     event.provider === "claude" &&
     (normalizedToolName === "todowrite" || normalizedToolName === "todo_write")
@@ -683,7 +1703,17 @@ function reduceTimelineToolCall(
       event.provider,
       tasks.map((entry) => ({ text: entry.text, completed: entry.completed })),
       timestamp,
+      timelineCursor,
     );
+  }
+
+  if (
+    event.provider === "claude" &&
+    (normalizedToolName === "taskcreate" ||
+      normalizedToolName === "taskupdate" ||
+      normalizedToolName === "tasklist")
+  ) {
+    return state;
   }
 
   const tasks = extractTaskEntriesFromToolCall(item.name, inputFromUnknownDetail(item.detail));
@@ -693,12 +1723,13 @@ function reduceTimelineToolCall(
       event.provider,
       tasks.map((entry) => ({ text: entry.text, completed: entry.completed })),
       timestamp,
+      timelineCursor,
     );
   }
 
-  return appendAgentToolCall(
+  return appendAgentToolCall({
     state,
-    {
+    data: {
       provider: event.provider,
       callId: item.callId,
       name: item.name,
@@ -706,9 +1737,13 @@ function reduceTimelineToolCall(
       error: item.error,
       detail: item.detail,
       metadata: item.metadata,
+      ...(item.mcp ? { mcp: item.mcp } : {}),
+      ...(item.agentMessage ? { agentMessage: item.agentMessage } : {}),
     },
     timestamp,
-  );
+    timelineCursor,
+    turnId: event.turnId,
+  });
 }
 
 function reduceTimelineCompaction(
@@ -718,13 +1753,15 @@ function reduceTimelineCompaction(
     { type: "compaction" }
   >,
   timestamp: Date,
+  timelineCursor?: TimelinePosition,
 ): StreamItem[] {
   if (item.status === "completed") {
-    const loadingIdx = state.findIndex((s) => s.kind === "compaction" && s.status === "loading");
+    const loadingIdx = newestLoadingCompactionIndex(state);
     const existing = loadingIdx >= 0 ? state[loadingIdx] : undefined;
     if (loadingIdx >= 0 && existing && existing.kind === "compaction") {
       const updated: CompactionItem = {
         ...existing,
+        ...advanceTimelinePosition(existing.timelineCursor, timelineCursor),
         status: "completed",
         trigger: item.trigger ?? existing.trigger,
         preTokens: item.preTokens ?? existing.preTokens,
@@ -737,7 +1774,8 @@ function reduceTimelineCompaction(
   }
   const compaction: CompactionItem = {
     kind: "compaction",
-    id: createTimelineId("compaction", item.status, timestamp),
+    id: createUniqueTimelineId(state, "compaction", item.status, timestamp),
+    ...(timelineCursor ? { timelineCursor } : {}),
     timestamp,
     status: item.status,
     trigger: item.trigger,
@@ -746,46 +1784,167 @@ function reduceTimelineCompaction(
   return [...state, compaction];
 }
 
+function reduceTimelineProviderSwitch(
+  state: StreamItem[],
+  item: Extract<AgentTimelineItem, { type: "provider_switch" }>,
+  timestamp: Date,
+  timelineCursor?: TimelinePosition,
+): StreamItem[] {
+  const switchId =
+    timelineCursor !== undefined
+      ? `provider_switch:${timelineCursor.epoch}:${timelineCursor.anchorSeq}`
+      : createUniqueTimelineId(
+          state,
+          "provider_switch",
+          `${item.fromProvider}->${item.toProvider}`,
+          timestamp,
+        );
+  const alreadyPresent = state.some(
+    (existing) =>
+      existing.kind === "provider_switch" &&
+      (existing.id === switchId ||
+        (timelineCursor !== undefined &&
+          existing.timelineCursor !== undefined &&
+          existing.timelineCursor.epoch === timelineCursor.epoch &&
+          existing.timelineCursor.anchorSeq === timelineCursor.anchorSeq)),
+  );
+  if (alreadyPresent) {
+    return state;
+  }
+
+  // Reconcile an optimistic pending marker in place, keeping its stable id so the mounted
+  // row never unmounts, remounts, or shifts position when the daemon commits the switch.
+  const pendingIndex = state.findIndex(
+    (existing) =>
+      existing.kind === "provider_switch" &&
+      existing.pendingClientMessageId !== undefined &&
+      existing.timelineCursor === undefined &&
+      existing.fromProvider === item.fromProvider &&
+      existing.toProvider === item.toProvider,
+  );
+  if (pendingIndex >= 0) {
+    const existing = state[pendingIndex] as ProviderSwitchItem;
+    const upgraded: ProviderSwitchItem = {
+      kind: "provider_switch",
+      id: existing.id,
+      ...(timelineCursor ? { timelineCursor } : {}),
+      timestamp,
+      fromProvider: item.fromProvider,
+      toProvider: item.toProvider,
+      ...(item.fromModel !== undefined ? { fromModel: item.fromModel } : {}),
+      ...(item.toModel !== undefined ? { toModel: item.toModel } : {}),
+      ...(item.fromSessionId !== undefined ? { fromSessionId: item.fromSessionId } : {}),
+      ...(item.toSessionId !== undefined ? { toSessionId: item.toSessionId } : {}),
+      context: item.context,
+    };
+    return [...state.slice(0, pendingIndex), upgraded, ...state.slice(pendingIndex + 1)];
+  }
+
+  const marker: ProviderSwitchItem = {
+    kind: "provider_switch",
+    id: switchId,
+    ...(timelineCursor ? { timelineCursor } : {}),
+    timestamp,
+    fromProvider: item.fromProvider,
+    toProvider: item.toProvider,
+    ...(item.fromModel !== undefined ? { fromModel: item.fromModel } : {}),
+    ...(item.toModel !== undefined ? { toModel: item.toModel } : {}),
+    ...(item.fromSessionId !== undefined ? { fromSessionId: item.fromSessionId } : {}),
+    ...(item.toSessionId !== undefined ? { toSessionId: item.toSessionId } : {}),
+    context: item.context,
+  };
+
+  // Defense in depth: if an unanchored optimistic user message is already at the tail,
+  // place the committed switch marker directly above it so the marker never paints below it.
+  let insertAt = state.length;
+  while (insertAt > 0) {
+    const candidate = state[insertAt - 1];
+    if (candidate?.kind === "user_message" && isUnreconciledLocalUserMessage(candidate)) {
+      insertAt -= 1;
+      continue;
+    }
+    break;
+  }
+  return [...state.slice(0, insertAt), marker, ...state.slice(insertAt)];
+}
+
 function reduceTimelineEvent(
   state: StreamItem[],
   event: Extract<AgentStreamEventPayload, { type: "timeline" }>,
   timestamp: Date,
   source: StreamUpdateSource,
+  reservedItemIds?: ReadonlySet<string>,
+  timelineCursor?: TimelinePosition,
 ): StreamItem[] {
   const item = event.item;
   switch (item.type) {
     case "user_message":
-      return finalizeActiveThoughts(appendUserMessage(state, item.text, timestamp, item.messageId));
+      return appendUserMessage(
+        state,
+        item.text,
+        timestamp,
+        source,
+        item.messageId,
+        item.clientMessageId,
+        timelineCursor,
+        event.turnId,
+        toDaemonUploadedImageAttachments(item.images),
+      );
     case "assistant_message":
-      return finalizeActiveThoughts(
-        appendAssistantMessage(state, item.text, timestamp, source, item.messageId),
+      return appendAssistantMessage(
+        state,
+        item.text,
+        timestamp,
+        source,
+        item.messageId,
+        reservedItemIds,
+        timelineCursor,
+        event.turnId,
       );
     case "reasoning":
-      return appendThought(state, item.text, timestamp);
+      return appendThought(state, item.text, timestamp, timelineCursor, event.turnId);
     case "tool_call":
-      return finalizeActiveThoughts(reduceTimelineToolCall(state, event, item, timestamp));
+      return reduceTimelineToolCall(state, event, item, timestamp, timelineCursor);
     case "todo": {
-      if (event.provider === "claude") {
-        return finalizeActiveThoughts(state);
-      }
       const items: TodoEntry[] = (item.items ?? []).map((todo) => ({
         text: todo.text,
         completed: todo.completed,
+        id: todo.id,
+        status: todo.status,
+        activeForm: todo.activeForm,
       }));
-      return finalizeActiveThoughts(appendTodoList(state, event.provider, items, timestamp));
+      return appendTodoList(state, event.provider, items, timestamp, timelineCursor);
     }
     case "error": {
-      const activity: ActivityLogItem = {
-        kind: "activity_log",
-        id: createTimelineId("error", item.message ?? "", timestamp),
+      const notification: NotificationItem = {
+        kind: "notification",
+        sourceType: "error",
+        id: createUniqueTimelineId(state, "error", item.message ?? "", timestamp),
+        ...(timelineCursor ? { timelineCursor } : {}),
         timestamp,
-        activityType: "error",
+        level: "error",
         message: item.message ?? "Unknown error",
       };
-      return finalizeActiveThoughts(appendActivityLog(state, activity));
+      return appendNotification(state, notification);
+    }
+    case "notification": {
+      const notification: NotificationItem = {
+        kind: "notification",
+        sourceType: "notification",
+        id: createUniqueTimelineId(state, "notification", item.message, timestamp),
+        ...(timelineCursor ? { timelineCursor } : {}),
+        timestamp,
+        level: item.level,
+        message: item.message,
+      };
+      return appendNotification(state, notification);
     }
     case "compaction":
-      return finalizeActiveThoughts(reduceTimelineCompaction(state, item, timestamp));
+      return reduceTimelineCompaction(state, item, timestamp, timelineCursor);
+    case "provider_switch":
+      return reduceTimelineProviderSwitch(state, item, timestamp, timelineCursor);
+    case "plugin":
+      return appendPluginTimelineItem(state, item, timestamp, timelineCursor, event.turnId);
     default:
       return state;
   }
@@ -798,15 +1957,32 @@ export function reduceStreamUpdate(
   state: StreamItem[],
   event: AgentStreamEventPayload,
   timestamp: Date,
-  options?: { source?: StreamUpdateSource },
+  options?: StreamUpdateOptions,
 ): StreamItem[] {
   const source = options?.source ?? "live";
   switch (event.type) {
-    case "timeline":
-      return reduceTimelineEvent(state, event, timestamp, source);
+    case "timeline": {
+      const updated = applyTimelineTurnId(
+        state,
+        reduceTimelineEvent(
+          state,
+          event,
+          timestamp,
+          source,
+          options?.reservedItemIds,
+          options?.timelineCursor,
+        ),
+        event,
+      );
+      const stamped = event.turnMetrics?.length
+        ? stampCompletedTurnMetrics(updated, event.turnMetrics, event.turnId)
+        : updated;
+      return event.item.type === "reasoning" ? stamped : finalizeActiveThoughts(stamped);
+    }
+    case "turn_completed":
+      return stampCompletedTurnMetrics(finalizeActiveThoughts(state), event.metrics, event.turnId);
     case "thread_started":
     case "turn_started":
-    case "turn_completed":
     case "turn_failed":
     case "turn_canceled":
     case "permission_requested":
@@ -818,6 +1994,23 @@ export function reduceStreamUpdate(
   }
 }
 
+function applyTimelineTurnId(
+  previous: StreamItem[],
+  items: StreamItem[],
+  event: Extract<AgentStreamEventPayload, { type: "timeline" }>,
+): StreamItem[] {
+  if (!event.turnId || items === previous) return items;
+  // Assign membership only to rows written by this event, before finalizing
+  // unrelated reasoning rows. Late lifecycle updates can replace an earlier row.
+  const needsTurnId = (item: StreamItem, index: number) =>
+    item !== previous[index] && item.turnId !== event.turnId;
+  // Rows written by this event usually carry the turn already; then there is nothing to copy.
+  if (!items.some(needsTurnId)) return items;
+  return items.map((item, index) =>
+    needsTurnId(item, index) ? ({ ...item, turnId: event.turnId } as StreamItem) : item,
+  );
+}
+
 /**
  * Hydrate stream state from a batch of AgentManager stream events
  */
@@ -825,11 +2018,12 @@ export function hydrateStreamState(
   events: Array<{
     event: AgentStreamEventPayload;
     timestamp: Date;
+    timelineCursor?: TimelinePosition;
   }>,
-  options?: { source?: StreamUpdateSource },
+  options?: Pick<StreamUpdateOptions, "source" | "reservedItemIds">,
 ): StreamItem[] {
-  const hydrated = events.reduce<StreamItem[]>((state, { event, timestamp }) => {
-    return reduceStreamUpdate(state, event, timestamp, options);
+  const hydrated = events.reduce<StreamItem[]>((state, { event, timestamp, timelineCursor }) => {
+    return reduceStreamUpdate(state, event, timestamp, { ...options, timelineCursor });
   }, []);
 
   return finalizeActiveThoughts(hydrated);
@@ -871,21 +2065,22 @@ function getEventItemKind(event: AgentStreamEventPayload): StreamItem["kind"] | 
     return null;
   }
   switch (event.item.type) {
-    case "user_message":
-      return "user_message";
-    case "assistant_message":
-      return "assistant_message";
     case "reasoning":
       return "thought";
-    case "tool_call":
-      return "tool_call";
     case "todo":
       return "todo_list";
     case "error":
-      return "activity_log";
+      return "notification";
     default:
-      return null;
+      return event.item.type;
   }
+}
+
+function getIncomingAssistantMessageId(event: AgentStreamEventPayload): string | undefined {
+  if (event.type !== "timeline" || event.item.type !== "assistant_message") {
+    return undefined;
+  }
+  return event.item.messageId;
 }
 
 /**
@@ -897,25 +2092,8 @@ function finalizeHeadItems(head: StreamItem[]): StreamItem[] {
     if (item.kind === "thought" && item.status !== "ready") {
       return markThoughtReady(item);
     }
-    if (item.kind === "assistant_message" && item.blockGroupId) {
-      return {
-        ...item,
-        id: createAssistantBlockId({
-          groupId: item.blockGroupId,
-          blockIndex: item.blockIndex ?? 0,
-        }),
-      };
-    }
     return item;
   });
-}
-
-function createAssistantBlockId(params: { groupId: string; blockIndex: number }): string {
-  return `${params.groupId}:block:${params.blockIndex}`;
-}
-
-function getTrailingNewlineSuffix(text: string): string {
-  return /\n+$/.exec(text)?.[0] ?? "";
 }
 
 function getActiveAssistantHeadIndex(head: StreamItem[]): number {
@@ -927,91 +2105,36 @@ function getActiveAssistantHeadIndex(head: StreamItem[]): number {
   return -1;
 }
 
-function getTailAssistantToResume(params: {
+function getTailResumeIndex(params: {
+  timelineCursor?: TimelinePosition;
   incomingKind: StreamItem["kind"] | null;
   event: AgentStreamEventPayload;
   nextHead: StreamItem[];
-  tailAssistant: StreamItem | undefined;
-}): AssistantMessageItem | null {
-  if (params.incomingKind !== "assistant_message" || params.nextHead.length !== 0) {
-    return null;
-  }
-  if (params.tailAssistant?.kind !== "assistant_message") {
-    return null;
-  }
-  const incomingMessageId =
-    params.event.type === "timeline" && params.event.item.type === "assistant_message"
-      ? params.event.item.messageId
-      : undefined;
-  if (incomingMessageId !== undefined && params.tailAssistant.messageId !== incomingMessageId) {
-    return null;
-  }
-  return params.tailAssistant;
-}
-
-function promoteCompletedAssistantBlocks(params: { tail: StreamItem[]; head: StreamItem[] }): {
   tail: StreamItem[];
-  head: StreamItem[];
-  changedTail: boolean;
-  changedHead: boolean;
-} {
-  const assistantIndex = getActiveAssistantHeadIndex(params.head);
-  const activeItem = params.head[assistantIndex];
-  if (assistantIndex < 0 || !activeItem || activeItem.kind !== "assistant_message") {
-    return {
-      tail: params.tail,
-      head: params.head,
-      changedTail: false,
-      changedHead: false,
-    };
+  source: StreamUpdateSource;
+}): number {
+  const { incomingKind, event, nextHead, tail, source } = params;
+  if (nextHead.length !== 0) return -1;
+  if (incomingKind === "thought" && event.type === "timeline") {
+    const previous = tail.at(-1);
+    if (!previous?.timelineCursor || !params.timelineCursor) return -1;
+    return continuesThoughtChunk(previous, event.turnId, params.timelineCursor)
+      ? tail.length - 1
+      : -1;
   }
+  if (incomingKind !== "assistant_message") return -1;
 
-  const blocks = splitMarkdownBlocks(activeItem.text);
-  if (blocks.length < 2) {
-    return {
-      tail: params.tail,
-      head: params.head,
-      changedTail: false,
-      changedHead: false,
-    };
+  const messageId = getIncomingAssistantMessageId(event);
+  const last = tail.at(-1);
+  if (
+    last?.kind === "assistant_message" &&
+    (messageId === undefined || last.messageId === messageId)
+  ) {
+    return tail.length - 1;
   }
-
-  const blockGroupId = activeItem.blockGroupId ?? activeItem.id;
-  const firstBlockIndex = activeItem.blockIndex ?? 0;
-  const completedBlocks = blocks.slice(0, -1);
-  const liveBlock = `${blocks[blocks.length - 1] ?? ""}${getTrailingNewlineSuffix(activeItem.text)}`;
-  const promotedItems = completedBlocks.map<AssistantMessageItem>((block, offset) => ({
-    kind: "assistant_message",
-    id: createAssistantBlockId({
-      groupId: blockGroupId,
-      blockIndex: firstBlockIndex + offset,
-    }),
-    blockGroupId,
-    blockIndex: firstBlockIndex + offset,
-    text: block,
-    timestamp: activeItem.timestamp,
-  }));
-
-  const nextTail = flushHeadToTail(params.tail, promotedItems);
-  const liveItem: AssistantMessageItem = {
-    ...activeItem,
-    id: `${blockGroupId}:head`,
-    blockGroupId,
-    blockIndex: firstBlockIndex + completedBlocks.length,
-    text: liveBlock,
-  };
-  const nextHead = [
-    ...params.head.slice(0, assistantIndex),
-    liveItem,
-    ...params.head.slice(assistantIndex + 1),
-  ];
-
-  return {
-    tail: nextTail,
-    head: nextHead,
-    changedTail: nextTail !== params.tail,
-    changedHead: true,
-  };
+  return source === "live" && event.type === "timeline" && messageId !== undefined
+    ? findContinuedAssistantIndex(tail, messageId, event.turnId)
+    : -1;
 }
 
 /**
@@ -1029,22 +2152,28 @@ export function flushHeadToTail(tail: StreamItem[], head: StreamItem[]): StreamI
   if (newItems.length === 0) {
     return tail;
   }
-
   return [...tail, ...newItems];
 }
 
 /**
  * Determine if the head should be flushed based on incoming event kind.
- * Flush when a different kind arrives or when the incoming kind is not streamable.
+ * Flush when a different streamable lane starts, including a new identified assistant message.
  */
-function shouldFlushHead(head: StreamItem[], incomingKind: StreamItem["kind"] | null): boolean {
+function shouldFlushHead(input: {
+  head: StreamItem[];
+  incomingKind: StreamItem["kind"] | null;
+  event: AgentStreamEventPayload;
+}): boolean {
+  const { head, incomingKind, event } = input;
   if (head.length === 0) {
     return false;
   }
 
-  // Non-timeline events don't trigger flush (except completion events handled separately)
+  // A permission decision ends reasoning without writing a timeline row.
   if (incomingKind === null) {
-    return false;
+    const endsOnPermission =
+      event.type === "permission_requested" || event.type === "permission_resolved";
+    return endsOnPermission && head.at(-1)?.kind === "thought";
   }
 
   // If incoming is not streamable, flush current head
@@ -1052,10 +2181,13 @@ function shouldFlushHead(head: StreamItem[], incomingKind: StreamItem["kind"] | 
     return true;
   }
 
-  // Find the last streamable item in head (skip trailing non-streamable
-  // items like an optimistic user_message appended during interrupt).
+  // Find the last streamable item in head (skip trailing non-streamable items,
+  // but flush immediately when a user_message has closed the previous visual turn).
   let lastStreamable: StreamItem | undefined;
   for (let i = head.length - 1; i >= 0; i--) {
+    if (head[i].kind === "user_message") {
+      return true;
+    }
     if (isStreamableKind(head[i].kind)) {
       lastStreamable = head[i];
       break;
@@ -1071,6 +2203,14 @@ function shouldFlushHead(head: StreamItem[], incomingKind: StreamItem["kind"] | 
     return true;
   }
 
+  if (incomingKind === "thought" && event.type === "timeline") {
+    return lastStreamable.turnId !== event.turnId;
+  }
+  if (incomingKind === "assistant_message" && lastStreamable.kind === "assistant_message") {
+    const incomingMessageId = getIncomingAssistantMessageId(event);
+    return incomingMessageId !== undefined && lastStreamable.messageId !== incomingMessageId;
+  }
+
   return false;
 }
 
@@ -1079,6 +2219,100 @@ export interface ApplyStreamEventResult {
   head: StreamItem[];
   changedTail: boolean;
   changedHead: boolean;
+  acknowledgedClientMessageIds?: string[];
+}
+
+function buildCanonicalUserMessage(params: {
+  tail: StreamItem[];
+  head: StreamItem[];
+  item: Extract<
+    Extract<AgentStreamEventPayload, { type: "timeline" }>["item"],
+    { type: "user_message" }
+  >;
+  turnId?: string;
+  timestamp: Date;
+  timelineCursor?: TimelinePosition;
+}): { canonical: UserMessageItem; hasContent: boolean } {
+  const { tail, head, item, turnId, timestamp, timelineCursor } = params;
+  const normalized = normalizeChunk(item.text);
+  const images = toDaemonUploadedImageAttachments(item.images);
+  const hasContent = normalized.hasContent || Boolean(images?.length);
+  const fallbackKey = normalized.chunk.trim() || images?.[0]?.id || "image";
+  const canonical = createUserMessage({
+    id:
+      item.clientMessageId ||
+      item.messageId ||
+      createUniqueTimelineId([...tail, ...head], "user", fallbackKey, timestamp),
+    messageId: item.messageId,
+    clientMessageId: item.clientMessageId,
+    turnId,
+    timelineCursor,
+    text: normalized.chunk,
+    images,
+    timestamp,
+  });
+  return { canonical, hasContent };
+}
+
+function applyCanonicalUserMessageEvent(params: {
+  tail: StreamItem[];
+  head: StreamItem[];
+  event: AgentStreamEventPayload;
+  timestamp: Date;
+  source: StreamUpdateSource;
+  timelineCursor?: TimelinePosition;
+  unmatchedInsert?: "tail" | "head";
+}): ApplyStreamEventResult | null {
+  const { tail, head, event, timestamp, source, timelineCursor, unmatchedInsert = "tail" } = params;
+  if (event.type !== "timeline" || event.item.type !== "user_message") return null;
+
+  const { canonical, hasContent } = buildCanonicalUserMessage({
+    tail,
+    head,
+    item: event.item,
+    turnId: event.turnId,
+    timestamp,
+    timelineCursor,
+  });
+
+  if (unmatchedInsert === "head") {
+    const reconciled = upsertUserMessageAcrossStream({
+      tail,
+      head,
+      message: canonical,
+      insert: hasContent ? "head" : "none",
+      presentation: "existing",
+    });
+    const matchedClientMessageId = reconciled.location?.matched
+      ? reconciled.location.message.clientMessageId
+      : undefined;
+    return {
+      tail: reconciled.tail,
+      head: reconciled.head,
+      changedTail: reconciled.changedTail,
+      changedHead: reconciled.changedHead,
+      acknowledgedClientMessageIds: matchedClientMessageId ? [matchedClientMessageId] : [],
+    };
+  }
+
+  const flushedTail = head.length > 0 ? flushHeadToTail(tail, head) : tail;
+  const flushedHead = head.length > 0 ? [] : head;
+  // Catch-up pages ("canonical") place the prompt at its authoritative sequence position;
+  // live acknowledgment updates a matched prompt in place unless another turn overtook it.
+  const reconciled =
+    source === "canonical"
+      ? placeCanonicalUserMessageAtTail(flushedTail, canonical, hasContent)
+      : reconcileLiveUserMessage(flushedTail, canonical, hasContent);
+  const matchedClientMessageId = reconciled.matched
+    ? reconciled.message.clientMessageId
+    : undefined;
+  return {
+    tail: reconciled.items,
+    head: flushedHead,
+    changedTail: flushedTail !== tail || reconciled.items !== flushedTail,
+    changedHead: flushedHead !== head,
+    acknowledgedClientMessageIds: matchedClientMessageId ? [matchedClientMessageId] : [],
+  };
 }
 
 /**
@@ -1098,14 +2332,25 @@ export function applyStreamEvent(params: {
   event: AgentStreamEventPayload;
   timestamp: Date;
   source?: StreamUpdateSource;
+  timelineCursor?: TimelinePosition;
+  unmatchedUserMessageInsert?: "tail" | "head";
 }): ApplyStreamEventResult {
   const { tail, head, event, timestamp } = params;
   const source = params.source ?? "live";
+  const canonicalUserResult = applyCanonicalUserMessageEvent({
+    tail,
+    head,
+    event,
+    timestamp,
+    source,
+    timelineCursor: params.timelineCursor,
+    unmatchedInsert: params.unmatchedUserMessageInsert,
+  });
+  if (canonicalUserResult) return canonicalUserResult;
   let nextTail = tail;
   let nextHead = head;
   let changedTail = false;
   let changedHead = false;
-
   const flushHead = () => {
     if (nextHead.length === 0) {
       return;
@@ -1133,45 +2378,55 @@ export function applyStreamEvent(params: {
   const incomingKind = getEventItemKind(event);
 
   // Check if we need to flush head before processing this event
-  if (shouldFlushHead(nextHead, incomingKind)) {
+  if (
+    shouldFlushHead({
+      head: nextHead,
+      incomingKind,
+      event,
+    })
+  ) {
     flushHead();
   }
 
-  const tailAssistant = getTailAssistantToResume({
+  const resumeIndex = getTailResumeIndex({
+    timelineCursor: params.timelineCursor,
     incomingKind,
     event,
     nextHead,
-    tailAssistant: nextTail.at(-1),
+    tail: nextTail,
+    source,
   });
-  if (tailAssistant) {
-    nextTail = nextTail.slice(0, -1);
-    nextHead = [tailAssistant];
+  if (resumeIndex >= 0) {
+    // Move any steers with the reply so the reply stays above them as it streams.
+    nextHead = nextTail.slice(resumeIndex);
+    nextTail = nextTail.slice(0, resumeIndex);
     changedTail = true;
     changedHead = true;
   }
 
   // For streamable kinds, apply to head
   if (incomingKind !== null && isStreamableKind(incomingKind)) {
-    const reduced = reduceStreamUpdate(nextHead, event, timestamp, { source });
+    const reservedItemIds =
+      incomingKind === "assistant_message" && getActiveAssistantHeadIndex(nextHead) < 0
+        ? new Set(nextTail.map((item) => item.id))
+        : undefined;
+    const reduced = reduceStreamUpdate(nextHead, event, timestamp, {
+      source,
+      reservedItemIds,
+      timelineCursor: params.timelineCursor,
+    });
     if (reduced !== nextHead) {
       nextHead = reduced;
       changedHead = true;
-    }
-    if (incomingKind === "assistant_message") {
-      const promoted = promoteCompletedAssistantBlocks({
-        tail: nextTail,
-        head: nextHead,
-      });
-      nextTail = promoted.tail;
-      nextHead = promoted.head;
-      changedTail = changedTail || promoted.changedTail;
-      changedHead = changedHead || promoted.changedHead;
     }
     return { tail: nextTail, head: nextHead, changedTail, changedHead };
   }
 
   // For non-streamable kinds or non-timeline events, apply to tail
-  const reduced = reduceStreamUpdate(nextTail, event, timestamp, { source });
+  const reduced = reduceStreamUpdate(nextTail, event, timestamp, {
+    source,
+    timelineCursor: params.timelineCursor,
+  });
   if (reduced !== nextTail) {
     nextTail = reduced;
     changedTail = true;

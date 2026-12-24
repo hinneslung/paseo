@@ -6,15 +6,22 @@ import { TerminalProfileEditModal, type ProfileDraft } from "./terminal-profile-
 
 const { theme } = vi.hoisted(() => ({
   theme: {
-    spacing: { 2: 8, 3: 12, 4: 16 },
+    spacing: { 0.5: 2, 1: 4, 2: 8, 3: 12, 4: 16, 6: 24 },
+    fontFamily: { mono: "monospace" },
     fontSize: { sm: 13, base: 15, xs: 11 },
     fontWeight: { medium: 500 },
-    borderRadius: { lg: 8 },
+    borderRadius: { md: 6, lg: 8, xl: 12 },
+    borderWidth: { 1: 1 },
+    opacity: { 50: 0.5 },
     colors: {
       surface2: "#222",
       foreground: "#fff",
       foregroundMuted: "#aaa",
       border: "#555",
+      accent: "#0a84ff",
+      borderAccent: "#555",
+      borderFocus: "#777",
+      interactionHighlight: "rgba(255, 255, 255, 0.08)",
       palette: { red: { 300: "#f87171" } },
     },
   },
@@ -25,6 +32,7 @@ vi.mock("react-native-unistyles", () => ({
     create: (factory: unknown) => (typeof factory === "function" ? factory(theme) : factory),
   },
   useUnistyles: () => ({ theme }),
+  withUnistyles: <T,>(component: T) => component,
 }));
 
 vi.mock("@/constants/platform", () => ({
@@ -73,7 +81,12 @@ vi.mock("@/components/adaptive-modal-sheet", async () => {
       children,
     );
   };
-  const AdaptiveTextInput = ReactModule.forwardRef<HTMLInputElement, Record<string, unknown>>(
+  return { AdaptiveModalSheet };
+});
+
+vi.mock("@/components/ui/text-input", async () => {
+  const ReactModule = await import("react");
+  const EditingTextInput = ReactModule.forwardRef<HTMLInputElement, Record<string, unknown>>(
     (props, ref) => {
       const p = props as {
         initialValue?: string;
@@ -104,7 +117,7 @@ vi.mock("@/components/adaptive-modal-sheet", async () => {
       });
     },
   );
-  return { AdaptiveModalSheet, AdaptiveTextInput };
+  return { EditingTextInput };
 });
 
 vi.mock("@/components/ui/button", async () => {

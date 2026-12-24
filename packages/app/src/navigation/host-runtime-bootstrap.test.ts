@@ -1,121 +1,128 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
-  resolveHostIndexRoute,
   resolveStartupBlocker,
   resolveStartupNavigationReady,
+  resolveHostIndexRoute,
   resolveStartupRoute,
-  shouldRunStartupGiveUpTimer,
   startHostRuntimeBootstrap,
+  bindHostRuntimeAppState,
 } from "./host-runtime-bootstrap";
-
-function createFakeStore() {
-  return { boot: vi.fn() };
-}
-
-function createFakeDaemonStartService() {
-  return {
-    start: vi.fn(async () => ({ ok: true as const })),
-  };
-}
+import type { DaemonStartResult, StartDaemonIfEnabledInput } from "@/runtime/daemon-start-service";
 
 describe("startHostRuntimeBootstrap", () => {
-  it("fires boot and daemon-start without awaiting the daemon-start promise", () => {
+  it("boots the host registry and starts the managed-daemon decision independently", async () => {
     const events: string[] = [];
+    const shouldStartDaemon = async () => true;
     const store = {
-      boot: vi.fn(() => {
+      boot: async () => {
         events.push("boot");
-      }),
+      },
     };
+    const receivedDecisions: Array<Promise<boolean>> = [];
     const daemonStartService = {
-      start: vi.fn(async () => {
-        events.push("daemon-start");
+      startIfEnabled: async (input: StartDaemonIfEnabledInput) => {
+        receivedDecisions.push(
+          Promise.resolve(
+            typeof input.shouldStart === "boolean" ? input.shouldStart : input.shouldStart(),
+          ),
+        );
+        events.push("daemon-start-decision");
         return { ok: true as const };
-      }),
+      },
     };
 
     startHostRuntimeBootstrap({
       store,
       daemonStartService,
-      shouldStartDaemon: true,
+      shouldStartDaemon,
     });
 
-    expect(store.boot).toHaveBeenCalledTimes(1);
-    expect(daemonStartService.start).toHaveBeenCalledTimes(1);
-    expect(events).toEqual(["boot", "daemon-start"]);
+    expect(events).toEqual(["boot", "daemon-start-decision"]);
+    expect(await receivedDecisions[0]).toBe(true);
+    expect(events).toEqual(["boot", "daemon-start-decision"]);
   });
 
-  it("skips daemon-start when shouldStartDaemon is false", () => {
-    const store = createFakeStore();
-    const daemonStartService = createFakeDaemonStartService();
+  it("loads the registry before evaluating managed-daemon startup", async () => {
+    const events: string[] = [];
+    let resolveBoot!: () => void;
+    const booted = new Promise<void>((resolve) => {
+      resolveBoot = resolve;
+    });
+    const store = {
+      boot: () => {
+        events.push("boot");
+        return booted;
+      },
+    };
+    let startFinished!: Promise<DaemonStartResult>;
+    const daemonStartService = {
+      startIfEnabled: (input: StartDaemonIfEnabledInput) => {
+        events.push("daemon-start-service");
+        startFinished = (async () => {
+          const shouldStart =
+            typeof input.shouldStart === "boolean" ? input.shouldStart : await input.shouldStart();
+          events.push(`decision:${shouldStart}`);
+          return { ok: true as const };
+        })();
+        return startFinished;
+      },
+    };
 
     startHostRuntimeBootstrap({
       store,
       daemonStartService,
+      shouldStartDaemon: () => {
+        events.push("evaluate-daemon-setting");
+        return true;
+      },
+    });
+
+    await Promise.resolve();
+    expect(events).toEqual(["boot", "daemon-start-service"]);
+
+    resolveBoot();
+    await startFinished;
+    expect(events).toEqual([
+      "boot",
+      "daemon-start-service",
+      "evaluate-daemon-setting",
+      "decision:true",
+    ]);
+  });
+
+  it("settles once the registry boot and the managed-daemon start have both finished", async () => {
+    let resolveBoot!: () => void;
+    let resolveDaemonStart!: (result: DaemonStartResult) => void;
+    let settled = false;
+
+    const bootstrap = startHostRuntimeBootstrap({
+      store: {
+        boot: () =>
+          new Promise<void>((resolve) => {
+            resolveBoot = resolve;
+          }),
+      },
+      daemonStartService: {
+        startIfEnabled: () =>
+          new Promise<DaemonStartResult>((resolve) => {
+            resolveDaemonStart = resolve;
+          }),
+      },
       shouldStartDaemon: false,
     });
-
-    expect(store.boot).toHaveBeenCalledTimes(1);
-    expect(daemonStartService.start).not.toHaveBeenCalled();
-  });
-
-  it("skips daemon-start when the startup gate resolves false", async () => {
-    const store = createFakeStore();
-    const daemonStartService = createFakeDaemonStartService();
-
-    startHostRuntimeBootstrap({
-      store,
-      daemonStartService,
-      shouldStartDaemon: async () => false,
+    void bootstrap.then(() => {
+      settled = true;
+      return;
     });
+
+    resolveBoot();
     await Promise.resolve();
+    await Promise.resolve();
+    expect(settled).toBe(false);
 
-    expect(store.boot).toHaveBeenCalledTimes(1);
-    expect(daemonStartService.start).not.toHaveBeenCalled();
-  });
-
-  it("surfaces gate rejection to onGateError without starting the daemon", async () => {
-    const store = createFakeStore();
-    const daemonStartService = createFakeDaemonStartService();
-    const onGateError = vi.fn();
-
-    startHostRuntimeBootstrap({
-      store,
-      daemonStartService,
-      shouldStartDaemon: async () => {
-        throw new Error("settings file unreadable");
-      },
-      onGateError,
-    });
-    await vi.waitFor(() => {
-      expect(onGateError).toHaveBeenCalledTimes(1);
-    });
-
-    expect(daemonStartService.start).not.toHaveBeenCalled();
-    expect(onGateError).toHaveBeenCalledWith(expect.stringContaining("settings file unreadable"));
-  });
-
-  it("does not await the daemon-start promise", () => {
-    const store = createFakeStore();
-    let resolveStart: ((value: { ok: true }) => void) | undefined;
-    const daemonStartService = {
-      start: vi.fn(
-        () =>
-          new Promise<{ ok: true }>((resolve) => {
-            resolveStart = resolve;
-          }),
-      ),
-    };
-
-    startHostRuntimeBootstrap({
-      store,
-      daemonStartService,
-      shouldStartDaemon: true,
-    });
-
-    expect(store.boot).toHaveBeenCalledTimes(1);
-    expect(daemonStartService.start).toHaveBeenCalledTimes(1);
-
-    resolveStart?.({ ok: true });
+    resolveDaemonStart({ ok: false, error: "daemon failed to start" });
+    await bootstrap;
+    expect(settled).toBe(true);
   });
 });
 
@@ -127,18 +134,11 @@ describe("startup blocking policy", () => {
     daemonStartError: null,
   };
 
-  it("runs the give-up timer when no startup blocker is active", () => {
+  it("does not block navigation when no startup blocker is active", () => {
     const blocker = resolveStartupBlocker(noBlockerInput);
 
     expect(blocker).toEqual({ kind: "none" });
     expect(resolveStartupNavigationReady({ startupBlocker: blocker })).toBe(true);
-    expect(
-      shouldRunStartupGiveUpTimer({
-        startupBlocker: blocker,
-        anyOnlineHostServerId: null,
-        hasGivenUpWaitingForHost: false,
-      }),
-    ).toBe(true);
   });
 
   it("blocks navigation while desktop is starting the managed daemon", () => {
@@ -150,13 +150,6 @@ describe("startup blocking policy", () => {
 
     expect(blocker).toEqual({ kind: "managed-daemon-starting" });
     expect(resolveStartupNavigationReady({ startupBlocker: blocker })).toBe(false);
-    expect(
-      shouldRunStartupGiveUpTimer({
-        startupBlocker: blocker,
-        anyOnlineHostServerId: null,
-        hasGivenUpWaitingForHost: false,
-      }),
-    ).toBe(false);
   });
 
   it("unblocks navigation when any host is online", () => {
@@ -183,13 +176,6 @@ describe("startup blocking policy", () => {
       message: "daemon failed to start",
     });
     expect(resolveStartupNavigationReady({ startupBlocker: blocker })).toBe(true);
-    expect(
-      shouldRunStartupGiveUpTimer({
-        startupBlocker: blocker,
-        anyOnlineHostServerId: null,
-        hasGivenUpWaitingForHost: false,
-      }),
-    ).toBe(false);
   });
 });
 
@@ -203,7 +189,8 @@ describe("resolveStartupRoute", () => {
     workspaceSelection: null,
     workspaceSelectionStatus: "unknown" as const,
     isWorkspaceSelectionLoaded: true,
-    hasGivenUpWaitingForHost: false,
+    isWaitingForHost: true,
+    isWaitingForSetup: false,
   };
   const baseHostInput = {
     route: { kind: "host" as const, serverId: "server-saved" },
@@ -246,12 +233,12 @@ describe("resolveStartupRoute", () => {
         ...baseIndexInput,
         hostRegistryStatus: "loading",
         workspaceSelection: { serverId: "server-1", workspaceId: "workspace-a" },
-        hasGivenUpWaitingForHost: true,
+        isWaitingForHost: false,
       }),
     ).toEqual({ kind: "splash" });
   });
 
-  it("restores the saved workspace only after the host registry proves the host exists", () => {
+  it("enters the host boundary for saved workspace restore after the host registry proves the host exists", () => {
     expect(
       resolveStartupRoute({
         ...baseIndexInput,
@@ -259,7 +246,33 @@ describe("resolveStartupRoute", () => {
         workspaceSelection: { serverId: "server-1", workspaceId: "workspace-a" },
         workspaceSelectionStatus: "exists",
       }),
-    ).toEqual({ kind: "redirect", href: "/h/server-1/workspace/workspace-a" });
+    ).toEqual({ kind: "redirect", href: "/h/server-1" });
+  });
+
+  it("waits for the pinned host instead of opening the folder on another online host", () => {
+    const input = {
+      ...baseIndexInput,
+      hosts: [{ serverId: "saved" }, { serverId: "bridge" }],
+      anyOnlineHostServerId: "saved",
+      workspaceSelection: { serverId: "saved", workspaceId: "old" },
+    };
+    expect(resolveStartupRoute({ ...input, pinnedServerId: null })).toEqual({ kind: "splash" });
+    expect(resolveStartupRoute({ ...input, pinnedServerId: "bridge" })).toEqual({
+      kind: "redirect",
+      href: "/h/bridge",
+    });
+  });
+
+  it("restores the last workspace host even when a different host is already online", () => {
+    expect(
+      resolveStartupRoute({
+        ...baseIndexInput,
+        hosts: [{ serverId: "server-offline" }, { serverId: "server-online" }],
+        anyOnlineHostServerId: "server-online",
+        workspaceSelection: { serverId: "server-offline", workspaceId: "workspace-a" },
+        workspaceSelectionStatus: "unknown",
+      }),
+    ).toEqual({ kind: "redirect", href: "/h/server-offline" });
   });
 
   it("does not restore a saved workspace after workspace hydration proves it is missing", () => {
@@ -279,7 +292,7 @@ describe("resolveStartupRoute", () => {
         ...baseIndexInput,
         workspaceSelection: { serverId: "server-saved", workspaceId: "workspace-a" },
         hosts: [{ serverId: "server-next" }],
-        hasGivenUpWaitingForHost: true,
+        isWaitingForHost: false,
       }),
     ).toEqual({ kind: "redirect", href: "/h/server-next" });
   });
@@ -293,21 +306,52 @@ describe("resolveStartupRoute", () => {
     ).toEqual({ kind: "redirect", href: "/h/srv-desktop" });
   });
 
+  it("holds the splash over the empty home while setup may still open", () => {
+    expect(
+      resolveStartupRoute({
+        ...baseIndexInput,
+        hosts: [{ serverId: "srv-desktop" }],
+        anyOnlineHostServerId: "srv-desktop",
+        isWaitingForSetup: true,
+      }),
+    ).toEqual({ kind: "splash" });
+  });
+
+  it("restores a saved workspace without waiting for setup", () => {
+    expect(
+      resolveStartupRoute({
+        ...baseIndexInput,
+        hosts: [{ serverId: "server-1" }],
+        workspaceSelection: { serverId: "server-1", workspaceId: "workspace-a" },
+        isWaitingForSetup: true,
+      }),
+    ).toEqual({ kind: "redirect", href: "/h/server-1" });
+  });
+
   it("keeps a known connecting host in app-owned routing instead of showing welcome", () => {
     expect(
       resolveStartupRoute({
         ...baseIndexInput,
         hosts: [{ serverId: "server-saved" }],
-        hasGivenUpWaitingForHost: true,
+        isWaitingForHost: false,
       }),
     ).toEqual({ kind: "redirect", href: "/h/server-saved" });
   });
 
-  it("shows welcome after root startup gives up and no host exists", () => {
+  it("holds the splash while a startup host source can still add a host", () => {
     expect(
       resolveStartupRoute({
         ...baseIndexInput,
-        hasGivenUpWaitingForHost: true,
+        isWaitingForHost: true,
+      }),
+    ).toEqual({ kind: "splash" });
+  });
+
+  it("shows welcome as soon as no host exists and none can still arrive", () => {
+    expect(
+      resolveStartupRoute({
+        ...baseIndexInput,
+        isWaitingForHost: false,
       }),
     ).toEqual({ kind: "redirect", href: "/welcome" });
   });
@@ -339,14 +383,24 @@ describe("resolveStartupRoute", () => {
     ).toEqual({ kind: "render" });
   });
 
-  it("sends removed host routes to a saved host instead of welcome", () => {
+  it("re-enters the pinned host after a bridge moves, even if the previous host still exists", () => {
+    expect(
+      resolveStartupRoute({
+        ...baseHostInput,
+        hosts: [{ serverId: "server-saved" }, { serverId: "replacement" }],
+        pinnedServerId: "replacement",
+      }),
+    ).toEqual({ kind: "redirect", href: "/h/replacement" });
+  });
+
+  it("sends removed host routes to the new workspace screen for a saved host instead of welcome", () => {
     expect(
       resolveStartupRoute({
         ...baseHostInput,
         route: { kind: "host", serverId: "server-removed" },
         hosts: [{ serverId: "server-next" }],
       }),
-    ).toEqual({ kind: "redirect", href: "/h/server-next/open-project" });
+    ).toEqual({ kind: "redirect", href: "/new?serverId=server-next" });
   });
 
   it("shows welcome from a host route only after the registry proves no hosts exist", () => {
@@ -360,7 +414,7 @@ describe("resolveStartupRoute", () => {
 });
 
 describe("resolveHostIndexRoute", () => {
-  it("restores the remembered workspace when the host index is reopened for the same host", () => {
+  it("restores the remembered workspace when the host index opens for the same host", () => {
     expect(
       resolveHostIndexRoute({
         serverId: "server-saved",
@@ -380,23 +434,66 @@ describe("resolveHostIndexRoute", () => {
     ).toEqual("/h/server-saved/workspace/workspace-a");
   });
 
-  it("opens project selection when the remembered workspace is proven missing", () => {
+  it("opens new workspace for the host when the remembered workspace is proven missing", () => {
     expect(
       resolveHostIndexRoute({
         serverId: "server-saved",
         workspaceSelection: { serverId: "server-saved", workspaceId: "workspace-a" },
         workspaceSelectionStatus: "missing",
       }),
-    ).toEqual("/h/server-saved/open-project");
+    ).toEqual("/new?serverId=server-saved");
   });
 
-  it("opens project selection when the remembered workspace belongs to another host", () => {
+  it("opens new workspace for the host when the remembered workspace belongs to another host", () => {
     expect(
       resolveHostIndexRoute({
         serverId: "server-saved",
         workspaceSelection: { serverId: "server-other", workspaceId: "workspace-a" },
         workspaceSelectionStatus: "exists",
       }),
-    ).toEqual("/h/server-saved/open-project");
+    ).toEqual("/new?serverId=server-saved");
   });
+
+  it("opens new workspace for the host when no workspace is remembered", () => {
+    expect(
+      resolveHostIndexRoute({
+        serverId: "server-saved",
+        workspaceSelection: null,
+        workspaceSelectionStatus: "unknown",
+      }),
+    ).toEqual("/new?serverId=server-saved");
+  });
+});
+
+describe("host runtime app lifecycle", () => {
+  it.each(["inactive", "background"] as const)(
+    "applies initial visibility and forwards lifecycle changes when mounted %s",
+    (currentState) => {
+      const visibility: boolean[] = [];
+      let listener: ((state: "active" | "inactive" | "background") => void) | undefined;
+      let subscribed = true;
+      const dispose = bindHostRuntimeAppState(
+        { setAppVisible: (visible) => visibility.push(visible) },
+        {
+          currentState,
+          addEventListener: (_event, handler) => {
+            listener = handler;
+            return {
+              remove: () => {
+                subscribed = false;
+              },
+            };
+          },
+        },
+      );
+      expect(visibility).toEqual([false]);
+      listener?.("active");
+      listener?.("inactive");
+      listener?.("background");
+      listener?.("active");
+      expect(visibility).toEqual([false, true, false, false, true]);
+      dispose();
+      expect(subscribed).toBe(false);
+    },
+  );
 });

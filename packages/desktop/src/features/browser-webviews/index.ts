@@ -1,75 +1,207 @@
 import { webContents as allWebContents, type WebContents } from "electron";
+import { getBrowserPartition, parseBrowserPartition } from "../browser-partition.js";
 import {
   BROWSER_NEW_TAB_REQUEST_EVENT,
-  handleBrowserWindowOpenRequest,
+  buildBrowserPopupWebPreferences,
+  decideBrowserWindowOpenRequest,
   isAllowedBrowserWebviewUrl,
+  PendingBrowserWindowOpenRequests,
 } from "./window-open.js";
+import { PaseoBrowserWebviewRegistry, type BrowserWorkspaceScope } from "./registry.js";
 
-export { BROWSER_NEW_TAB_REQUEST_EVENT, handleBrowserWindowOpenRequest };
+export {
+  BROWSER_NEW_TAB_REQUEST_EVENT,
+  buildBrowserPopupWebPreferences,
+  decideBrowserWindowOpenRequest,
+  PendingBrowserWindowOpenRequests,
+};
+export type { BrowserWorkspaceScope };
 
-const browserIdsByWebContentsId = new Map<number, string>();
-let workspaceActiveBrowserId: string | null = null;
+const browserRegistry = new PaseoBrowserWebviewRegistry();
 
-function getBrowserIdFromWebviewPartition(partition: string | undefined): string | null {
-  const prefix = "persist:paseo-browser-";
-  if (!partition?.startsWith(prefix)) {
-    return null;
-  }
-  const browserId = partition.slice(prefix.length).trim();
-  return browserId.length > 0 ? browserId : null;
+interface BrowserWebContentsIdentity {
+  readonly id: number;
+  isDestroyed(): boolean;
 }
 
-export function readBrowserIdFromWebviewAttach(input: {
+interface RegisteredBrowserWebContents extends BrowserWebContentsIdentity {
+  readonly hostWebContents: BrowserWebContentsIdentity | null;
+  readonly session: object;
+  once(event: "destroyed", listener: () => void): void;
+}
+
+interface AttachedBrowserRegistration extends BrowserWorkspaceScope {
+  browserId: string;
+  webContentsId: number;
+}
+
+interface RegisterAttachedBrowserInput extends AttachedBrowserRegistration {
+  sender: BrowserWebContentsIdentity;
+  partition: string;
+  sessionFromPartition(partition: string): object;
+  isAllowedHostSession?: (session: object) => boolean;
+  findWebContents(webContentsId: number): RegisteredBrowserWebContents | null;
+}
+
+export function isPaseoBrowserWebviewAttach(input: {
   src?: string;
   partition?: string;
-}): string | null {
+  isAllowedHostPartition?: (partition: string) => boolean;
+}): boolean {
   if (!isAllowedBrowserWebviewUrl(input.src)) {
-    return null;
+    return false;
   }
-  return getBrowserIdFromWebviewPartition(input.partition);
+  const parsed = parseBrowserPartition(input.partition);
+  if (!parsed || !input.partition) {
+    return false;
+  }
+  // A host-routed partition attaches only once main bound its session to the host proxy.
+  return parsed.route === "local" || (input.isAllowedHostPartition?.(input.partition) ?? false);
 }
 
 export function listRegisteredPaseoBrowserIds(): string[] {
-  return Array.from(new Set(browserIdsByWebContentsId.values())).sort();
+  return browserRegistry.listBrowserIds();
 }
 
-export function registerPaseoBrowserWebContents(contents: WebContents, browserId: string): void {
-  browserIdsByWebContentsId.set(contents.id, browserId);
+export function getPaseoBrowserWebviewRegistry(): PaseoBrowserWebviewRegistry {
+  return browserRegistry;
+}
+
+export function preparePaseoBrowserWebContents(contents: RegisteredBrowserWebContents): void {
+  const webContentsId = contents.id;
+  // Preserve Chromium throttling when the host window is hidden. Browser
+  // residency and screenshot capture do not require a lifetime override.
   contents.once("destroyed", () => {
-    browserIdsByWebContentsId.delete(contents.id);
-    if (workspaceActiveBrowserId === browserId) {
-      workspaceActiveBrowserId = null;
-    }
+    browserRegistry.unregisterWebContents(webContentsId);
   });
 }
 
-export function getPaseoBrowserIdForWebContents(contents: WebContents | null): string | null {
+export function registerAttachedPaseoBrowser(input: RegisterAttachedBrowserInput): boolean {
+  const serverId = input.serverId.trim();
+  const workspaceId = input.workspaceId.trim();
+  const browserId = input.browserId.trim();
+  if (!serverId || !workspaceId || !browserId) {
+    return false;
+  }
+  const guest = input.findWebContents(input.webContentsId);
+  if (!guest || guest.isDestroyed() || guest.hostWebContents !== input.sender) {
+    return false;
+  }
+  const parsed = parseBrowserPartition(input.partition);
+  if (!parsed || guest.session !== input.sessionFromPartition(input.partition)) {
+    return false;
+  }
+  if (parsed.route === "host") {
+    const expectedPartition = getBrowserPartition({ kind: "host", serverId }, parsed.profileSlug);
+    if (
+      input.partition !== expectedPartition ||
+      !(input.isAllowedHostSession?.(guest.session) ?? false)
+    ) {
+      return false;
+    }
+  }
+
+  browserRegistry.registerWebContents({
+    webContentsId: input.webContentsId,
+    browserId,
+    hostWebContentsId: input.sender.id,
+  });
+  browserRegistry.registerWorkspace({
+    browserId,
+    serverId,
+    workspaceId,
+  });
+  return true;
+}
+
+export function getPaseoBrowserIdForWebContents(
+  contents: BrowserWebContentsIdentity | null,
+): string | null {
   if (!contents || contents.isDestroyed()) {
     return null;
   }
-  return browserIdsByWebContentsId.get(contents.id) ?? null;
+  return browserRegistry.getBrowserIdForWebContents(contents.id);
 }
 
-export function setWorkspaceActivePaseoBrowserId(browserId: string | null): void {
-  workspaceActiveBrowserId = browserId;
+export function unregisterPaseoBrowser(browserId: string): void {
+  browserRegistry.unregisterBrowser(browserId);
 }
 
-export function getPaseoBrowserWebContents(browserId: string): WebContents | null {
-  for (const [contentsId, registeredBrowserId] of browserIdsByWebContentsId) {
-    if (registeredBrowserId !== browserId) continue;
-    const contents = allWebContents.fromId(contentsId);
-    if (contents && !contents.isDestroyed()) {
-      return contents;
-    }
+export function unregisterPaseoBrowserFromHost(hostWebContentsId: number, browserId: string): void {
+  browserRegistry.unregisterBrowserFromHost(hostWebContentsId, browserId);
+}
+
+export function unregisterPaseoBrowserHost(hostWebContentsId: number): void {
+  browserRegistry.unregisterHostWebContents(hostWebContentsId);
+}
+
+export function getPaseoBrowserScope(browserId: string): BrowserWorkspaceScope | null {
+  return browserRegistry.getScope(browserId);
+}
+
+export function listRegisteredPaseoBrowserIdsForWorkspace(scope: BrowserWorkspaceScope): string[] {
+  return browserRegistry.listBrowserIdsForWorkspace(scope);
+}
+
+export function setWorkspaceActivePaseoBrowserId(input: {
+  hostWebContentsId: number;
+  serverId: string;
+  workspaceId: string;
+  browserId: string | null;
+}): void {
+  browserRegistry.setWorkspaceActiveBrowser(input);
+}
+
+export function getWorkspaceActivePaseoBrowserId(scope: BrowserWorkspaceScope): string | null {
+  return browserRegistry.getMostRecentActiveBrowserIdForWorkspace(scope);
+}
+
+export function getWorkspaceActivePaseoBrowserIdForHostWindow(
+  scope: BrowserWorkspaceScope,
+  hostWebContentsId: number,
+): string | null {
+  return browserRegistry.getActiveBrowserIdForWorkspaceInHostWindow(hostWebContentsId, scope);
+}
+
+export function getPaseoBrowserWebContentsForHostWindow(
+  browserId: string,
+  hostWebContentsId: number,
+): WebContents | null {
+  const contentsId = browserRegistry.getWebContentsIdForBrowserInHostWindow(
+    hostWebContentsId,
+    browserId,
+  );
+  if (contentsId === null) {
+    return null;
   }
+  const contents = allWebContents.fromId(contentsId);
+  if (contents && !contents.isDestroyed()) {
+    return contents;
+  }
+  browserRegistry.unregisterWebContents(contentsId);
   return null;
 }
 
-export function getWorkspaceActivePaseoBrowserWebContents(): WebContents | null {
-  if (!workspaceActiveBrowserId) {
+export function getActivePaseoBrowserWebContentsForHostWindow(
+  hostWebContentsId: number,
+): WebContents | null {
+  const browserId = browserRegistry.getActiveBrowserIdForHostWindow(hostWebContentsId);
+  if (!browserId) {
     return null;
   }
-  return getPaseoBrowserWebContents(workspaceActiveBrowserId);
+  const contentsId = browserRegistry.getWebContentsIdForBrowserInHostWindow(
+    hostWebContentsId,
+    browserId,
+  );
+  if (contentsId === null) {
+    return null;
+  }
+  const contents = allWebContents.fromId(contentsId);
+  if (contents && !contents.isDestroyed()) {
+    return contents;
+  }
+  browserRegistry.unregisterWebContents(contentsId);
+  return null;
 }
 
 function preventUnsafeBrowserWebviewNavigation(

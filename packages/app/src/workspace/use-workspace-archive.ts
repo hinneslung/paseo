@@ -1,138 +1,322 @@
-import { useCallback } from "react";
+import { useCallback, useMemo, useRef, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
+import type { WorkspaceArchiveWarning } from "@getpaseo/protocol/messages";
+import type { ToastApi } from "@/components/toast-host";
 import { getHostRuntimeStore } from "@/runtime/host-runtime";
 import { useToast } from "@/contexts/toast-context";
-import { useCheckoutGitActionsStore } from "@/git/actions-store";
 import {
   confirmRiskyWorktreeArchive,
-  DEFAULT_WORKTREE_ARCHIVE_WARNING_LABELS,
+  createWorktreeArchiveWarningLabels,
+  readWorktreeArchiveRisk,
   type WorktreeArchiveWarningLabels,
 } from "@/git/worktree-archive-warning";
+import { i18n } from "@/i18n/i18next";
 import type { WorkspaceDescriptor } from "@/stores/session-store";
-import { archiveWorkspaceOptimistically } from "@/workspace/workspace-archive";
-import { requireWorkspaceDirectory } from "@/utils/workspace-directory";
+import { useWorkspaceLayoutStore } from "@/stores/workspace-layout-store";
+import { buildWorkspaceTabPersistenceKey } from "@/workspace-tabs/model";
+import { getCurrentWorkspaceArchiveImpact } from "@/workspace/archive-impact";
+import {
+  archiveWorkspaceWithUndo,
+  presentWorkspaceDirectoryLeftBehindNotice,
+  supportsWorkspaceArchiveUndo,
+} from "@/workspace/archive-undo";
+import { parseWorkspaceRef } from "@/workspace/ref";
+import {
+  confirmWorkspaceArchiveWarnings,
+  describeWorkspaceArchiveWarning,
+  inspectWorkspaceArchiveWarnings,
+  supportsWorkspaceArchiveWarnings,
+} from "@/workspace/archive-warnings";
+import {
+  archiveWorkspaceOptimistically,
+  isWorkspaceArchiveAttemptPending,
+  isWorkspaceArchiveIndicatorVisible,
+  runWorkspaceArchiveAttempt,
+  subscribeWorkspaceArchiveAttempts,
+  WorkspaceArchiveBlockedError,
+  type WorkspaceArchiveConfirmContext,
+  type WorkspaceArchiveTarget,
+} from "@/workspace/workspace-archive";
+
+function purgeArchivedWorkspaceState(input: { serverId: string; workspaceId: string }): void {
+  const workspaceKey = buildWorkspaceTabPersistenceKey(input);
+  if (workspaceKey) {
+    useWorkspaceLayoutStore.getState().purgeWorkspace(workspaceKey);
+  }
+}
 
 export interface ArchiveWorkspaceInput {
   serverId: string;
   workspaceId: string;
-  workspaceDirectory: string | null | undefined;
   workspaceKind: WorkspaceDescriptor["workspaceKind"];
+  workspaceDirectory: string;
   name: string;
-  isDirty?: boolean | null;
-  aheadOfOrigin?: number | null;
+  /** Labels the warning's line counts. Whether to warn comes from the host's git state. */
   diffStat?: { additions: number; deletions: number } | null;
   warningLabels?: WorktreeArchiveWarningLabels;
-  onArchiveStarted: () => void;
+  /** Runs once the archive starts, with the workspace being archived. */
+  onArchiveStarted: (workspace: WorkspaceArchiveTarget) => void;
   onSetHiding?: (hiding: boolean) => void;
 }
 
 export interface WorkspaceArchiveController {
   archive: () => void;
+  /** True from the press until the archive starts or you cancel it, wherever it was pressed. */
+  isConfirming: boolean;
+  /** True only after a brief delay while waiting on the host's pre-archive check. */
+  isShowingArchiveIndicator: boolean;
 }
 
-export function useWorkspaceArchive(input: ArchiveWorkspaceInput): WorkspaceArchiveController {
-  const {
-    serverId,
-    workspaceId,
-    workspaceDirectory,
-    workspaceKind,
-    name,
-    isDirty,
-    aheadOfOrigin,
-    diffStat,
-    warningLabels = DEFAULT_WORKTREE_ARCHIVE_WARNING_LABELS,
-    onArchiveStarted,
-    onSetHiding,
-  } = input;
+/** One press of Archive, with everything the archive needs from the screen that pressed it. */
+interface WorkspaceArchiveRequest extends Omit<ArchiveWorkspaceInput, "warningLabels"> {
+  warningLabels: WorktreeArchiveWarningLabels;
+  toast: ToastApi;
+}
+
+type ConfirmArchive = (
+  context: WorkspaceArchiveConfirmContext,
+) => Promise<{ force: boolean } | null>;
+
+function reportArchiveError(request: WorkspaceArchiveRequest, error: unknown): void {
+  request.toast.error(
+    error instanceof Error ? error.message : i18n.t("sidebar.workspace.toasts.archiveFailed"),
+  );
+}
+
+/** Lists the host's warnings. Confirming archives anyway, with `force`. */
+async function confirmHostWarnings(
+  request: WorkspaceArchiveRequest,
+  warnings: readonly WorkspaceArchiveWarning[],
+  context: WorkspaceArchiveConfirmContext,
+): Promise<{ force: boolean } | null> {
+  if (warnings.length === 0) {
+    return { force: false };
+  }
+  const confirmed = await confirmWorkspaceArchiveWarnings(
+    {
+      totalCount: 1,
+      workspaces: [
+        { workspaceName: request.name, reasons: warnings.map(describeWorkspaceArchiveWarning) },
+      ],
+    },
+    { onPromptOpen: context.onAwaitingConfirmation },
+  );
+  return confirmed ? { force: true } : null;
+}
+
+/** Asks the host what archiving would lose, then lists it. */
+async function inspectAndConfirm(
+  request: WorkspaceArchiveRequest,
+  context: WorkspaceArchiveConfirmContext,
+): Promise<{ force: boolean } | null> {
+  const client = getHostRuntimeStore().getClient(request.serverId);
+  if (!client) {
+    request.toast.error(i18n.t("sidebar.workspace.toasts.hostDisconnected"));
+    return null;
+  }
+  let warnings: WorkspaceArchiveWarning[];
+  try {
+    const warningsByWorkspaceId = await inspectWorkspaceArchiveWarnings(client, [
+      request.workspaceId,
+    ]);
+    warnings = warningsByWorkspaceId.get(request.workspaceId) ?? [];
+  } catch (error) {
+    reportArchiveError(request, error);
+    return null;
+  }
+  return confirmHostWarnings(request, warnings, context);
+}
+
+/**
+ * COMPAT(workspaceArchiveWarnings): hosts before v0.22.0 do not check archives. The app reads the
+ * worktree's git status and the running agents itself, and forces only a dirty worktree.
+ * Remove after 2027-06-15.
+ */
+async function confirmWithClientChecks(
+  request: WorkspaceArchiveRequest,
+  context: WorkspaceArchiveConfirmContext,
+): Promise<{ force: boolean } | null> {
+  const { runningAgentCount } = getCurrentWorkspaceArchiveImpact(request);
+  if (request.workspaceKind !== "worktree") {
+    if (runningAgentCount === 0) {
+      return { force: false };
+    }
+    const confirmed = await confirmRiskyWorktreeArchive(
+      { workspaceName: request.name, runningAgentCount },
+      request.warningLabels,
+      { onPromptOpen: context.onAwaitingConfirmation },
+    );
+    return confirmed ? { force: false } : null;
+  }
+  const client = getHostRuntimeStore().getClient(request.serverId);
+  if (!client) {
+    request.toast.error(i18n.t("sidebar.workspace.toasts.hostDisconnected"));
+    return null;
+  }
+  const risk = await readWorktreeArchiveRisk(client, request.workspaceDirectory).catch(
+    (error: unknown) => {
+      reportArchiveError(request, error);
+      return null;
+    },
+  );
+  if (!risk) {
+    return null;
+  }
+  const confirmed = await confirmRiskyWorktreeArchive(
+    {
+      workspaceName: request.name,
+      diffStat: request.diffStat,
+      ...risk,
+      ...(runningAgentCount > 0 ? { runningAgentCount } : {}),
+    },
+    request.warningLabels,
+    { onPromptOpen: context.onAwaitingConfirmation },
+  );
+  return confirmed ? { force: risk.isDirty === true } : null;
+}
+
+function startWorkspaceArchive(request: WorkspaceArchiveRequest, confirm: ConfirmArchive): void {
+  void runWorkspaceArchiveAttempt({
+    workspace: { serverId: request.serverId, workspaceId: request.workspaceId },
+    confirm,
+    archive: (options) => archiveWorkspaceRecord(request, options),
+  });
+}
+
+async function archiveWorkspaceRecord(
+  request: WorkspaceArchiveRequest,
+  options?: { force: boolean },
+): Promise<void> {
+  const { serverId, workspaceId, toast } = request;
+  const client = getHostRuntimeStore().getClient(serverId);
+  if (!client) {
+    toast.error(i18n.t("sidebar.workspace.toasts.hostDisconnected"));
+    return;
+  }
+  const workspace = { serverId, workspaceId };
+  request.onSetHiding?.(true);
+  try {
+    request.onArchiveStarted(workspace);
+    if (supportsWorkspaceArchiveUndo(serverId)) {
+      await archiveWorkspaceWithUndo({
+        client,
+        workspace,
+        force: options?.force,
+        toast,
+        onArchiveCommitted: () => purgeArchivedWorkspaceState(workspace),
+      });
+    } else {
+      // COMPAT(workspaceArchiveUndo): hosts before v0.15.3 cannot undo; remove after 2027-05-06.
+      const outcome = await archiveWorkspaceOptimistically({
+        client,
+        workspace,
+        force: options?.force,
+      });
+      if (outcome.status === "archived" && outcome.directoryLeftBehind) {
+        presentWorkspaceDirectoryLeftBehindNotice(toast, outcome.directoryLeftBehind);
+      }
+      purgeArchivedWorkspaceState(workspace);
+    }
+  } catch (error) {
+    if (error instanceof WorkspaceArchiveBlockedError) {
+      // Something changed on the host after the inspect. The row is back; ask again with the
+      // host's new warnings.
+      startWorkspaceArchive(request, (context) =>
+        confirmHostWarnings(request, error.warnings, context),
+      );
+      return;
+    }
+    reportArchiveError(request, error);
+  } finally {
+    request.onSetHiding?.(false);
+  }
+}
+
+export function useWorkspaceArchive(
+  input: ArchiveWorkspaceInput | null,
+): WorkspaceArchiveController {
+  const targetRef = input ? parseWorkspaceRef(input) : null;
+  const target = input && targetRef ? input : null;
+  const serverId = target?.serverId ?? null;
+  const workspaceId = target?.workspaceId ?? null;
+  const workspaceKind = target?.workspaceKind ?? null;
+  const workspaceDirectory = target?.workspaceDirectory ?? null;
+  const name = target?.name ?? null;
+  const diffStat = target?.diffStat;
+  const customWarningLabels = target?.warningLabels;
+  const onArchiveStarted = target?.onArchiveStarted ?? null;
+  const onSetHiding = target?.onSetHiding;
   const { t } = useTranslation();
   const toast = useToast();
-  const archiveWorktree = useCheckoutGitActionsStore((state) => state.archiveWorktree);
+  const warningLabels = useMemo(
+    () => customWarningLabels ?? createWorktreeArchiveWarningLabels(t),
+    [customWarningLabels, t],
+  );
+  // The archive starts after the host answers and you confirm. By then you may have opened another
+  // workspace, so the redirect reads the selection from the latest render.
+  const onArchiveStartedRef = useRef(onArchiveStarted);
+  onArchiveStartedRef.current = onArchiveStarted;
 
-  const archiveWorktreeRecord = useCallback(() => {
-    let archiveDirectory: string;
-    try {
-      archiveDirectory = requireWorkspaceDirectory({
-        workspaceId,
-        workspaceDirectory,
-      });
-    } catch (error) {
-      toast.error(
-        error instanceof Error
-          ? error.message
-          : t("sidebar.workspace.toasts.workspacePathUnavailable"),
-      );
-      return;
-    }
-    onArchiveStarted();
-    void archiveWorktree({
-      serverId,
-      cwd: archiveDirectory,
-      worktreePath: archiveDirectory,
-      workspaceId,
-    }).catch((error) => {
-      toast.error(
-        error instanceof Error ? error.message : t("sidebar.workspace.toasts.archiveFailed"),
-      );
-    });
-  }, [archiveWorktree, onArchiveStarted, serverId, t, toast, workspaceDirectory, workspaceId]);
-
-  const archiveNonWorktreeRecord = useCallback(async () => {
-    const client = getHostRuntimeStore().getClient(serverId);
-    if (!client) {
-      toast.error(t("sidebar.workspace.toasts.hostDisconnected"));
-      return;
-    }
-    onSetHiding?.(true);
-    try {
-      await archiveWorkspaceOptimistically({
-        client,
-        workspace: {
-          serverId,
-          workspaceId,
-        },
-        afterHide: onArchiveStarted,
-      });
-    } catch (error) {
-      toast.error(
-        error instanceof Error ? error.message : t("sidebar.workspace.toasts.hideFailed"),
-      );
-    } finally {
-      onSetHiding?.(false);
-    }
-  }, [onArchiveStarted, onSetHiding, serverId, t, toast, workspaceId]);
+  const readIsConfirming = useCallback(
+    () => (targetRef ? isWorkspaceArchiveAttemptPending(targetRef) : false),
+    [targetRef],
+  );
+  const isConfirming = useSyncExternalStore(
+    subscribeWorkspaceArchiveAttempts,
+    readIsConfirming,
+    readIsConfirming,
+  );
+  const readIsShowingArchiveIndicator = useCallback(
+    () => (targetRef ? isWorkspaceArchiveIndicatorVisible(targetRef) : false),
+    [targetRef],
+  );
+  const isShowingArchiveIndicator = useSyncExternalStore(
+    subscribeWorkspaceArchiveAttempts,
+    readIsShowingArchiveIndicator,
+    readIsShowingArchiveIndicator,
+  );
 
   const archive = useCallback(() => {
-    void (async () => {
-      if (workspaceKind === "worktree") {
-        const confirmed = await confirmRiskyWorktreeArchive(
-          {
-            worktreeName: name,
-            isDirty,
-            aheadOfOrigin,
-            diffStat,
-          },
-          warningLabels,
-        );
-        if (!confirmed) {
-          return;
-        }
-        archiveWorktreeRecord();
-        return;
-      }
-      await archiveNonWorktreeRecord();
-    })();
+    if (
+      serverId === null ||
+      workspaceId === null ||
+      workspaceKind === null ||
+      workspaceDirectory === null ||
+      name === null
+    ) {
+      return;
+    }
+    const request: WorkspaceArchiveRequest = {
+      serverId,
+      workspaceId,
+      workspaceKind,
+      workspaceDirectory,
+      name,
+      diffStat,
+      warningLabels,
+      toast,
+      onArchiveStarted: (workspace) => onArchiveStartedRef.current?.(workspace),
+      onSetHiding,
+    };
+    const confirm: ConfirmArchive = supportsWorkspaceArchiveWarnings(serverId)
+      ? (context) => inspectAndConfirm(request, context)
+      : (context) => confirmWithClientChecks(request, context);
+    startWorkspaceArchive(request, confirm);
   }, [
-    aheadOfOrigin,
-    archiveNonWorktreeRecord,
-    archiveWorktreeRecord,
     diffStat,
-    isDirty,
     name,
+    onSetHiding,
+    serverId,
+    toast,
     warningLabels,
+    workspaceDirectory,
+    workspaceId,
     workspaceKind,
   ]);
 
   return {
     archive,
+    isConfirming,
+    isShowingArchiveIndicator,
   };
 }

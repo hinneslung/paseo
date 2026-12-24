@@ -202,7 +202,10 @@ it("inherits registered env for the worktree root cwd", async () => {
     ],
   });
 
-  await waitForCondition(() => existsSync(markerPath), 10000);
+  await waitForCondition(
+    () => existsSync(markerPath) && readFileSync(markerPath, "utf8") === "45678",
+    10000,
+  );
   expect(readFileSync(markerPath, "utf8")).toBe("45678");
 });
 
@@ -228,7 +231,10 @@ it("inherits registered env for subdirectories within the worktree", async () =>
     ],
   });
 
-  await waitForCondition(() => existsSync(markerPath), 10000);
+  await waitForCondition(
+    () => existsSync(markerPath) && readFileSync(markerPath, "utf8") === "45679",
+    10000,
+  );
   expect(readFileSync(markerPath, "utf8")).toBe("45679");
 });
 
@@ -449,9 +455,8 @@ it("setTerminalTitle returns false for unknown terminal ids without changing exi
     );
   });
 
-  expect(manager.setTerminalTitle("unknown-id", "x")).toBe(false);
+  await expect(manager.setTerminalTitle("unknown-id", "x")).resolves.toBe(false);
   expect(session.getTitle()).toBe("Existing title");
-  expect(session.getState().title).toBe("Existing title");
   expect(snapshots).toEqual([]);
 
   unsubscribe();
@@ -464,7 +469,7 @@ it("setTerminalTitle returns true and updates the terminal title for existing te
     workspaceId: "ws-test",
   });
 
-  expect(manager.setTerminalTitle(session.id, "x")).toBe(true);
+  await expect(manager.setTerminalTitle(session.id, "x")).resolves.toBe(true);
   expect(session.getTitle()).toBe("x");
 });
 
@@ -604,7 +609,7 @@ it("does not emit workspace contribution event for title-only changes", async ()
   });
 
   const session = await manager.createTerminal({ cwd, workspaceId: "ws-test" });
-  manager.setTerminalTitle(session.id, "New title");
+  await manager.setTerminalTitle(session.id, "New title");
 
   expect(events).toEqual([]);
 

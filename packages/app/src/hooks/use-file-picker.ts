@@ -2,37 +2,17 @@ import { useCallback, useRef } from "react";
 import * as DocumentPicker from "expo-document-picker";
 import { File } from "expo-file-system";
 import { getDesktopHost, isElectronRuntime } from "@/desktop/host";
-import { copyDesktopAttachmentFile } from "@/desktop/attachments/desktop-file-commands";
-import { readDesktopFileBase64 } from "@/desktop/attachments/desktop-preview-url";
 import { isWeb } from "@/constants/platform";
-import { getFileExtension, getMimeTypeFromPath } from "@/attachments/file-types";
+import { getMimeTypeFromPath } from "@/attachments/file-types";
+import { FILE_UPLOAD_MAX_BYTES } from "@/attachments/upload-limit";
+import { i18n } from "@/i18n/i18next";
+import {
+  readDesktopFileBytes,
+  selectedFileFromWebFile,
+  type SelectedFile,
+} from "@/attachments/selected-file";
 
-export interface PickedFile {
-  fileName: string;
-  mimeType: string;
-  bytes: Uint8Array;
-}
-
-function base64ToUint8Array(base64: string): Uint8Array {
-  const binaryString = atob(base64);
-  const bytes = new Uint8Array(binaryString.length);
-  for (let i = 0; i < binaryString.length; i++) {
-    bytes[i] = binaryString.charCodeAt(i);
-  }
-  return bytes;
-}
-
-export async function readDesktopFileBytes(path: string): Promise<Uint8Array> {
-  const { path: managedPath } = await copyDesktopAttachmentFile({
-    attachmentId: crypto.randomUUID(),
-    sourcePath: path,
-    extension: getFileExtension(path).slice(1) || null,
-  });
-  const base64 = await readDesktopFileBase64(managedPath);
-  return base64ToUint8Array(base64);
-}
-
-async function pickFilesWithDesktopDialog(): Promise<PickedFile[] | null> {
+async function pickFilesWithDesktopDialog(): Promise<SelectedFile[] | null> {
   const dialog = getDesktopHost()?.dialog;
   const dialogOpen = dialog?.open;
   if (typeof dialogOpen !== "function") {
@@ -53,29 +33,18 @@ async function pickFilesWithDesktopDialog(): Promise<PickedFile[] | null> {
     return null;
   }
 
-  const result: PickedFile[] = [];
+  const result: SelectedFile[] = [];
 
   for (const filePath of paths) {
     const fileName = filePath.split("/").pop() ?? filePath.split("\\").pop() ?? filePath;
     const mimeType = getMimeTypeFromPath(filePath);
-
-    // Copy into managed storage so we can read it through the existing secure IPC.
-    const { path: managedPath } = await copyDesktopAttachmentFile({
-      attachmentId: crypto.randomUUID(),
-      sourcePath: filePath,
-      extension: getFileExtension(filePath).slice(1) || null,
-    });
-
-    const base64 = await readDesktopFileBase64(managedPath);
-    const bytes = base64ToUint8Array(base64);
-
-    result.push({ fileName, mimeType, bytes });
+    result.push({ fileName, mimeType, readBytes: () => readDesktopFileBytes(filePath) });
   }
 
   return result;
 }
 
-function pickFilesWithWebInput(): Promise<PickedFile[] | null> {
+function pickFilesWithWebInput(): Promise<SelectedFile[] | null> {
   return new Promise((resolve) => {
     const input = document.createElement("input");
     input.type = "file";
@@ -89,16 +58,7 @@ function pickFilesWithWebInput(): Promise<PickedFile[] | null> {
         return;
       }
 
-      const result: PickedFile[] = [];
-      for (const file of files) {
-        const bytes = new Uint8Array(await file.arrayBuffer());
-        result.push({
-          fileName: file.name,
-          mimeType: file.type || getMimeTypeFromPath(file.name),
-          bytes,
-        });
-      }
-      resolve(result);
+      resolve(files.map(selectedFileFromWebFile));
     });
 
     input.addEventListener("cancel", () => {
@@ -115,7 +75,7 @@ function pickFilesWithWebInput(): Promise<PickedFile[] | null> {
   });
 }
 
-async function pickFilesWithDocumentPicker(): Promise<PickedFile[] | null> {
+async function pickFilesWithDocumentPicker(): Promise<SelectedFile[] | null> {
   const result = await DocumentPicker.getDocumentAsync({
     multiple: true,
     copyToCacheDirectory: true,
@@ -125,19 +85,45 @@ async function pickFilesWithDocumentPicker(): Promise<PickedFile[] | null> {
     return null;
   }
 
-  return await Promise.all(
-    result.assets.map(async (asset) => ({
-      fileName: asset.name,
-      mimeType: asset.mimeType ?? getMimeTypeFromPath(asset.name),
-      bytes: await new File(asset.uri).bytes(),
-    })),
-  );
+  return result.assets.map((asset) => selectedFileFromPickerAsset({ asset, files: nativeFiles }));
+}
+
+export interface PickedFileAccess {
+  size(uri: string): number;
+  bytes(uri: string): Promise<Uint8Array>;
+}
+
+const nativeFiles: PickedFileAccess = {
+  size: (uri) => new File(uri).size,
+  bytes: (uri) => new File(uri).bytes(),
+};
+
+export function selectedFileFromPickerAsset(input: {
+  asset: Pick<DocumentPicker.DocumentPickerAsset, "name" | "mimeType" | "size" | "uri">;
+  files: PickedFileAccess;
+}): SelectedFile {
+  const { asset, files } = input;
+  return {
+    fileName: asset.name,
+    mimeType: asset.mimeType ?? getMimeTypeFromPath(asset.name),
+    readBytes: async () => {
+      // Android File.bytes() holds the whole file in the Java heap, so an oversized file must be
+      // rejected before it is read. The picker reports no size on Android when the provider has
+      // none, and 0 on iOS when it cannot stat the file, so fall back to the cached copy.
+      if ((asset.size || files.size(asset.uri)) > FILE_UPLOAD_MAX_BYTES) {
+        throw new Error(
+          i18n.t("composer.errors.fileTooLarge", { size: "50MB", fileName: asset.name }),
+        );
+      }
+      return files.bytes(asset.uri);
+    },
+  };
 }
 
 export function useFilePicker() {
   const isPickingRef = useRef(false);
 
-  const pickFiles = useCallback(async (): Promise<PickedFile[] | null> => {
+  const pickFiles = useCallback(async (): Promise<SelectedFile[] | null> => {
     if (isPickingRef.current) {
       return null;
     }

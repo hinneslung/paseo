@@ -4,10 +4,16 @@ import type {
   AgentCapabilityFlags,
   AgentPromptInput,
   AgentSession,
+  AgentSessionConfig,
   AgentStreamEvent,
   AgentRuntimeInfo,
+  SteerActiveTurnOptions,
+  SteerResult,
+  ImportedTimelineEntry,
 } from "./agent-sdk-types.js";
-import { wrapSessionProvider } from "./provider-registry.js";
+import { buildProviderRegistry, wrapSessionProvider } from "./provider-registry.js";
+import type { AgentClient } from "./agent-sdk-types.js";
+import { createTestLogger } from "../../test-utils/test-logger.js";
 
 type OptionalAgentSessionMethodName = {
   [K in keyof AgentSession]-?: undefined extends AgentSession[K]
@@ -18,10 +24,11 @@ type OptionalAgentSessionMethodName = {
 }[keyof AgentSession];
 
 const OPTIONAL_AGENT_SESSION_METHOD_NAMES = [
+  "steerActiveTurn",
   "listCommands",
   "setModel",
   "setThinkingOption",
-  "setFeature",
+  "applyOptions",
   "revertConversation",
   "revertFiles",
   "revertBoth",
@@ -56,8 +63,12 @@ const RUNTIME_INFO: AgentRuntimeInfo = {
 
 class FakeSession implements AgentSession {
   readonly provider = "claude";
-  readonly id = "session-1";
-  readonly capabilities = CAPABILITIES;
+  id = "session-1";
+  capabilities = CAPABILITIES;
+  initialTimeline: ImportedTimelineEntry[] = [
+    { item: { type: "assistant_message", id: "initial", text: "Provider setup" } },
+  ];
+  readonly steers: Array<{ prompt: AgentPromptInput; options: SteerActiveTurnOptions }> = [];
   readonly features = [];
   readonly recordedCalls: string[] = [];
 
@@ -69,6 +80,15 @@ class FakeSession implements AgentSession {
   async startTurn() {
     this.recordedCalls.push("startTurn");
     return { turnId: "turn-1" };
+  }
+
+  async steerActiveTurn(
+    prompt: AgentPromptInput,
+    options: SteerActiveTurnOptions,
+  ): Promise<SteerResult> {
+    this.recordedCalls.push("steerActiveTurn");
+    this.steers.push({ prompt, options });
+    return { status: "accepted" };
   }
 
   subscribe(_callback: (event: AgentStreamEvent) => void) {
@@ -135,8 +155,8 @@ class FakeSession implements AgentSession {
     this.recordedCalls.push("setThinkingOption");
   }
 
-  async setFeature() {
-    this.recordedCalls.push("setFeature");
+  async applyOptions() {
+    this.recordedCalls.push("applyOptions");
   }
 
   async revertConversation() {
@@ -172,26 +192,126 @@ describe("wrapSessionProvider", () => {
     const session = new FakeSession();
     const wrapped = wrapSessionProvider("custom-claude", session);
 
+    await wrapped.steerActiveTurn?.("follow-up", { expectedTurnId: "turn-1" });
     await wrapped.listCommands?.();
     await wrapped.setModel?.("sonnet");
     await wrapped.setThinkingOption?.("high");
-    await wrapped.setFeature?.("feature-1", true);
+    await wrapped.applyOptions?.({ "feature-1": true });
     await wrapped.revertConversation?.({ messageId: "message-1" });
     await wrapped.revertFiles?.({ messageId: "message-1" });
     await wrapped.revertBoth?.({ messageId: "message-1" });
     const handler = wrapped.tryHandleOutOfBand?.("/compact");
     await handler?.run({ emit: () => {} });
 
+    expect(session.steers).toEqual([
+      { prompt: "follow-up", options: { expectedTurnId: "turn-1" } },
+    ]);
     expect(session.recordedCalls).toEqual([
+      "steerActiveTurn",
       "listCommands",
       "setModel",
       "setThinkingOption",
-      "setFeature",
+      "applyOptions",
       "revertConversation",
       "revertFiles",
       "revertBoth",
       "tryHandleOutOfBand",
       "tryHandleOutOfBand.run",
+    ]);
+  });
+  test("keeps provider-owned session values live", () => {
+    const session = new FakeSession();
+    const wrapped = wrapSessionProvider("custom-claude", session);
+    session.id = "session-2";
+    session.capabilities = { ...CAPABILITIES, supportsMcpServers: false };
+    expect(wrapped.id).toBe("session-2");
+    expect(wrapped.capabilities).toEqual(session.capabilities);
+    expect(wrapped.initialTimeline).toEqual(session.initialTimeline);
+    session.steerActiveTurn = undefined;
+    expect(wrapped.steerActiveTurn).toBeUndefined();
+  });
+
+  test("propagates steering failure without interrupting or replacing the turn", async () => {
+    const error = new Error("Provider steer transport failed");
+    class RejectingSession extends FakeSession {
+      override async steerActiveTurn(): Promise<SteerResult> {
+        throw error;
+      }
+    }
+    const session = new RejectingSession();
+    const wrapped = wrapSessionProvider("custom-claude", session);
+    await expect(wrapped.steerActiveTurn!("follow-up", { expectedTurnId: "turn-1" })).rejects.toBe(
+      error,
+    );
+    expect(session.recordedCalls).toEqual([]);
+  });
+
+  test("leaves steering unavailable when the provider has no implementation", () => {
+    const session: AgentSession = new FakeSession();
+    session.steerActiveTurn = undefined;
+    expect(wrapSessionProvider("custom-claude", session).steerActiveTurn).toBeUndefined();
+  });
+});
+
+describe("wrapClientProvider", () => {
+  test("forwards listCommands with inner provider identity and merged defaults", async () => {
+    const seenConfigs: AgentSessionConfig[] = [];
+    const inner: AgentClient = {
+      provider: "opencode",
+      capabilities: CAPABILITIES,
+      async isAvailable() {
+        return true;
+      },
+      async createSession() {
+        throw new Error("unexpected createSession fallback");
+      },
+      async resumeSession() {
+        throw new Error("not implemented");
+      },
+      async listCommands(config) {
+        seenConfigs.push(config);
+        return [{ name: "status", description: "Show status" }];
+      },
+    };
+
+    const registry = buildProviderRegistry(createTestLogger(), {
+      pluginProviders: {
+        "custom-opencode": {
+          id: "custom-opencode",
+          label: "Custom OpenCode",
+          description: "Wrapped test client",
+          docsUrl: null,
+          requiresConfiguration: false,
+          supportsLaunchWrap: false,
+          modes: [],
+          capabilities: CAPABILITIES,
+          createClient: () => inner,
+          fetchCatalog: async () => ({
+            provider: "custom-opencode",
+            label: "Custom OpenCode",
+            capabilities: CAPABILITIES,
+            models: [],
+          }),
+        } as never,
+      },
+      providerOverrides: {
+        "custom-opencode": {
+          options: { model: "default-model" },
+        } as never,
+      },
+    });
+
+    const wrapped = registry["custom-opencode"]!.createClient(createTestLogger());
+    expect(wrapped.listCommands).toBeDefined();
+    await expect(
+      wrapped.listCommands!({ provider: "custom-opencode", cwd: "/tmp/repo" }),
+    ).resolves.toEqual([{ name: "status", description: "Show status" }]);
+    expect(seenConfigs).toEqual([
+      {
+        provider: "opencode",
+        cwd: "/tmp/repo",
+        providerOptions: { model: "default-model" },
+      },
     ]);
   });
 });

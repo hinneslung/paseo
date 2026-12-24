@@ -1,14 +1,15 @@
+import { AppearanceText as Text } from "@/appearance/text";
 import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
-import { Text, View, type TextStyle } from "react-native";
+import { View, type TextStyle } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
-import type { HighlightToken } from "@getpaseo/highlight";
+import type { HighlightToken } from "@getpaseo/highlight/themes";
 import { isWeb } from "@/constants/platform";
 import { CODE_SURFACE_DATASET } from "@/styles/code-surface";
 import { syntaxTokenStyleFor } from "@/styles/syntax-token-styles";
 import { DEFAULT_MONO_FONT_STACK } from "@/styles/theme";
 import { inlineUnistylesStyle } from "@/styles/unistyles-inline-style";
-import { tokenizeToLines } from "@/utils/highlight-cache";
+import { tokenizeToLines, useHighlightEngine } from "@/utils/highlight-cache";
 import { CHANGED_LINE_INDICES, PREVIEW_AFTER, PREVIEW_BEFORE } from "./preview-snippet";
 
 // Snippets are TypeScript; the cache keys grammar selection off the extension.
@@ -26,6 +27,7 @@ const ZERO_WIDTH = "​";
 type RowType = "context" | "add" | "remove";
 
 interface PreviewOverrides {
+  contentFontSize?: number;
   monoFontFamily?: string;
   codeFontSize?: number;
 }
@@ -63,6 +65,12 @@ function buildCodeOverride(overrides: PreviewOverrides | undefined): TextStyle {
   return inlineUnistylesStyle(style);
 }
 
+function buildContentOverride(overrides: PreviewOverrides | undefined): TextStyle {
+  const fontSize = resolveSizeOverride(overrides?.contentFontSize);
+  if (fontSize === undefined) return {};
+  return inlineUnistylesStyle({ fontSize, lineHeight: Math.round(fontSize * 1.4) });
+}
+
 interface KeyedToken {
   key: string;
   style: string | null;
@@ -95,13 +103,24 @@ function makeRow(
   return { key, type, marker, tokens, fallbackText: text.length > 0 ? text : ZERO_WIDTH };
 }
 
+function tokenizePreviewLines({
+  lines,
+  highlightLoaded,
+}: {
+  lines: readonly string[];
+  highlightLoaded: boolean;
+}): ReturnType<typeof tokenizeToLines> {
+  if (!highlightLoaded) return null;
+  return tokenizeToLines(lines.join("\n"), PREVIEW_EXTENSION);
+}
+
 // Interleave the before/after snippet into a single unified diff: unchanged lines
 // appear once as context; a changed line emits a "-" removed row (from BEFORE)
 // followed by a "+" added row (from AFTER). Tokens are precomputed with stable
 // keys so the renderer never keys off an array index.
-function buildUnifiedRows(): UnifiedRow[] {
-  const beforeLines = tokenizeToLines(PREVIEW_BEFORE.join("\n"), PREVIEW_EXTENSION);
-  const afterLines = tokenizeToLines(PREVIEW_AFTER.join("\n"), PREVIEW_EXTENSION);
+function buildUnifiedRows({ highlightLoaded }: { highlightLoaded: boolean }): UnifiedRow[] {
+  const beforeLines = tokenizePreviewLines({ lines: PREVIEW_BEFORE, highlightLoaded });
+  const afterLines = tokenizePreviewLines({ lines: PREVIEW_AFTER, highlightLoaded });
   const rows: UnifiedRow[] = [];
   for (let index = 0; index < PREVIEW_BEFORE.length; index += 1) {
     if (CHANGED_LINE_INDICES.has(index)) {
@@ -136,8 +155,11 @@ function markerStyle(type: RowType) {
 // inline styles for live-while-typing feedback on the code font.
 export function AppearancePreview({ overrides }: AppearancePreviewProps) {
   const { t } = useTranslation();
-  const rows = useMemo(() => buildUnifiedRows(), []);
+  const highlightLoaded = useHighlightEngine() !== null;
+  const rows = useMemo(() => buildUnifiedRows({ highlightLoaded }), [highlightLoaded]);
+  const contentOverride = useMemo(() => buildContentOverride(overrides), [overrides]);
   const codeOverride = useMemo(() => buildCodeOverride(overrides), [overrides]);
+  const contentStyle = useMemo(() => [styles.contentSample, contentOverride], [contentOverride]);
   const codeStyle = useMemo(() => [styles.codeLine, codeOverride], [codeOverride]);
   const addRowStyle = useMemo(() => [styles.row, styles.addRow], []);
   const removeRowStyle = useMemo(() => [styles.row, styles.removeRow], []);
@@ -155,6 +177,7 @@ export function AppearancePreview({ overrides }: AppearancePreviewProps) {
       dataSet={CODE_SURFACE_DATASET}
       style={styles.card}
     >
+      <Text style={contentStyle}>{t("settings.appearance.syntax.previewContent")}</Text>
       {rows.map((row) => (
         <View key={row.key} style={rowStyle(row.type)}>
           <Text style={codeStyle}>
@@ -200,6 +223,13 @@ const styles = StyleSheet.create((theme) => ({
     lineHeight: theme.lineHeight.diff,
     color: theme.colors.foreground,
     ...(isWeb ? { whiteSpace: "pre", overflowWrap: "normal" } : null),
+  },
+  contentSample: {
+    color: theme.colors.foreground,
+    fontSize: theme.fontSize.content,
+    lineHeight: Math.round(theme.fontSize.content * 1.4),
+    paddingHorizontal: theme.spacing[3],
+    paddingBottom: theme.spacing[2],
   },
   markerContext: {
     color: theme.colors.foregroundMuted,

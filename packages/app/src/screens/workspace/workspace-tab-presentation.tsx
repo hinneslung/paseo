@@ -1,37 +1,36 @@
+import type { Theme } from "@/styles/theme";
+import { StatusIcon } from "@/components/status-icon";
 import { useCallback, useMemo, type ReactElement, type ReactNode } from "react";
 import { Pressable, Text, View, type PressableStateCallbackType } from "react-native";
-import { Check } from "lucide-react-native";
+import Check from "lucide-react-native/icons/check";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { useTranslation } from "react-i18next";
 import invariant from "tiny-invariant";
-import { SyncedLoader } from "@/components/synced-loader";
-import { ensurePanelsRegistered } from "@/panels/register-panels";
-import { getPanelRegistration } from "@/panels/panel-registry";
+import { getPanelRegistration, type PanelIconProps } from "@/panels/panel-registry";
 import type { WorkspaceTabDescriptor } from "@/screens/workspace/workspace-tabs-types";
 import type { SidebarStateBucket } from "@/utils/sidebar-agent-state";
-import { isEmphasizedStatusDotBucket } from "@/utils/status-dot-color";
-import { shouldRenderSyncedStatusLoader } from "@/utils/status-loader";
-import type { Theme } from "@/styles/theme";
+import type { SurfaceBackdrop } from "@/styles/surface-backdrop";
+import { buildDraftStoreKey } from "@/stores/draft-keys";
+import { hasUnsavedDraft, useDraftStore } from "@/stores/draft-store";
+import { usePanelInstanceAttributes } from "@/panels/panel-instance-attributes";
+import type { WorkspaceRef } from "@/workspace/ref";
 
 export interface WorkspaceTabPresentation {
   key: string;
   kind: WorkspaceTabDescriptor["kind"];
   label: string;
   subtitle: string;
+  tooltip: string;
+  modified: boolean;
+  showCloseButton: boolean;
   titleState: "ready" | "loading";
-  icon: React.ComponentType<{ size: number; color: string }>;
+  icon: React.ComponentType<PanelIconProps>;
   statusBucket: SidebarStateBucket | null;
 }
 
-const DEFAULT_STATUS_DOT_SIZE = 7;
-const EMPHASIZED_STATUS_DOT_SIZE = 9;
-const DEFAULT_STATUS_DOT_OFFSET = -2;
-const EMPHASIZED_STATUS_DOT_OFFSET = -3;
-
 interface WorkspaceTabPresentationResolverProps {
   tab: WorkspaceTabDescriptor;
-  serverId: string;
-  workspaceId: string;
+  workspace: WorkspaceRef;
   children: (presentation: WorkspaceTabPresentation) => ReactNode;
 }
 
@@ -41,11 +40,9 @@ type WorkspaceTabPresentationResolverInnerProps = WorkspaceTabPresentationResolv
 
 export function WorkspaceTabPresentationResolver({
   tab,
-  serverId,
-  workspaceId,
+  workspace,
   children,
 }: WorkspaceTabPresentationResolverProps): ReactElement {
-  ensurePanelsRegistered();
   const registration = getPanelRegistration(tab.kind);
   invariant(registration, `No panel registration for kind: ${tab.kind}`);
 
@@ -54,8 +51,7 @@ export function WorkspaceTabPresentationResolver({
       key={`${tab.key}:${tab.kind}`}
       registration={registration}
       tab={tab}
-      serverId={serverId}
-      workspaceId={workspaceId}
+      workspace={workspace}
     >
       {children}
     </WorkspaceTabPresentationResolverInner>
@@ -65,33 +61,52 @@ export function WorkspaceTabPresentationResolver({
 function WorkspaceTabPresentationResolverInner({
   registration,
   tab,
-  serverId,
-  workspaceId,
+  workspace,
   children,
 }: WorkspaceTabPresentationResolverInnerProps): ReactElement {
+  const { serverId, workspaceId } = workspace;
   const descriptor = registration.useDescriptor(tab.target as never, {
     serverId,
     workspaceId,
+    tabId: tab.tabId,
   });
+  const attributes = usePanelInstanceAttributes({ workspace, tabId: tab.tabId });
+
+  const draftKey =
+    tab.target.kind === "draft"
+      ? buildDraftStoreKey({ serverId, agentId: "", draftId: tab.target.draftId })
+      : null;
+  const draftModified = useDraftStore(
+    (state) => draftKey !== null && hasUnsavedDraft(state, draftKey),
+  );
+  const modified = attributes.modified || draftModified;
+  const label = attributes.title ?? descriptor.label;
+  const tooltip = attributes.title ?? descriptor.tooltip;
 
   const presentation = useMemo(
     () => ({
       key: tab.key,
       kind: tab.kind,
-      label: descriptor.label,
+      label,
       subtitle: descriptor.subtitle,
+      tooltip,
+      modified,
+      showCloseButton: registration.showCloseButton,
       titleState: descriptor.titleState,
       icon: descriptor.icon,
       statusBucket: descriptor.statusBucket,
     }),
     [
       descriptor.icon,
-      descriptor.label,
+      label,
+      tooltip,
       descriptor.statusBucket,
       descriptor.subtitle,
       descriptor.titleState,
       tab.key,
       tab.kind,
+      modified,
+      registration.showCloseButton,
     ],
   );
 
@@ -102,68 +117,38 @@ interface WorkspaceTabIconProps {
   presentation: WorkspaceTabPresentation;
   active?: boolean;
   size?: number;
+  strokeWidth?: number;
   statusDotBorderColor?: string;
+  /**
+   * The surface this icon is sitting on, so the running ring can knock out of it. This icon is
+   * shared by the desktop tab strip, the tab switcher trigger, the split drag chip and the
+   * subagents track, which are on different surfaces and some of which change surface on hover —
+   * it cannot work the colour out for itself.
+   */
+  backdrop: SurfaceBackdrop;
 }
 
 const ThemedCheckIcon = withUnistyles(Check);
 const mutedColorMapping = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
-
 export function WorkspaceTabIcon({
   presentation,
   active = false,
   size = 14,
+  strokeWidth,
   statusDotBorderColor,
+  backdrop,
 }: WorkspaceTabIconProps): ReactElement {
-  const iconColor = active ? styles.iconActive.color : styles.iconInactive.color;
-  const bucket = presentation.statusBucket;
-  let statusDotColor: string | null = null;
-  if (bucket === "needs_input") statusDotColor = styles.statusDotNeedsInput.color;
-  else if (bucket === "failed") statusDotColor = styles.statusDotFailed.color;
-  else if (bucket === "running") statusDotColor = styles.statusDotRunning.color;
-  else if (bucket === "attention") statusDotColor = styles.statusDotAttention.color;
-  const statusDotSize = isEmphasizedStatusDotBucket(presentation.statusBucket)
-    ? EMPHASIZED_STATUS_DOT_SIZE
-    : DEFAULT_STATUS_DOT_SIZE;
-  const statusDotOffset =
-    statusDotSize === EMPHASIZED_STATUS_DOT_SIZE
-      ? EMPHASIZED_STATUS_DOT_OFFSET
-      : DEFAULT_STATUS_DOT_OFFSET;
-  const shouldShowLoader = shouldRenderSyncedStatusLoader({
-    bucket: presentation.statusBucket,
-  });
   const Icon = presentation.icon;
-  const agentIconWrapperStyle = useMemo(
-    () => [styles.agentIconWrapper, { width: size, height: size }],
-    [size],
-  );
-  const statusDotStyle = useMemo(
-    () => [
-      styles.statusDot,
-      {
-        backgroundColor: statusDotColor ?? undefined,
-        borderColor: statusDotBorderColor ?? styles.statusDotBorderDefault.borderColor,
-        width: statusDotSize,
-        height: statusDotSize,
-        right: statusDotOffset,
-        bottom: statusDotOffset,
-      },
-    ],
-    [statusDotColor, statusDotBorderColor, statusDotSize, statusDotOffset],
-  );
-
-  if (shouldShowLoader) {
-    return (
-      <View style={agentIconWrapperStyle}>
-        <SyncedLoader size={size - 1} color={styles.syncedLoader.color} />
-      </View>
-    );
-  }
-
+  const iconColor = active ? styles.iconActive.color : styles.iconInactive.color;
   return (
-    <View style={agentIconWrapperStyle}>
-      <Icon size={size} color={iconColor} />
-      {statusDotColor ? <View style={statusDotStyle} /> : null}
-    </View>
+    <StatusIcon
+      statusBucket={presentation.statusBucket}
+      size={size}
+      statusDotBorderColor={statusDotBorderColor}
+      backdrop={backdrop}
+    >
+      <Icon size={size} color={iconColor} strokeWidth={strokeWidth} />
+    </StatusIcon>
   );
 }
 
@@ -183,12 +168,17 @@ export function WorkspaceTabOptionRow({
   trailingAccessory,
 }: WorkspaceTabOptionRowProps): ReactElement {
   const { t } = useTranslation();
-  const pressableStyle = useCallback(
-    ({ hovered, pressed }: PressableStateCallbackType & { hovered?: boolean }) => [
-      styles.optionMainPressable,
-      (Boolean(hovered) || pressed || active) && styles.optionRowActive,
-    ],
+  const isOptionActive = useCallback(
+    ({ hovered, pressed }: PressableStateCallbackType & { hovered?: boolean }) =>
+      Boolean(hovered) || pressed || active,
     [active],
+  );
+  const pressableStyle = useCallback(
+    (state: PressableStateCallbackType & { hovered?: boolean }) => [
+      styles.optionMainPressable,
+      isOptionActive(state) && styles.optionRowActive,
+    ],
+    [isOptionActive],
   );
   const optionRowStyle = useMemo(
     () => [styles.optionRow, active && styles.optionRowActive],
@@ -197,17 +187,31 @@ export function WorkspaceTabOptionRow({
   return (
     <View style={optionRowStyle}>
       <Pressable onPress={onPress} style={pressableStyle}>
-        <View style={styles.optionLeadingSlot}>
-          <WorkspaceTabIcon presentation={presentation} active={selected || active} />
-        </View>
-        <View style={styles.optionContent}>
-          <Text numberOfLines={1} style={styles.optionLabel}>
-            {presentation.titleState === "loading"
-              ? t("workspace.tabs.loading")
-              : presentation.label}
-          </Text>
-        </View>
+        {(state) => {
+          const optionActive = isOptionActive(state);
+          return (
+            <>
+              <View style={styles.optionLeadingSlot}>
+                <WorkspaceTabIcon
+                  presentation={presentation}
+                  active={selected || active}
+                  backdrop={optionActive ? "surfaceSelected" : "surface0"}
+                />
+              </View>
+              <View style={styles.optionContent}>
+                <Text numberOfLines={1} style={styles.optionLabel}>
+                  {presentation.titleState === "loading"
+                    ? t("workspace.tabs.loading")
+                    : presentation.label}
+                </Text>
+              </View>
+            </>
+          );
+        }}
       </Pressable>
+      {presentation.modified ? (
+        <View style={styles.optionModifiedDot} accessibilityLabel={t("workspace.tabs.modified")} />
+      ) : null}
       {selected ? (
         <View style={styles.optionTrailingSlot}>
           <ThemedCheckIcon size={16} uniProps={mutedColorMapping} />
@@ -221,46 +225,11 @@ export function WorkspaceTabOptionRow({
 }
 
 const styles = StyleSheet.create((theme) => ({
-  agentIconWrapper: {
-    position: "relative",
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  statusDot: {
-    position: "absolute",
-    right: DEFAULT_STATUS_DOT_OFFSET,
-    bottom: DEFAULT_STATUS_DOT_OFFSET,
-    width: DEFAULT_STATUS_DOT_SIZE,
-    height: DEFAULT_STATUS_DOT_SIZE,
-    borderRadius: theme.borderRadius.full,
-    borderWidth: 1,
-  },
-  statusDotBorderDefault: {
-    borderColor: theme.colors.surface0,
-  },
-  statusDotNeedsInput: {
-    color: theme.colors.palette.amber[500],
-  },
-  statusDotFailed: {
-    color: theme.colors.palette.red[500],
-  },
-  statusDotRunning: {
-    color: theme.colors.palette.blue[500],
-  },
-  statusDotAttention: {
-    color: theme.colors.palette.green[500],
-  },
   iconActive: {
     color: theme.colors.foreground,
   },
   iconInactive: {
     color: theme.colors.foregroundMuted,
-  },
-  syncedLoader: {
-    color:
-      theme.colorScheme === "light"
-        ? theme.colors.palette.amber[700]
-        : theme.colors.palette.amber[500],
   },
   optionRow: {
     flexDirection: "row",
@@ -283,7 +252,7 @@ const styles = StyleSheet.create((theme) => ({
     paddingVertical: theme.spacing[2],
   },
   optionRowActive: {
-    backgroundColor: theme.colors.surface1,
+    backgroundColor: theme.colors.surfaceSelected,
   },
   optionLeadingSlot: {
     width: 16,
@@ -295,13 +264,19 @@ const styles = StyleSheet.create((theme) => ({
     flexShrink: 1,
   },
   optionLabel: {
-    fontSize: theme.fontSize.sm,
+    fontSize: theme.fontSize.base,
     color: theme.colors.foreground,
   },
   optionTrailingSlot: {
     width: 16,
     alignItems: "center",
     justifyContent: "center",
+  },
+  optionModifiedDot: {
+    width: 8,
+    height: 8,
+    borderRadius: theme.borderRadius.full,
+    backgroundColor: theme.colors.foregroundMuted,
   },
   optionTrailingAccessorySlot: {
     alignItems: "center",

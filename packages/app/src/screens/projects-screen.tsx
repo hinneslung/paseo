@@ -1,46 +1,54 @@
 import { useCallback, useMemo } from "react";
-import { Pressable, Text, View, type PressableStateCallbackType } from "react-native";
-import { router } from "expo-router";
-import { StyleSheet, useUnistyles } from "react-native-unistyles";
-import { ChevronRight } from "lucide-react-native";
+import { Text, View } from "react-native";
+import { StyleSheet } from "react-native-unistyles";
 import { useTranslation } from "react-i18next";
 import { ProjectIconView } from "@/components/project-icon-view";
+import { SettingsCard, SettingsDetailRow } from "@/components/settings";
 import { LoadingSpinner } from "@/components/ui/loading-spinner";
 import { useProjects, type ProjectHostError } from "@/hooks/use-projects";
-import { useProjectIconDataByProjectKey } from "@/projects/project-icons";
-import { settingsStyles } from "@/styles/settings";
-import { buildProjectSettingsRoute } from "@/utils/host-routes";
-import type { ProjectSummary } from "@/utils/projects";
+import { useProjectIcons } from "@/projects/icons";
+import { createProjectIconTarget } from "@/projects/icon-target";
+import { openProjectSettings } from "@/navigation/settings-navigation";
+import type { ProjectHostEntry, ProjectSummary } from "@/utils/projects";
 
 interface ProjectsScreenProps {
-  view: { kind: "projects" } | { kind: "project"; projectKey: string };
+  serverId: string;
 }
 
-export default function ProjectsScreen({ view }: ProjectsScreenProps) {
+interface HostProject {
+  project: ProjectSummary;
+  host: ProjectHostEntry;
+}
+
+export default function ProjectsScreen({ serverId }: ProjectsScreenProps) {
   const { t } = useTranslation();
   const { projects, hostErrors, isLoading } = useProjects();
-  const selectedProjectKey = view.kind === "project" ? view.projectKey : null;
+  const hostProjects = useMemo<HostProject[]>(
+    () =>
+      projects.flatMap((project) =>
+        project.hosts
+          .filter((host) => host.serverId === serverId)
+          .map((host) => ({ project, host })),
+      ),
+    [projects, serverId],
+  );
+  const scopedErrors = hostErrors.filter((error) => error.serverId === serverId);
   const iconTargets = useMemo(
     () =>
-      projects.flatMap((project) => {
-        const host = project.hosts[0];
-        if (!host) return [];
-        return [
-          {
-            serverId: host.serverId,
-            projectKey: project.projectKey,
-            iconWorkingDir: host.repoRoot,
-          },
-        ];
+      hostProjects.flatMap(({ project, host }) => {
+        const target = createProjectIconTarget({
+          projectViewKey: project.viewKey,
+          placement: { ...host, iconWorkingDir: host.repoRoot },
+        });
+        return target ? [target] : [];
       }),
-    [projects],
+    [hostProjects],
   );
-  const iconDataByProjectKey = useProjectIconDataByProjectKey({
-    serverId: null,
+  const iconDataByProjectViewKey = useProjectIcons({
     projects: iconTargets,
   });
 
-  if (isLoading && projects.length === 0) {
+  if (isLoading && hostProjects.length === 0) {
     return (
       <View style={styles.centered} testID="projects-list">
         <LoadingSpinner size="large" color={styles.spinnerColor.color} />
@@ -48,7 +56,7 @@ export default function ProjectsScreen({ view }: ProjectsScreenProps) {
     );
   }
 
-  if (projects.length === 0) {
+  if (hostProjects.length === 0) {
     return (
       <View style={styles.centered} testID="projects-list">
         <Text style={styles.emptyText}>{t("sidebar.project.empty.title")}</Text>
@@ -58,18 +66,17 @@ export default function ProjectsScreen({ view }: ProjectsScreenProps) {
 
   return (
     <View testID="projects-list">
-      {hostErrors.length > 0 ? <HostErrorsBanner errors={hostErrors} /> : null}
-      <View style={settingsStyles.card}>
-        {projects.map((project, index) => (
+      {scopedErrors.length > 0 ? <HostErrorsBanner errors={scopedErrors} /> : null}
+      <SettingsCard>
+        {hostProjects.map(({ project, host }) => (
           <ProjectRow
-            key={project.projectKey}
+            key={host.projectId}
             project={project}
-            isFirst={index === 0}
-            isSelected={selectedProjectKey === project.projectKey}
-            iconDataUri={iconDataByProjectKey.get(project.projectKey) ?? null}
+            host={host}
+            iconDataUri={iconDataByProjectViewKey.get(project.viewKey) ?? null}
           />
         ))}
-      </View>
+      </SettingsCard>
     </View>
   );
 }
@@ -92,75 +99,58 @@ function HostErrorsBanner({ errors }: { errors: ProjectHostError[] }) {
 
 interface ProjectRowProps {
   project: ProjectSummary;
-  isFirst: boolean;
-  isSelected: boolean;
+  host: ProjectHostEntry;
   iconDataUri: string | null;
 }
 
-function ProjectRow({ project, isFirst, isSelected, iconDataUri }: ProjectRowProps) {
+function ProjectRow({ project, host, iconDataUri }: ProjectRowProps) {
   const { t } = useTranslation();
-  const { theme } = useUnistyles();
-  const { projectKey, projectName } = project;
-
+  const { viewKey } = project;
+  const { projectName } = host;
   const handleNavigate = useCallback(() => {
-    router.navigate(buildProjectSettingsRoute(projectKey));
-  }, [projectKey]);
+    openProjectSettings(host.serverId, host.projectId);
+  }, [host.projectId, host.serverId]);
 
-  const rowStyle = useCallback(
-    ({ pressed, hovered }: PressableStateCallbackType & { hovered?: boolean }) => [
-      settingsStyles.row,
-      !isFirst && settingsStyles.rowBorder,
-      styles.row,
-      isSelected && styles.rowSelected,
-      hovered && !isSelected && styles.rowHovered,
-      pressed && styles.rowPressed,
-    ],
-    [isFirst, isSelected],
+  const leading = useMemo(
+    () => (
+      <View style={styles.leading}>
+        <ProjectRowIcon
+          iconDataUri={iconDataUri}
+          projectName={projectName}
+          projectViewKey={viewKey}
+        />
+      </View>
+    ),
+    [iconDataUri, projectName, viewKey],
   );
 
   return (
-    <Pressable
-      style={rowStyle}
+    <SettingsDetailRow
+      leading={leading}
+      label={projectName}
       onPress={handleNavigate}
-      accessibilityRole="button"
       accessibilityLabel={t("settings.projectList.editProject", { projectName })}
-      testID={`project-row-${projectKey}`}
-      data-selected={isSelected ? "true" : "false"}
-    >
-      <View style={styles.rowMain}>
-        <View style={styles.leading}>
-          <ProjectRowIcon
-            iconDataUri={iconDataUri}
-            projectName={projectName}
-            projectKey={projectKey}
-          />
-        </View>
-        <Text style={settingsStyles.rowTitle} numberOfLines={1}>
-          {projectName}
-        </Text>
-      </View>
-      <ChevronRight size={theme.iconSize.sm} color={theme.colors.foregroundMuted} />
-    </Pressable>
+      testID={`project-row-${viewKey}`}
+    />
   );
 }
 
 function ProjectRowIcon({
   iconDataUri,
   projectName,
-  projectKey,
+  projectViewKey,
 }: {
   iconDataUri: string | null;
   projectName: string;
-  projectKey: string;
+  projectViewKey: string;
 }) {
   const initial = projectName.trim().charAt(0).toUpperCase() || "?";
   return (
     <ProjectIconView
       iconDataUri={iconDataUri}
       initial={initial}
-      projectKey={projectKey}
-      imageStyle={styles.iconImage}
-      fallbackStyle={styles.iconFallback}
+      projectViewKey={projectViewKey}
+      size={16}
       textStyle={styles.iconFallbackText}
     />
   );
@@ -175,7 +165,7 @@ const styles = StyleSheet.create((theme) => ({
   },
   emptyText: {
     color: theme.colors.foregroundMuted,
-    fontSize: theme.fontSize.sm,
+    fontSize: theme.fontSize.base,
   },
   errorsBanner: {
     borderWidth: 1,
@@ -187,26 +177,7 @@ const styles = StyleSheet.create((theme) => ({
   },
   errorsBannerText: {
     color: theme.colors.palette.red[300],
-    fontSize: theme.fontSize.xs,
-  },
-  row: {
-    gap: theme.spacing[3],
-  },
-  rowMain: {
-    flex: 1,
-    minWidth: 0,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: theme.spacing[3],
-  },
-  rowHovered: {
-    backgroundColor: theme.colors.surface2,
-  },
-  rowPressed: {
-    backgroundColor: theme.colors.surface3,
-  },
-  rowSelected: {
-    backgroundColor: theme.colors.surfaceSidebarHover,
+    fontSize: theme.fontSize.sm,
   },
   leading: {
     width: 16,
@@ -214,20 +185,8 @@ const styles = StyleSheet.create((theme) => ({
     alignItems: "center",
     justifyContent: "center",
   },
-  iconImage: {
-    width: 16,
-    height: 16,
-    borderRadius: theme.borderRadius.sm,
-  },
-  iconFallback: {
-    width: 16,
-    height: 16,
-    borderRadius: theme.borderRadius.sm,
-    alignItems: "center",
-    justifyContent: "center",
-  },
   iconFallbackText: {
-    fontSize: theme.fontSize.xs,
+    fontSize: theme.fontSize.sm,
   },
   spinnerColor: {
     color: theme.colors.foregroundMuted,

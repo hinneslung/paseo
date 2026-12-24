@@ -1,7 +1,9 @@
 import { Text, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { useTranslation } from "react-i18next";
-import { PrActivitySkeleton, SkeletonPulse, useSkeletonPulse } from "./activity-skeleton";
+import { PaneContentToolbar } from "@/components/ui/pane-content-toolbar";
+import { SkeletonPulse, useSkeletonPulse } from "@/components/ui/skeleton";
+import { PrActivitySkeleton } from "./activity-skeleton";
 
 const CHECK_ROW_KEYS = [0, 1, 2].map((i) => `pr-pane-skeleton-check-${i}`);
 
@@ -16,10 +18,10 @@ export function PullRequestPaneSkeleton() {
         <SkeletonPulse pulse={pulse} style={styles.subtitle} />
       </View>
 
-      <View style={styles.toolbar}>
+      <PaneContentToolbar style={styles.toolbar}>
         <SkeletonPulse pulse={pulse} style={styles.toolbarButton} />
         <SkeletonPulse pulse={pulse} style={styles.toolbarButton} />
-      </View>
+      </PaneContentToolbar>
 
       <View style={styles.section}>
         <Text style={styles.sectionTitle}>{t("workspace.git.pr.sections.checks")}</Text>
@@ -55,34 +57,31 @@ const styles = StyleSheet.create((theme) => ({
     width: "75%",
     height: 16,
     borderRadius: theme.borderRadius.sm,
-    backgroundColor: theme.colors.surface2,
+    backgroundColor: theme.colors.surfaceSidebarSelected,
   },
   subtitle: {
     width: "40%",
     height: 12,
     borderRadius: theme.borderRadius.sm,
-    backgroundColor: theme.colors.surface2,
+    backgroundColor: theme.colors.surfaceSidebarSelected,
   },
   toolbar: {
     flexDirection: "row",
     alignItems: "center",
     gap: theme.spacing[2],
     paddingHorizontal: theme.spacing[3],
-    paddingVertical: theme.spacing[2],
-    borderBottomWidth: 1,
-    borderBottomColor: theme.colors.border,
   },
   toolbarButton: {
     width: 96,
     height: 24,
     borderRadius: theme.borderRadius.lg,
-    backgroundColor: theme.colors.surface2,
+    backgroundColor: theme.colors.surfaceSidebarSelected,
   },
   section: {
     paddingVertical: theme.spacing[2],
   },
   sectionTitle: {
-    fontSize: theme.fontSize.xs,
+    fontSize: theme.fontSize.sm,
     fontWeight: theme.fontWeight.medium,
     color: theme.colors.foregroundMuted,
     paddingHorizontal: theme.spacing[3],
@@ -102,12 +101,12 @@ const styles = StyleSheet.create((theme) => ({
     width: 14,
     height: 14,
     borderRadius: theme.borderRadius.full,
-    backgroundColor: theme.colors.surface2,
+    backgroundColor: theme.colors.surfaceSidebarSelected,
   },
   checkName: {
     width: "60%",
     height: 12,
     borderRadius: theme.borderRadius.sm,
-    backgroundColor: theme.colors.surface2,
+    backgroundColor: theme.colors.surfaceSidebarSelected,
   },
 }));

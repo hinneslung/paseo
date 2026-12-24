@@ -15,14 +15,13 @@ import pino, { type Logger } from "pino";
 
 import type { SessionOutboundMessage, WorkspaceDescriptorPayload } from "./messages.js";
 import {
-  buildAgentSessionConfig,
   createPaseoWorktreeWorkflow,
   handlePaseoWorktreeArchiveRequest,
   handlePaseoWorktreeListRequest,
-  resolveGitCreateBaseBranch,
   runWorktreeSetupInBackground,
   handleCreatePaseoWorktreeRequest,
   handleWorkspaceSetupStatusRequest,
+  handleWorkspaceSetupRunRequest,
 } from "./worktree-session.js";
 import {
   createWorktree as createWorktreePrimitive,
@@ -32,8 +31,15 @@ import {
 import type { TerminalManager } from "../terminal/terminal-manager.js";
 import type { TerminalSession } from "../terminal/terminal.js";
 import type { AgentStorage, StoredAgentRecord } from "./agent/agent-storage.js";
-import type { PersistedProjectRecord, PersistedWorkspaceRecord } from "./workspace-registry.js";
-import type { GitHubService } from "../services/github-service.js";
+import {
+  createPersistedProjectRecord,
+  type PersistedProjectRecord,
+  type PersistedWorkspaceRecord,
+  type ProjectRegistry,
+  type WorkspaceRegistry,
+} from "./workspace-registry.js";
+import type { ForgeService } from "../services/forge-service.js";
+import { areEquivalentPaths } from "../utils/path.js";
 import {
   createPaseoWorktree as createPaseoWorktreeService,
   type CreatePaseoWorktreeFn,
@@ -41,13 +47,24 @@ import {
 import { WorkspaceGitServiceImpl } from "./workspace-git-service.js";
 import type { WorkspaceGitService } from "./workspace-git-service.js";
 import { isPlatform } from "../test-utils/platform.js";
+import { createWorkspaceProvisioningService } from "./session/workspace-provisioning/workspace-provisioning-service.js";
+import { createTestProjectConfigStore } from "../test-utils/project-config-store.js";
+import { deletePaseoWorktree } from "../utils/worktree.js";
+import {
+  assertWorkspaceAutomationAllowedForWorkspace,
+  WorkspaceAutomationBlockedError,
+} from "./workspace-automation-gate.js";
+import { spawnWorkspaceScript } from "./worktree-bootstrap.js";
+import { createWorkspaceScriptsService } from "./session/workspace-scripts/workspace-scripts-service.js";
+import { WorkspaceScriptRuntimeStore } from "./workspace-script-runtime-store.js";
+import { withUntrustedPullRefHead } from "./test-utils/untrusted-pull-ref-forge.js";
 
 interface LegacyCreateWorktreeTestOptions {
   branchName: string;
   cwd: string;
   baseBranch: string;
   worktreeSlug: string;
-  runSetup?: boolean;
+
   paseoHome?: string;
 }
 
@@ -66,7 +83,7 @@ function createLegacyWorktreeForTest(
       baseBranch: options.baseBranch,
       branchName: options.branchName,
     },
-    runSetup: options.runSetup ?? true,
+
     paseoHome: options.paseoHome,
   });
 }
@@ -99,20 +116,19 @@ function createWorkflowForRequestTest(options: {
         paseoHome: options.paseoHome,
         createPaseoWorktree,
         warmWorkspaceGitData: options.warmWorkspaceGitData ?? (async () => {}),
+        autoNameWorkspaceBranchForFirstAgent: () => {},
         emitWorkspaceUpdateForWorkspaceId: async () => {},
         cacheWorkspaceSetupSnapshot: () => {},
         emit: () => {},
         sessionLogger: createLogger(),
         terminalManager: null,
-        archiveWorkspaceRecord: async () => {},
-        serviceProxy: null,
         scriptRuntimeStore: null,
+        projectConfigStore: createTestProjectConfigStore(),
         getDaemonTcpPort: null,
         getDaemonTcpHost: null,
         onScriptsChanged: null,
       },
       input,
-      { setupContinuation: { kind: "workspace" } },
     ).then((result) => {
       options.onSetupStarted?.({
         requestCwd: input.cwd,
@@ -126,11 +142,15 @@ function createWorkflowForRequestTest(options: {
   };
 }
 
-function createGitHubServiceStub(): GitHubService {
+function createGitHubServiceStub(): ForgeService {
   return {
     listPullRequests: async () => [],
     listIssues: async () => [],
-    searchIssuesAndPrs: async () => ({ items: [], githubFeaturesEnabled: true }),
+    searchIssuesAndPrs: async () => ({
+      items: [],
+      featuresEnabled: true,
+      githubFeaturesEnabled: true,
+    }),
     getPullRequest: async ({ number }) => ({
       number,
       title: `PR ${number}`,
@@ -142,6 +162,26 @@ function createGitHubServiceStub(): GitHubService {
       labels: [],
     }),
     getPullRequestHeadRef: async ({ number }) => `pr-${number}`,
+    defaultCheckoutRefs: ({ changeRequestNumber }) => [
+      { remoteName: "origin", remoteRef: `refs/pull/${changeRequestNumber}/head` },
+    ],
+    buildPrLocalBranchName: ({ headRef, checkoutTarget }) => {
+      const normalized = checkoutTarget.headOwnerLogin?.trim().toLowerCase() ?? "";
+      const owner =
+        checkoutTarget.isCrossRepository && /^[a-z0-9-]+$/.test(normalized) ? normalized : null;
+      return owner ? `${owner}/${headRef}` : headRef;
+    },
+    supportsCrossRepoCheckoutWithoutRefs: true,
+    getPullRequestCheckoutTarget: async ({ number }) => ({
+      number,
+      baseRefName: "main",
+      headRefName: `pr-${number}`,
+      headOwnerLogin: null,
+      headRepositorySshUrl: null,
+      headRepositoryUrl: null,
+      isCrossRepository: false,
+      headTrust: { trusted: true },
+    }),
     getCurrentPullRequestStatus: async () => null,
     createPullRequest: async () => ({
       number: 1,
@@ -182,13 +222,7 @@ function createTerminalManagerStub(options?: {
             id: `terminal-${terminals.length + 1}`,
             name: input.name ?? "Terminal",
             cwd: input.cwd,
-            getState: () => ({
-              rows: 1,
-              cols: 1,
-              scrollback: [[{ char: "$" }]],
-              grid: [],
-              cursor: { row: 0, col: 0 },
-            }),
+            hasOutput: () => true,
             subscribe: () => () => {},
             onExit: () => () => {},
             onCommandFinished: () => () => {},
@@ -257,42 +291,143 @@ function createWorkspaceDescriptor(input: {
   };
 }
 
+// The session workflow over an in-memory workspace registry, capturing what it emits and starts.
+function createWorktreeWorkflowForTest(options: { paseoHome: string; github: ForgeService }) {
+  const { paseoHome, github } = options;
+  const workspaces = new Map<string, PersistedWorkspaceRecord>();
+  const workspaceRegistry = { get: async (id: string) => workspaces.get(id) ?? null };
+  const assertAutomationAllowed = (workspaceId: string) =>
+    assertWorkspaceAutomationAllowedForWorkspace(workspaceRegistry, workspaceId);
+  const createPaseoWorktree = createPaseoWorktreeForTest({ paseoHome, github, workspaces });
+  const emitted: SessionOutboundMessage[] = [];
+  const setupPromises: Promise<void>[] = [];
+  const terminals = createTerminalManagerStub();
+
+  const runWorkflow = (input: Parameters<typeof createPaseoWorktreeWorkflow>[1]) =>
+    createPaseoWorktreeWorkflow(
+      {
+        paseoHome,
+        createPaseoWorktree,
+        warmWorkspaceGitData: async () => {},
+        autoNameWorkspaceBranchForFirstAgent: () => {},
+        assertWorkspaceAutomationAllowed: assertAutomationAllowed,
+        startWorkspaceSetup: (_workspaceId, operation) => {
+          setupPromises.push(operation(new AbortController().signal));
+        },
+        emitWorkspaceUpdateForWorkspaceId: async () => {},
+        cacheWorkspaceSetupSnapshot: () => {},
+        emit: (message) => emitted.push(message),
+        sessionLogger: createLogger(),
+        terminalManager: terminals.manager,
+        scriptRuntimeStore: null,
+        projectConfigStore: createTestProjectConfigStore(),
+        getDaemonTcpPort: null,
+        getDaemonTcpHost: null,
+        onScriptsChanged: null,
+        lifecycle: null,
+      },
+      input,
+    );
+
+  return {
+    runWorkflow,
+    workspaceRegistry,
+    assertAutomationAllowed,
+    emitted,
+    setupPromises,
+    terminals,
+  };
+}
+
 function createPaseoWorktreeForTest(options: {
   paseoHome: string;
   events?: string[];
+  github?: ForgeService;
+  workspaces?: Map<string, PersistedWorkspaceRecord>;
 }): CreatePaseoWorktreeFn {
   const projects = new Map<string, PersistedProjectRecord>();
-  const workspaces = new Map<string, PersistedWorkspaceRecord>();
+  const workspaces = options.workspaces ?? new Map<string, PersistedWorkspaceRecord>();
+  const github = options.github ?? createGitHubServiceStub();
   const workspaceGitService = new WorkspaceGitServiceImpl({
     logger: createLogger(),
     paseoHome: options.paseoHome,
     deps: {
-      github: createGitHubServiceStub(),
+      forgeOverrides: { github },
     },
   });
+  const projectRegistry: ProjectRegistry = {
+    initialize: async () => {},
+    existsOnDisk: async () => true,
+    list: async () => Array.from(projects.values()),
+    get: async (projectId) => projects.get(projectId) ?? null,
+    getOrCreateActiveByRoot: async (allocation) => {
+      const existing = Array.from(projects.values()).find(
+        (project) =>
+          areEquivalentPaths(project.rootPath, allocation.rootPath) && !project.archivedAt,
+      );
+      if (existing) return existing;
+      const project = createPersistedProjectRecord({
+        projectId: `prj_test_${projects.size + 1}`,
+        rootPath: allocation.rootPath,
+        kind: allocation.kind,
+        displayName: allocation.displayName,
+        createdAt: allocation.timestamp,
+        updatedAt: allocation.timestamp,
+      });
+      projects.set(project.projectId, project);
+      return project;
+    },
+    upsert: async (record) => {
+      options.events?.push(`project:${record.projectId}`);
+      projects.set(record.projectId, record);
+    },
+    archive: async (projectId, archivedAt) => {
+      const project = projects.get(projectId);
+      if (project) projects.set(projectId, { ...project, archivedAt });
+    },
+    remove: async (projectId) => {
+      projects.delete(projectId);
+    },
+  };
+  const workspaceRegistry: WorkspaceRegistry = {
+    initialize: async () => {},
+    existsOnDisk: async () => true,
+    listAll: async () => Array.from(workspaces.values()),
+    listActive: async () => Array.from(workspaces.values()).filter((w) => !w.archivedAt),
+    get: async (workspaceId) => workspaces.get(workspaceId) ?? null,
+    update: async (workspaceId, updater) => {
+      const workspace = workspaces.get(workspaceId);
+      if (!workspace) return null;
+      const updated = updater(workspace);
+      workspaces.set(workspaceId, updated);
+      return updated;
+    },
+    upsert: async (record) => {
+      options.events?.push(`workspace:${record.workspaceId}`);
+      workspaces.set(record.workspaceId, record);
+    },
+    archive: async (workspaceId, archivedAt) => {
+      const workspace = workspaces.get(workspaceId);
+      if (workspace) workspaces.set(workspaceId, { ...workspace, archivedAt });
+    },
+    remove: async (workspaceId) => {
+      workspaces.delete(workspaceId);
+    },
+  };
+  const workspaceProvisioning = createWorkspaceProvisioningService({
+    unarchiveWorkspaceAgents: async () => {},
+    projectRegistry,
+    workspaceRegistry,
+    workspaceGitService,
+    isDirectory: async () => true,
+    logger: createLogger(),
+  });
 
-  return (input, serviceOptions) => {
+  return (input) => {
     return createPaseoWorktreeService(input, {
-      github: createGitHubServiceStub(),
-      ...(serviceOptions?.resolveDefaultBranch
-        ? { resolveDefaultBranch: serviceOptions.resolveDefaultBranch }
-        : {}),
-      projectRegistry: {
-        get: async (projectId) => projects.get(projectId) ?? null,
-        upsert: async (record) => {
-          options.events?.push(`project:${record.projectId}`);
-          projects.set(record.projectId, record);
-        },
-      },
-      workspaceRegistry: {
-        get: async (workspaceId) => workspaces.get(workspaceId) ?? null,
-        list: async () => Array.from(workspaces.values()),
-        upsert: async (record) => {
-          options.events?.push(`workspace:${record.workspaceId}`);
-          workspaces.set(record.workspaceId, record);
-        },
-      },
+      github,
       workspaceGitService,
+      workspaceProvisioning,
     });
   };
 }
@@ -344,108 +479,338 @@ describe("handlePaseoWorktreeListRequest", () => {
   });
 });
 
-describe("resolveGitCreateBaseBranch", () => {
-  test("resolves the default branch through the workspace git service", async () => {
-    const { tempDir, repoDir } = createGitRepo();
-    const cwd = path.join(repoDir, "packages", "app");
-    const workspaceGitService = {
-      resolveDefaultBranch: vi.fn().mockResolvedValue("main"),
-      getSnapshot: vi.fn(async () => {
-        throw new Error("getSnapshot should not be used for default-branch resolution");
-      }),
-    };
-
-    try {
-      await expect(
-        resolveGitCreateBaseBranch(cwd, workspaceGitService as unknown as WorkspaceGitService),
-      ).resolves.toBe("main");
-
-      expect(workspaceGitService.resolveDefaultBranch).toHaveBeenCalledWith(cwd);
-      expect(workspaceGitService.getSnapshot).not.toHaveBeenCalled();
-    } finally {
-      rmSync(tempDir, { recursive: true, force: true });
-    }
-  });
-});
-
 describe("create-agent worktree setup boundary", () => {
-  test("agent setup continuation starts setup for the created agent timeline", async () => {
+  test("blocked worktrees keep their workspace but skip setup and automatic terminals", async () => {
     const { tempDir, repoDir } = createGitRepo();
     const paseoHome = path.join(tempDir, ".paseo");
-    const appendedItems: Array<{ name: string; status: string }> = [];
-    const liveItems: Array<{ name: string; status: string }> = [];
-    const workspaceSetupEvents: SessionOutboundMessage[] = [];
+    const setupMarker = path.join(tempDir, "setup-ran");
+    const emitted: SessionOutboundMessage[] = [];
+    writeFileSync(
+      path.join(repoDir, "paseo.json"),
+      JSON.stringify({
+        worktree: {
+          setup: [`node -e "require('fs').writeFileSync('${setupMarker}', 'ran')"`],
+          terminals: [{ command: "unsafe-terminal" }],
+        },
+      }),
+    );
 
     try {
-      const result = await createPaseoWorktreeWorkflow(
+      await createPaseoWorktreeWorkflow(
         {
           paseoHome,
           createPaseoWorktree: createPaseoWorktreeForTest({ paseoHome }),
           warmWorkspaceGitData: async () => {},
+          autoNameWorkspaceBranchForFirstAgent: () => {},
+          assertWorkspaceAutomationAllowed: async () => {
+            throw new WorkspaceAutomationBlockedError({
+              kind: "change_request",
+              forge: "github",
+              number: 42,
+              headRepository: "contributor/paseo",
+            });
+          },
           emitWorkspaceUpdateForWorkspaceId: async () => {},
           cacheWorkspaceSetupSnapshot: () => {},
-          emit: (message) => workspaceSetupEvents.push(message),
+          emit: (message) => emitted.push(message),
           sessionLogger: createLogger(),
-          terminalManager: null,
-          archiveWorkspaceRecord: async () => {},
-          serviceProxy: null,
+          terminalManager: createTerminalManagerStub().manager,
           scriptRuntimeStore: null,
+          projectConfigStore: createTestProjectConfigStore(),
           getDaemonTcpPort: null,
           getDaemonTcpHost: null,
           onScriptsChanged: null,
         },
-        {
-          cwd: repoDir,
-          worktreeSlug: "agent-setup-after-create",
-          runSetup: false,
-          paseoHome,
-        },
-        {
-          setupContinuation: {
-            kind: "agent",
-            terminalManager: createTerminalManagerStub().manager,
-            appendTimelineItem: async ({ agentId, item }) => {
-              expect(agentId).toBe("agent-after-create");
-              if (item.type !== "tool_call") {
-                throw new Error(`Expected tool call timeline item, got ${item.type}`);
-              }
-              appendedItems.push({ name: item.name, status: item.status });
-              return true;
-            },
-            emitLiveTimelineItem: async ({ agentId, item }) => {
-              expect(agentId).toBe("agent-after-create");
-              if (item.type !== "tool_call") {
-                throw new Error(`Expected tool call timeline item, got ${item.type}`);
-              }
-              liveItems.push({ name: item.name, status: item.status });
-              return true;
-            },
-            logger: createLogger(),
-          },
-        },
+        { cwd: repoDir, worktreeSlug: "blocked-fork", paseoHome },
       );
 
-      expect(result.setupContinuation?.kind).toBe("agent");
-      expect(workspaceSetupEvents).toEqual([]);
+      expect(existsSync(setupMarker)).toBe(false);
+      expect(emitted).toContainEqual(
+        expect.objectContaining({
+          type: "workspace_setup_progress",
+          payload: expect.objectContaining({ status: "blocked" }),
+        }),
+      );
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 
-      result.setupContinuation?.startAfterAgentCreate({ agentId: "agent-after-create" });
+  test("runs no setup, script or teardown for an untrusted pull-ref head of the base repository", async () => {
+    const setupMarker = "setup-ran";
+    const teardownMarker = "teardown-ran";
+    const writeMarker = (name: string) =>
+      `node -e "require('fs').writeFileSync(require('path').join(process.env.PASEO_SOURCE_CHECKOUT_PATH, '${name}'), 'ran')"`;
+    const { tempDir, repoDir } = createGitRepo({
+      paseoConfig: {
+        worktree: { setup: [writeMarker(setupMarker)], teardown: [writeMarker(teardownMarker)] },
+        scripts: { app: { command: "echo app" } },
+      },
+    });
+    const paseoHome = path.join(tempDir, ".paseo");
+    addOriginServingPullRef({ tempDir, repoDir, revision: "main" });
+    const github = withUntrustedPullRefHead(createGitHubServiceStub());
+    const {
+      runWorkflow,
+      workspaceRegistry,
+      assertAutomationAllowed,
+      emitted,
+      setupPromises,
+      terminals,
+    } = createWorktreeWorkflowForTest({ paseoHome, github });
 
-      await vi.waitFor(() => {
-        expect(appendedItems).toContainEqual({
-          name: "paseo_worktree_setup",
-          status: "completed",
-        });
+    const checkout = await runWorkflow({
+      cwd: repoDir,
+      action: "checkout",
+      githubPrNumber: 123,
+      paseoHome,
+    });
+    expect(emitted).toContainEqual(
+      expect.objectContaining({
+        type: "workspace_setup_progress",
+        payload: expect.objectContaining({
+          status: "blocked",
+          blockedSource: {
+            kind: "change_request",
+            forge: "github",
+            number: 123,
+            headRepository: "owner/repo",
+          },
+        }),
+      }),
+    );
+    expect(setupPromises).toHaveLength(0);
+    expect(existsSync(path.join(repoDir, setupMarker))).toBe(false);
+
+    const scripts = createWorkspaceScriptsService({
+      scriptRuntimeStore: new WorkspaceScriptRuntimeStore(),
+      terminalManager: terminals.manager,
+      projectConfigStore: createTestProjectConfigStore(),
+      workspaceRegistry,
+      workspaceRuntimeStore: { get: () => null },
+      getDaemonTcpHost: null,
+      resolveScriptHealth: null,
+      getGlobalServicePorts: async () => undefined,
+      lifecycle: null,
+      logger: createLogger(),
+      emit: () => {},
+      publishStatusUpdate: () => {},
+      spawnWorkspaceScript,
+      assertAutomationAllowed,
+    });
+    await expect(
+      scripts.launch({ workspaceId: checkout.workspace.workspaceId, scriptName: "app" }),
+    ).rejects.toBeInstanceOf(WorkspaceAutomationBlockedError);
+    expect(terminals.terminals).toEqual([]);
+
+    const { workspaceId, untrustedSource } = checkout.workspace;
+    const { worktreePath } = checkout.worktree;
+    const activeWorkspaces = [
+      {
+        workspaceId,
+        cwd: worktreePath,
+        kind: "worktree" as const,
+        worktreeRoot: worktreePath,
+        isPaseoOwnedWorktree: true,
+        mainRepoRoot: repoDir,
+        untrustedSource,
+      },
+    ];
+    await handlePaseoWorktreeArchiveRequest(
+      {
+        paseoHome,
+        github,
+        workspaceGitService: {
+          listWorktrees: async () => [],
+          invalidateWorktrees: () => {},
+          scheduleRefreshForCwd: () => {},
+        },
+        agentManager: {
+          listAgents: () => [],
+          archiveAgent: async () => ({ archivedAt: new Date().toISOString() }),
+          archiveSnapshot: async () => ({}),
+        },
+        agentStorage: createAgentStorageStub(),
+        findWorkspaceIdForCwd: async () => workspaceId,
+        listActiveWorkspaces: async () => activeWorkspaces,
+        archiveWorkspaceRecord: createArchiveWorkspaceRecordMutator(activeWorkspaces, []),
+        emit: () => {},
+        emitWorkspaceUpdatesForWorkspaceIds: async () => {},
+        markWorkspaceArchiving: () => {},
+        clearWorkspaceArchiving: () => {},
+        killTerminalsForWorkspace: async () => {},
+        assertWorkspaceAutomationAllowed: assertAutomationAllowed,
+        isCheckoutUntrusted: async () => false,
+        projectConfigStore: createTestProjectConfigStore(),
+        sessionLogger: createLogger(),
+      },
+      { type: "paseo_worktree_archive_request", requestId: "req-archive", worktreePath },
+    );
+    expect(existsSync(worktreePath)).toBe(false);
+    expect(existsSync(path.join(repoDir, teardownMarker))).toBe(false);
+  });
+
+  test("blocks automatic setup when checking out or branching off a retained fork PR branch", async () => {
+    const { tempDir, repoDir } = createGitRepo();
+    const paseoHome = path.join(tempDir, ".paseo");
+    const setupMarker = path.join(tempDir, "setup-ran.txt");
+    const setupScript = `node -e "require('fs').appendFileSync('${setupMarker.replace(/\\/g, "\\\\")}', process.cwd() + '\\n')"`;
+    writeFileSync(
+      path.join(repoDir, "paseo.json"),
+      JSON.stringify({
+        worktree: {
+          setup: [setupScript],
+        },
+      }),
+    );
+    execFileSync("git", ["add", "paseo.json"], { cwd: repoDir, stdio: "pipe" });
+    execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "add paseo.json"], {
+      cwd: repoDir,
+      stdio: "pipe",
+    });
+
+    const forkRemoteDir = path.join(tempDir, "fork.git");
+    const forkCommitTree = execFileSync("git", ["rev-parse", "HEAD^{tree}"], {
+      cwd: repoDir,
+      stdio: "pipe",
+    })
+      .toString()
+      .trim();
+    const forkHead = execFileSync(
+      "git",
+      ["commit-tree", forkCommitTree, "-p", "HEAD", "-m", "fork commit"],
+      { cwd: repoDir, stdio: "pipe" },
+    )
+      .toString()
+      .trim();
+    execFileSync("git", ["clone", "--bare", repoDir, forkRemoteDir], { stdio: "pipe" });
+    execFileSync("git", ["push", forkRemoteDir, `${forkHead}:refs/heads/fork-pr`], {
+      cwd: repoDir,
+      stdio: "pipe",
+    });
+
+    const originRemoteDir = path.join(tempDir, "origin.git");
+    execFileSync("git", ["clone", "--bare", repoDir, originRemoteDir], { stdio: "pipe" });
+    execFileSync("git", ["push", originRemoteDir, `${forkHead}:refs/pull/526/head`], {
+      cwd: repoDir,
+      stdio: "pipe",
+    });
+    execFileSync("git", ["remote", "add", "origin", originRemoteDir], {
+      cwd: repoDir,
+      stdio: "pipe",
+    });
+    execFileSync("git", ["fetch", "origin"], { cwd: repoDir, stdio: "pipe" });
+
+    const github: ForgeService = {
+      ...createGitHubServiceStub(),
+      getPullRequestCheckoutTarget: async () => ({
+        number: 526,
+        baseRefName: "main",
+        headRefName: "fork-pr",
+        headOwnerLogin: "contributor",
+        headRepositorySshUrl: forkRemoteDir,
+        headRepositoryUrl: forkRemoteDir,
+        isCrossRepository: true,
+        headTrust: { trusted: false, headRepository: "contributor/fork" },
+        checkoutRefs: [{ remoteName: "origin", remoteRef: "refs/pull/526/head" }],
+      }),
+    };
+    const { runWorkflow, emitted, setupPromises } = createWorktreeWorkflowForTest({
+      paseoHome,
+      github,
+    });
+
+    try {
+      const prCheckout = await runWorkflow({
+        cwd: repoDir,
+        action: "checkout",
+        githubPrNumber: 526,
+        paseoHome,
       });
-      expect(liveItems).toEqual([]);
+      expect(emitted).toContainEqual(
+        expect.objectContaining({
+          type: "workspace_setup_progress",
+          payload: expect.objectContaining({
+            workspaceId: prCheckout.workspace.workspaceId,
+            status: "blocked",
+          }),
+        }),
+      );
+      expect(setupPromises).toHaveLength(0);
+      expect(existsSync(setupMarker)).toBe(false);
+
+      // Remove PR worktree, retaining contributor/fork-pr local branch.
+      await deletePaseoWorktree({
+        cwd: repoDir,
+        worktreePath: prCheckout.worktree.worktreePath,
+        paseoHome,
+        untrusted: true,
+        projectConfigStore: createTestProjectConfigStore(),
+      });
+
+      const rechecked = await runWorkflow({
+        cwd: repoDir,
+        action: "checkout",
+        refName: "contributor/fork-pr",
+        worktreeSlug: "rechecked-fork-pr",
+        paseoHome,
+      });
+      expect(emitted).toContainEqual(
+        expect.objectContaining({
+          type: "workspace_setup_progress",
+          payload: expect.objectContaining({
+            workspaceId: rechecked.workspace.workspaceId,
+            status: "blocked",
+          }),
+        }),
+      );
+      expect(setupPromises).toHaveLength(0);
+      expect(existsSync(setupMarker)).toBe(false);
+      expect(rechecked.workspace.untrustedSource).toBeDefined();
+
+      const branchedOff = await runWorkflow({
+        cwd: repoDir,
+        action: "branch-off",
+        refName: "contributor/fork-pr",
+        branchName: "fork-followup",
+        worktreeSlug: "fork-followup",
+        paseoHome,
+      });
+      expect(emitted).toContainEqual(
+        expect.objectContaining({
+          type: "workspace_setup_progress",
+          payload: expect.objectContaining({
+            workspaceId: branchedOff.workspace.workspaceId,
+            status: "blocked",
+          }),
+        }),
+      );
+      expect(setupPromises).toHaveLength(0);
+      expect(existsSync(setupMarker)).toBe(false);
+      expect(branchedOff.workspace.untrustedSource).toBeDefined();
+
+      // Ordinary non-fork local branch runs worktree.setup normally.
+      execFileSync("git", ["branch", "trusted-branch", "main"], { cwd: repoDir, stdio: "pipe" });
+      const trusted = await runWorkflow({
+        cwd: repoDir,
+        action: "checkout",
+        refName: "trusted-branch",
+        worktreeSlug: "trusted-branch",
+        paseoHome,
+      });
+      await expect.poll(() => existsSync(setupMarker), { timeout: 5000 }).toBe(true);
+      await Promise.all(setupPromises.splice(0));
+      expect(trusted.workspace.untrustedSource).toBeUndefined();
+      expect(readFileSync(setupMarker, "utf8")).toContain("trusted-branch");
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
 });
 
-function createAgentStorageStub(): Pick<AgentStorage, "list"> {
+function createAgentStorageStub(): Pick<AgentStorage, "listAll"> {
   return {
-    list: async (): Promise<StoredAgentRecord[]> => [],
+    listAll: async (): Promise<StoredAgentRecord[]> => [],
   };
 }
 
@@ -485,6 +850,16 @@ function createGitRepo(options?: { paseoConfig?: Record<string, unknown> }) {
   return { tempDir, repoDir };
 }
 
+function addOriginServingPullRef(options: { tempDir: string; repoDir: string; revision: string }) {
+  const { tempDir, repoDir, revision } = options;
+  const remoteDir = path.join(tempDir, "origin.git");
+  execFileSync("git", ["clone", "--bare", repoDir, remoteDir], { stdio: "pipe" });
+  execFileSync("git", [`--git-dir=${remoteDir}`, "update-ref", "refs/pull/123/head", revision], {
+    stdio: "pipe",
+  });
+  execFileSync("git", ["remote", "add", "origin", remoteDir], { cwd: repoDir, stdio: "pipe" });
+}
+
 function createGitHubPrRemoteRepo() {
   const { tempDir, repoDir } = createGitRepo();
   const featureBranch = "feature/review-pr";
@@ -501,14 +876,7 @@ function createGitHubPrRemoteRepo() {
   execFileSync("git", ["checkout", "main"], { cwd: repoDir, stdio: "pipe" });
   execFileSync("git", ["branch", "-D", featureBranch], { cwd: repoDir, stdio: "pipe" });
 
-  const remoteDir = path.join(tempDir, "remote.git");
-  execFileSync("git", ["clone", "--bare", repoDir, remoteDir], {
-    stdio: "pipe",
-  });
-  execFileSync("git", [`--git-dir=${remoteDir}`, "update-ref", "refs/pull/123/head", featureSha], {
-    stdio: "pipe",
-  });
-  execFileSync("git", ["remote", "add", "origin", remoteDir], { cwd: repoDir, stdio: "pipe" });
+  addOriginServingPullRef({ tempDir, repoDir, revision: featureSha });
   execFileSync("git", ["fetch", "origin"], { cwd: repoDir, stdio: "pipe" });
 
   return { tempDir, repoDir };
@@ -516,11 +884,114 @@ function createGitHubPrRemoteRepo() {
 
 describe("runWorktreeSetupInBackground", () => {
   const cleanupPaths: string[] = [];
+  let stopSetup: (() => Promise<void>) | undefined;
 
-  afterEach(() => {
+  afterEach(async () => {
+    await stopSetup?.();
+    stopSetup = undefined;
     for (const target of cleanupPaths.splice(0)) {
       rmSync(target, { recursive: true, force: true });
     }
+  });
+
+  function startSubdirectorySetup(command: string) {
+    const tempDir = realpathSync.native(mkdtempSync(path.join(tmpdir(), "worktree-setup-test-")));
+    cleanupPaths.push(tempDir);
+    const repoDir = path.join(tempDir, "source");
+    const sourceWorkspaceCwd = path.join(repoDir, "packages", "app");
+    const worktree: WorktreeConfig = {
+      branchName: "feature-subdirectory-setup",
+      worktreePath: path.join(tempDir, "worktree"),
+    };
+    const workspaceCwd = path.join(worktree.worktreePath, "packages", "app");
+    // Setup consumes an existing workspace. Git creation is covered by the workflow tests.
+    mkdirSync(sourceWorkspaceCwd, { recursive: true });
+    mkdirSync(workspaceCwd, { recursive: true });
+    execFileSync("git", ["init", "-b", worktree.branchName], {
+      cwd: worktree.worktreePath,
+      stdio: "pipe",
+    });
+    writeFileSync(
+      path.join(workspaceCwd, "paseo.json"),
+      JSON.stringify({
+        worktree: {
+          setup: [command],
+        },
+      }),
+    );
+    const paseoHome = path.join(tempDir, ".paseo");
+
+    const controller = new AbortController();
+    const completion = runWorktreeSetupInBackground(
+      {
+        paseoHome,
+        emitWorkspaceUpdateForWorkspaceId: async () => {},
+        cacheWorkspaceSetupSnapshot: () => {},
+        emit: () => {},
+        sessionLogger: createLogger(),
+        terminalManager: null,
+        projectConfigStore: createTestProjectConfigStore(),
+      },
+      {
+        requestCwd: sourceWorkspaceCwd,
+        repoRoot: repoDir,
+        workspaceId: "ws-subdirectory-setup",
+        worktree,
+        shouldBootstrap: true,
+        slug: "feature-subdirectory-setup",
+        worktreePath: worktree.worktreePath,
+        workspaceCwd,
+      },
+      controller.signal,
+    );
+    const stop = async () => {
+      controller.abort();
+      await completion;
+    };
+    stopSetup = stop;
+    return { tempDir, workspaceCwd, worktreePath: worktree.worktreePath, completion, stop };
+  }
+
+  test("runs setup from an exact workspace subdirectory", async () => {
+    const setup = startSubdirectorySetup("pwd > setup-cwd.txt");
+    await setup.completion;
+
+    expect(existsSync(path.join(setup.workspaceCwd, "setup-cwd.txt"))).toBe(true);
+    expect(existsSync(path.join(setup.worktreePath, "setup-cwd.txt"))).toBe(false);
+  });
+
+  test("teardown stops unfinished setup before removing its workspace", async ({
+    onTestFinished,
+  }) => {
+    const setup = startSubdirectorySetup(
+      `node -e "require('fs').writeFileSync('setup-pid.txt', String(process.pid)); setInterval(()=>{},1000)"`,
+    );
+    let pid = 0;
+    const probeChild = () => process.kill(pid, 0);
+    onTestFinished(async () => {
+      try {
+        expect(pid).toBeGreaterThan(0);
+        expect(existsSync(setup.tempDir)).toBe(false);
+        expect(probeChild).toThrow(expect.objectContaining({ code: "ESRCH" }));
+      } finally {
+        // Keep a failing cleanup regression from leaking its deliberately live child.
+        await setup.stop();
+      }
+    });
+    await expect
+      .poll(
+        () => {
+          try {
+            pid = Number(readFileSync(path.join(setup.workspaceCwd, "setup-pid.txt"), "utf8"));
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+            pid = 0;
+          }
+          return pid;
+        },
+        { timeout: 30_000 },
+      )
+      .toBeGreaterThan(0);
   });
 
   test("emits running then completed snapshots for no-setup workspaces without auto-starting scripts", async () => {
@@ -541,7 +1012,7 @@ describe("runWorktreeSetupInBackground", () => {
       cwd: repoDir,
       baseBranch: "main",
       worktreeSlug: "feature-no-setup",
-      runSetup: false,
+
       paseoHome,
     });
     const worktreePath = createdWorktree.worktreePath;
@@ -550,7 +1021,6 @@ describe("runWorktreeSetupInBackground", () => {
     const logger = createLogger();
     const terminalManager = createTerminalManagerStub();
     const emitWorkspaceUpdateForWorkspaceId = vi.fn(async () => {});
-    const archiveWorkspaceRecord = vi.fn(async () => {});
 
     await runWorktreeSetupInBackground(
       {
@@ -561,7 +1031,7 @@ describe("runWorktreeSetupInBackground", () => {
         emit: (message) => emitted.push(message),
         sessionLogger: logger,
         terminalManager: terminalManager.manager,
-        archiveWorkspaceRecord,
+        projectConfigStore: createTestProjectConfigStore(),
       },
       {
         requestCwd: repoDir,
@@ -619,11 +1089,10 @@ describe("runWorktreeSetupInBackground", () => {
     });
 
     expect(terminalManager.terminals).toHaveLength(0);
-    expect(archiveWorkspaceRecord).not.toHaveBeenCalled();
     expect(emitWorkspaceUpdateForWorkspaceId).toHaveBeenCalledWith("42");
   });
 
-  test("archives the pending workspace and emits a failed snapshot when setup cannot start", async () => {
+  test("keeps the workspace available and emits a failed snapshot when setup cannot start", async () => {
     const { tempDir, repoDir } = createGitRepo();
     cleanupPaths.push(tempDir);
 
@@ -640,7 +1109,7 @@ describe("runWorktreeSetupInBackground", () => {
       cwd: repoDir,
       baseBranch: "main",
       worktreeSlug: "broken-feature",
-      runSetup: false,
+
       paseoHome,
     });
     const worktreePath = createdWorktree.worktreePath;
@@ -648,7 +1117,6 @@ describe("runWorktreeSetupInBackground", () => {
     const snapshots = new Map<string, unknown>();
     const logger = createLogger();
     const emitWorkspaceUpdateForWorkspaceId = vi.fn(async () => {});
-    const archiveWorkspaceRecord = vi.fn(async () => {});
     const workspaceId = "ws-broken-feature";
 
     await runWorktreeSetupInBackground(
@@ -660,7 +1128,7 @@ describe("runWorktreeSetupInBackground", () => {
         emit: (message) => emitted.push(message),
         sessionLogger: logger,
         terminalManager: null,
-        archiveWorkspaceRecord,
+        projectConfigStore: createTestProjectConfigStore(),
       },
       {
         requestCwd: repoDir,
@@ -692,7 +1160,8 @@ describe("runWorktreeSetupInBackground", () => {
       status: "failed",
       error: expect.stringMatching(/Failed to parse paseo\.json at .*paseo\.json/),
     });
-    expect(archiveWorkspaceRecord).toHaveBeenCalledWith(workspaceId);
+    expect(existsSync(worktreePath)).toBe(true);
+    expect(existsSync(path.join(worktreePath, "paseo.json"))).toBe(true);
     expect(emitWorkspaceUpdateForWorkspaceId).toHaveBeenCalledWith(workspaceId);
   });
 
@@ -715,7 +1184,7 @@ describe("runWorktreeSetupInBackground", () => {
         cwd: repoDir,
         baseBranch: "main",
         worktreeSlug: "feature-running-setup",
-        runSetup: false,
+
         paseoHome,
       });
       const worktreePath = createdWorktree.worktreePath;
@@ -723,7 +1192,6 @@ describe("runWorktreeSetupInBackground", () => {
       const snapshots = new Map<string, unknown>();
       const logger = createLogger();
       const emitWorkspaceUpdateForWorkspaceId = vi.fn(async () => {});
-      const archiveWorkspaceRecord = vi.fn(async () => {});
 
       await runWorktreeSetupInBackground(
         {
@@ -734,7 +1202,7 @@ describe("runWorktreeSetupInBackground", () => {
           emit: (message) => emitted.push(message),
           sessionLogger: logger,
           terminalManager: null,
-          archiveWorkspaceRecord,
+          projectConfigStore: createTestProjectConfigStore(),
         },
         {
           requestCwd: repoDir,
@@ -784,7 +1252,7 @@ describe("runWorktreeSetupInBackground", () => {
       const setupOutputMessage = runningMessages.find((message) =>
         message.payload.detail.commands[0]?.log.includes("phase-one"),
       );
-      expect(setupOutputMessage?.payload.detail.log).toContain("phase-one");
+      expect(setupOutputMessage?.payload.detail.log).toBe("");
       expect(setupOutputMessage?.payload.detail.commands[0]).toMatchObject({
         index: 1,
         command: "sh -c \"printf 'phase-one\\\\n'; sleep 0.1; printf 'phase-two\\\\n'\"",
@@ -802,7 +1270,7 @@ describe("runWorktreeSetupInBackground", () => {
           branchName: "feature-running-setup",
         },
       });
-      expect(progressMessages.at(-1)?.payload.detail.log).toContain("phase-two");
+      expect(progressMessages.at(-1)?.payload.detail.log).toBe("");
       expect(progressMessages.at(-1)?.payload.detail.commands[0]).toMatchObject({
         index: 1,
         command: "sh -c \"printf 'phase-one\\\\n'; sleep 0.1; printf 'phase-two\\\\n'\"",
@@ -838,7 +1306,7 @@ describe("runWorktreeSetupInBackground", () => {
       cwd: repoDir,
       baseBranch: "main",
       worktreeSlug: "reused-worktree",
-      runSetup: false,
+
       paseoHome,
     });
 
@@ -847,7 +1315,6 @@ describe("runWorktreeSetupInBackground", () => {
     const logger = createLogger();
     const terminalManager = createTerminalManagerStub();
     const emitWorkspaceUpdateForWorkspaceId = vi.fn(async () => {});
-    const archiveWorkspaceRecord = vi.fn(async () => {});
 
     await runWorktreeSetupInBackground(
       {
@@ -858,7 +1325,7 @@ describe("runWorktreeSetupInBackground", () => {
         emit: (message) => emitted.push(message),
         sessionLogger: logger,
         terminalManager: terminalManager.manager,
-        archiveWorkspaceRecord,
+        projectConfigStore: createTestProjectConfigStore(),
       },
       {
         requestCwd: repoDir,
@@ -907,7 +1374,6 @@ describe("runWorktreeSetupInBackground", () => {
       status: "completed",
       error: null,
     });
-    expect(archiveWorkspaceRecord).not.toHaveBeenCalled();
     expect(emitWorkspaceUpdateForWorkspaceId).toHaveBeenCalledWith("44");
   });
 
@@ -929,7 +1395,7 @@ describe("runWorktreeSetupInBackground", () => {
       cwd: repoDir,
       baseBranch: "main",
       worktreeSlug: "feature-service-failure",
-      runSetup: false,
+
       paseoHome,
     });
     const worktreePath = createdWorktree.worktreePath;
@@ -942,7 +1408,6 @@ describe("runWorktreeSetupInBackground", () => {
       },
     });
     const emitWorkspaceUpdateForWorkspaceId = vi.fn(async () => {});
-    const archiveWorkspaceRecord = vi.fn(async () => {});
 
     await runWorktreeSetupInBackground(
       {
@@ -953,7 +1418,7 @@ describe("runWorktreeSetupInBackground", () => {
         emit: (message) => emitted.push(message),
         sessionLogger: logger,
         terminalManager: terminalManager.manager,
-        archiveWorkspaceRecord,
+        projectConfigStore: createTestProjectConfigStore(),
       },
       {
         requestCwd: repoDir,
@@ -993,7 +1458,6 @@ describe("runWorktreeSetupInBackground", () => {
       status: "completed",
       error: null,
     });
-    expect(archiveWorkspaceRecord).not.toHaveBeenCalled();
     expect(emitWorkspaceUpdateForWorkspaceId).toHaveBeenCalledWith("45");
   });
 
@@ -1015,7 +1479,7 @@ describe("runWorktreeSetupInBackground", () => {
       cwd: repoDir,
       baseBranch: "main",
       worktreeSlug: "feature-socket-mode",
-      runSetup: false,
+
       paseoHome,
     });
     const worktreePath = createdWorktree.worktreePath;
@@ -1024,7 +1488,6 @@ describe("runWorktreeSetupInBackground", () => {
     const logger = createLogger();
     const terminalManager = createTerminalManagerStub();
     const emitWorkspaceUpdateForWorkspaceId = vi.fn(async () => {});
-    const archiveWorkspaceRecord = vi.fn(async () => {});
 
     await runWorktreeSetupInBackground(
       {
@@ -1035,7 +1498,7 @@ describe("runWorktreeSetupInBackground", () => {
         emit: (message) => emitted.push(message),
         sessionLogger: logger,
         terminalManager: terminalManager.manager,
-        archiveWorkspaceRecord,
+        projectConfigStore: createTestProjectConfigStore(),
       },
       {
         requestCwd: repoDir,
@@ -1056,7 +1519,6 @@ describe("runWorktreeSetupInBackground", () => {
       status: "completed",
       error: null,
     });
-    expect(archiveWorkspaceRecord).not.toHaveBeenCalled();
     expect(emitWorkspaceUpdateForWorkspaceId).toHaveBeenCalledWith("46");
   });
 
@@ -1083,6 +1545,7 @@ describe("runWorktreeSetupInBackground", () => {
       {
         emit: (message) => emitted.push(message),
         workspaceSetupSnapshots: snapshots,
+        getWorkspace: async () => null,
       },
       {
         type: "workspace_setup_status_request",
@@ -1118,6 +1581,7 @@ describe("runWorktreeSetupInBackground", () => {
       {
         emit: (message) => emitted.push(message),
         workspaceSetupSnapshots: new Map(),
+        getWorkspace: async () => null,
       },
       {
         type: "workspace_setup_status_request",
@@ -1134,6 +1598,120 @@ describe("runWorktreeSetupInBackground", () => {
         snapshot: null,
       },
     });
+  });
+
+  test("reports persisted fork provenance as blocked after restart", async () => {
+    const emitted: SessionOutboundMessage[] = [];
+    await handleWorkspaceSetupStatusRequest(
+      {
+        emit: (message) => emitted.push(message),
+        workspaceSetupSnapshots: new Map(),
+        getWorkspace: async () =>
+          ({
+            workspaceId: "ws-fork",
+            cwd: "/repo/fork",
+            worktreeRoot: "/repo/fork",
+            branch: "fork-branch",
+            untrustedSource: {
+              kind: "change_request",
+              forge: "github",
+              number: 42,
+              headRepository: "contributor/paseo",
+            },
+          }) as PersistedWorkspaceRecord,
+      },
+      {
+        type: "workspace_setup_status_request",
+        workspaceId: "ws-fork",
+        requestId: "req-blocked",
+      },
+    );
+
+    expect(emitted[0]).toMatchObject({
+      type: "workspace_setup_status_response",
+      payload: {
+        snapshot: {
+          status: "blocked",
+          blockedSource: { number: 42, headRepository: "contributor/paseo" },
+        },
+      },
+    });
+  });
+
+  test("run setup clears the block and starts the existing setup runtime once", async () => {
+    const tempDir = mkdtempSync(path.join(tmpdir(), "workspace-setup-run-"));
+    cleanupPaths.push(tempDir);
+    execFileSync("git", ["init", "-b", "fork-branch"], { cwd: tempDir, stdio: "ignore" });
+    const setupMarker = path.join(tempDir, "setup-ran");
+    writeFileSync(
+      path.join(tempDir, "paseo.json"),
+      JSON.stringify({
+        worktree: {
+          setup: [`node -e "require('fs').writeFileSync('setup-ran', 'ran')"`],
+          terminals: [{ command: "start-preview" }],
+        },
+      }),
+    );
+    const emitted: SessionOutboundMessage[] = [];
+    let blocked = true;
+    const operations: Array<(signal: AbortSignal) => Promise<void>> = [];
+    const workspace = {
+      workspaceId: "ws-fork",
+      cwd: tempDir,
+      worktreeRoot: tempDir,
+      branch: "fork-branch",
+      mainRepoRoot: tempDir,
+      archivedAt: null,
+    } as PersistedWorkspaceRecord;
+    const terminalManager = createTerminalManagerStub();
+    const dependencies = {
+      getWorkspace: async () => workspace,
+      clearAutomationBlock: async () => {
+        if (!blocked) return false;
+        blocked = false;
+        return true;
+      },
+      startWorkspaceSetup: (
+        _workspaceId: string,
+        operation: (signal: AbortSignal) => Promise<void>,
+      ) => operations.push(operation),
+      emitWorkspaceUpdateForWorkspaceId: vi.fn(async () => {}),
+      cacheWorkspaceSetupSnapshot: vi.fn(),
+      emit: (message: SessionOutboundMessage) => emitted.push(message),
+      sessionLogger: createLogger(),
+      terminalManager: terminalManager.manager,
+      scriptRuntimeStore: null,
+      projectConfigStore: createTestProjectConfigStore(),
+      getDaemonTcpPort: null,
+      getDaemonTcpHost: null,
+      onScriptsChanged: null,
+    };
+
+    await handleWorkspaceSetupRunRequest(dependencies, {
+      type: "workspace.setup.run.request",
+      workspaceId: "ws-fork",
+      requestId: "req-run-1",
+    });
+    await handleWorkspaceSetupRunRequest(dependencies, {
+      type: "workspace.setup.run.request",
+      workspaceId: "ws-fork",
+      requestId: "req-run-2",
+    });
+
+    expect(operations).toHaveLength(1);
+    await operations[0]!(new AbortController().signal);
+    expect(readFileSync(setupMarker, "utf8")).toBe("ran");
+    expect(terminalManager.terminals[0]?.sent).toEqual(["start-preview\r"]);
+    expect(emitted.filter((message) => message.type === "workspace.setup.run.response")).toEqual([
+      {
+        type: "workspace.setup.run.response",
+        payload: { requestId: "req-run-1", workspaceId: "ws-fork", started: true, error: null },
+      },
+      {
+        type: "workspace.setup.run.response",
+        payload: { requestId: "req-run-2", workspaceId: "ws-fork", started: false, error: null },
+      },
+    ]);
   });
 });
 
@@ -1200,248 +1778,6 @@ describe("handleCreatePaseoWorktreeRequest", () => {
 
     const readme = readFileSync(path.join(worktreePath, "README.md"), "utf8");
     expect(readme).toContain("review branch");
-  });
-
-  test("buildAgentSessionConfig checks out the GitHub PR branch for agent worktrees", async () => {
-    const { tempDir, repoDir } = createGitHubPrRemoteRepo();
-    cleanupPaths.push(tempDir);
-    const events: string[] = [];
-
-    const result = await buildAgentSessionConfig(
-      {
-        paseoHome: path.join(tempDir, ".paseo"),
-        sessionLogger: createLogger(),
-        workspaceGitService: {
-          resolveRepoRoot: vi.fn(async () => repoDir),
-          resolveDefaultBranch: vi.fn(async () => "main"),
-        } as unknown as WorkspaceGitService,
-        createPaseoWorktree: createPaseoWorktreeForTest({
-          paseoHome: path.join(tempDir, ".paseo"),
-          events,
-        }),
-        checkoutExistingBranch: async () => {
-          throw new Error("should not checkout existing branch");
-        },
-        createBranchFromBase: async () => {
-          throw new Error("should not create a new branch from base");
-        },
-      },
-      {
-        provider: "codex",
-        cwd: repoDir,
-      },
-      {
-        createWorktree: true,
-        worktreeSlug: "agent-review-pr-123",
-        action: "checkout",
-        githubPrNumber: 123,
-        refName: "feature/review-pr",
-      },
-    );
-
-    expect(result.sessionConfig.cwd).toContain("agent-review-pr-123");
-    expect(events.some((event) => event.startsWith("workspace:"))).toBe(true);
-
-    const branch = execFileSync("git", ["branch", "--show-current"], {
-      cwd: result.sessionConfig.cwd,
-      stdio: "pipe",
-    })
-      .toString()
-      .trim();
-    expect(branch).toBe("feature/review-pr");
-  });
-
-  test("buildAgentSessionConfig uses the normalized new branch name as the worktree slug fallback", async () => {
-    const { tempDir, repoDir } = createGitRepo();
-    cleanupPaths.push(tempDir);
-    const paseoHome = path.join(tempDir, ".paseo");
-
-    const result = await buildAgentSessionConfig(
-      {
-        paseoHome,
-        sessionLogger: createLogger(),
-        workspaceGitService: {
-          resolveRepoRoot: vi.fn(async () => repoDir),
-          resolveDefaultBranch: vi.fn(async () => "main"),
-        } as unknown as WorkspaceGitService,
-        createPaseoWorktree: createPaseoWorktreeForTest({ paseoHome }),
-        checkoutExistingBranch: async () => {
-          throw new Error("should not checkout existing branch");
-        },
-        createBranchFromBase: async () => {
-          throw new Error("should not create a branch outside the worktree service");
-        },
-      },
-      {
-        provider: "codex",
-        cwd: repoDir,
-      },
-      {
-        createWorktree: true,
-        createNewBranch: true,
-        newBranchName: "feature-x",
-      },
-    );
-
-    expect(path.basename(result.sessionConfig.cwd)).toBe("feature-x");
-  });
-
-  test("buildAgentSessionConfig passes prompt and attachment context into worktree creation", async () => {
-    const createPaseoWorktree = vi.fn(async () => ({
-      worktree: {
-        branchName: "fix-attached-pr-context",
-        worktreePath: "/tmp/worktrees/fix-attached-pr-context",
-      },
-      intent: {
-        kind: "branch-off" as const,
-        baseBranch: "main",
-        branchName: "fix-attached-pr-context",
-      },
-      workspace: {
-        workspaceId: "ws-fix-attached-pr-context",
-        projectId: "/tmp/repo",
-        cwd: "/tmp/worktrees/fix-attached-pr-context",
-        kind: "worktree" as const,
-        displayName: "fix-attached-pr-context",
-        createdAt: "2026-04-30T00:00:00.000Z",
-        updatedAt: "2026-04-30T00:00:00.000Z",
-        archivedAt: null,
-      },
-      repoRoot: "/tmp/repo",
-      created: true,
-    }));
-    const firstAgentContext = {
-      prompt: "Create a worktree name from this prompt",
-      attachments: [
-        {
-          type: "github_pr" as const,
-          mimeType: "application/github-pr",
-          number: 123,
-          title: "Fix worktree naming",
-          url: "https://github.com/getpaseo/paseo/pull/123",
-          baseRefName: "main",
-          headRefName: "fix/worktree-naming",
-        },
-      ],
-    };
-
-    const result = await buildAgentSessionConfig(
-      {
-        sessionLogger: createLogger(),
-        workspaceGitService: {
-          resolveDefaultBranch: vi.fn(async () => "main"),
-        } as unknown as WorkspaceGitService,
-        createPaseoWorktree,
-        checkoutExistingBranch: async () => {
-          throw new Error("should not checkout existing branch");
-        },
-        createBranchFromBase: async () => {
-          throw new Error("should not create a branch outside the worktree service");
-        },
-      },
-      {
-        provider: "codex",
-        cwd: "/tmp/repo",
-      },
-      {
-        createWorktree: true,
-        action: "branch-off",
-      },
-      undefined,
-      firstAgentContext,
-    );
-
-    expect(createPaseoWorktree).toHaveBeenCalledWith(
-      expect.objectContaining({
-        firstAgentContext,
-      }),
-      expect.anything(),
-    );
-    expect(result.sessionConfig.cwd).toBe("/tmp/worktrees/fix-attached-pr-context");
-  });
-
-  test("buildAgentSessionConfig invalidates GitHub cache after branch setup mutations", async () => {
-    const invalidate = vi.fn();
-    const createBranchFromBase = vi.fn(async () => {});
-    const checkoutExistingBranch = vi.fn(async () => ({ source: "local" as const }));
-    const createPaseoWorktree = vi.fn(async () => {
-      throw new Error("should not create worktree");
-    });
-
-    await buildAgentSessionConfig(
-      {
-        sessionLogger: createLogger(),
-        createPaseoWorktree,
-        checkoutExistingBranch,
-        createBranchFromBase,
-        github: { invalidate },
-      },
-      {
-        provider: "codex",
-        cwd: "/tmp/repo",
-      },
-      {
-        createNewBranch: true,
-        baseBranch: "main",
-        newBranchName: "feature-x",
-      },
-    );
-
-    expect(createBranchFromBase).toHaveBeenCalledWith({
-      cwd: "/tmp/repo",
-      baseBranch: "main",
-      newBranchName: "feature-x",
-    });
-    expect(invalidate).toHaveBeenCalledWith({ cwd: "/tmp/repo" });
-
-    invalidate.mockClear();
-
-    await buildAgentSessionConfig(
-      {
-        sessionLogger: createLogger(),
-        createPaseoWorktree,
-        checkoutExistingBranch,
-        createBranchFromBase,
-        github: { invalidate },
-      },
-      {
-        provider: "codex",
-        cwd: "/tmp/repo",
-      },
-      {
-        baseBranch: "release",
-      },
-    );
-
-    expect(checkoutExistingBranch).toHaveBeenCalledWith("/tmp/repo", "release");
-    expect(invalidate).toHaveBeenCalledWith({ cwd: "/tmp/repo" });
-  });
-
-  test("createPaseoWorktreeForTest forwards the default branch resolver for branch-off intents", async () => {
-    const { tempDir, repoDir } = createGitRepo();
-    cleanupPaths.push(tempDir);
-    const paseoHome = path.join(tempDir, ".paseo");
-    const resolveDefaultBranch = vi.fn(async () => "main");
-
-    const result = await createPaseoWorktreeForTest({ paseoHome })(
-      {
-        cwd: repoDir,
-        worktreeSlug: "resolver-feature",
-        action: "branch-off",
-        runSetup: false,
-        paseoHome,
-      },
-      { resolveDefaultBranch },
-    );
-
-    expect(result.intent).toMatchObject({
-      kind: "branch-off",
-      baseBranch: "main",
-      branchName: "resolver-feature",
-    });
-    const resolvedCwd = resolveDefaultBranch.mock.calls[0]?.[0];
-    expect(resolvedCwd).toBeDefined();
-    expect(realpathSync.native(resolvedCwd ?? "")).toBe(realpathSync.native(repoDir));
   });
 });
 
@@ -1579,6 +1915,7 @@ describe("handleCreatePaseoWorktreeRequest", () => {
           requestCwd: repoDir,
           worktree: {
             branchName: "response-after-create",
+            comparisonBaseRef: "refs/heads/main",
             worktreePath: registeredWorktreePath,
           },
           shouldBootstrap: true,
@@ -1623,7 +1960,7 @@ describe("handleCreatePaseoWorktreeRequest", () => {
           message.type === "create_paseo_worktree_response",
       );
       expect(response?.payload.workspace).toBeNull();
-      expect(response?.payload.error).toBe('action "checkout" requires refName or githubPrNumber');
+      expect(response?.payload.error).toBe('action "checkout" requires refName or checkoutSource');
       expect(response?.payload.errorCode).toBe("missing_checkout_target");
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
@@ -1689,7 +2026,7 @@ describe("handlePaseoWorktreeArchiveRequest worktree scope", () => {
       cwd: repoDir,
       baseBranch: "main",
       worktreeSlug: "archive-worktree-scope",
-      runSetup: false,
+
       paseoHome,
     });
     const sharedCwd = created.worktreePath;
@@ -1708,8 +2045,9 @@ describe("handlePaseoWorktreeArchiveRequest worktree scope", () => {
         paseoHome,
         github: createGitHubServiceStub(),
         workspaceGitService: {
-          getSnapshot: vi.fn(async () => null),
           listWorktrees: vi.fn(async () => []),
+          invalidateWorktrees: () => {},
+          scheduleRefreshForCwd: () => {},
         },
         agentManager: {
           listAgents: () => [],
@@ -1730,6 +2068,9 @@ describe("handlePaseoWorktreeArchiveRequest worktree scope", () => {
         markWorkspaceArchiving: vi.fn(),
         clearWorkspaceArchiving: vi.fn(),
         killTerminalsForWorkspace: vi.fn(async () => {}),
+        assertWorkspaceAutomationAllowed: async () => {},
+        isCheckoutUntrusted: async () => false,
+        projectConfigStore: createTestProjectConfigStore(),
         sessionLogger: createLogger(),
       },
       {
@@ -1764,7 +2105,7 @@ describe("handlePaseoWorktreeArchiveRequest worktree scope", () => {
       cwd: repoDir,
       baseBranch: "main",
       worktreeSlug: "archive-default-scope",
-      runSetup: false,
+
       paseoHome,
     });
     const workspaceId = "ws-default-scope";
@@ -1779,8 +2120,9 @@ describe("handlePaseoWorktreeArchiveRequest worktree scope", () => {
         paseoHome,
         github: createGitHubServiceStub(),
         workspaceGitService: {
-          getSnapshot: vi.fn(async () => null),
           listWorktrees: vi.fn(async () => []),
+          invalidateWorktrees: () => {},
+          scheduleRefreshForCwd: () => {},
         },
         agentManager: {
           listAgents: () => [],
@@ -1805,6 +2147,9 @@ describe("handlePaseoWorktreeArchiveRequest worktree scope", () => {
         markWorkspaceArchiving: vi.fn(),
         clearWorkspaceArchiving: vi.fn(),
         killTerminalsForWorkspace: vi.fn(async () => {}),
+        assertWorkspaceAutomationAllowed: async () => {},
+        isCheckoutUntrusted: async () => false,
+        projectConfigStore: createTestProjectConfigStore(),
         sessionLogger: createLogger(),
       },
       {
@@ -1837,7 +2182,7 @@ describe("handlePaseoWorktreeArchiveRequest worktree scope", () => {
       cwd: repoDir,
       baseBranch: "main",
       worktreeSlug: "archive-default-scope-sibling",
-      runSetup: false,
+
       paseoHome,
     });
     const sharedCwd = created.worktreePath;
@@ -1855,8 +2200,9 @@ describe("handlePaseoWorktreeArchiveRequest worktree scope", () => {
         paseoHome,
         github: createGitHubServiceStub(),
         workspaceGitService: {
-          getSnapshot: vi.fn(async () => null),
           listWorktrees: vi.fn(async () => []),
+          invalidateWorktrees: () => {},
+          scheduleRefreshForCwd: () => {},
         },
         agentManager: {
           listAgents: () => [],
@@ -1881,6 +2227,9 @@ describe("handlePaseoWorktreeArchiveRequest worktree scope", () => {
         markWorkspaceArchiving: vi.fn(),
         clearWorkspaceArchiving: vi.fn(),
         killTerminalsForWorkspace: vi.fn(async () => {}),
+        assertWorkspaceAutomationAllowed: async () => {},
+        isCheckoutUntrusted: async () => false,
+        projectConfigStore: createTestProjectConfigStore(),
         sessionLogger: createLogger(),
       },
       {
@@ -1913,7 +2262,7 @@ describe("handlePaseoWorktreeArchiveRequest worktree scope", () => {
       cwd: repoDir,
       baseBranch: "main",
       worktreeSlug: "archive-delete-flag",
-      runSetup: false,
+
       paseoHome,
     });
     const sharedCwd = created.worktreePath;
@@ -1931,8 +2280,9 @@ describe("handlePaseoWorktreeArchiveRequest worktree scope", () => {
       paseoHome,
       github: createGitHubServiceStub(),
       workspaceGitService: {
-        getSnapshot: vi.fn(async () => null),
         listWorktrees: vi.fn(async () => []),
+        invalidateWorktrees: () => {},
+        scheduleRefreshForCwd: () => {},
       },
       agentManager: {
         listAgents: () => [],
@@ -1953,6 +2303,9 @@ describe("handlePaseoWorktreeArchiveRequest worktree scope", () => {
       markWorkspaceArchiving: vi.fn(),
       clearWorkspaceArchiving: vi.fn(),
       killTerminalsForWorkspace: vi.fn(async () => {}),
+      assertWorkspaceAutomationAllowed: async () => {},
+      isCheckoutUntrusted: async () => false,
+      projectConfigStore: createTestProjectConfigStore(),
       sessionLogger: createLogger(),
     };
 

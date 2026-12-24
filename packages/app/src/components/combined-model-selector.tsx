@@ -1,71 +1,44 @@
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { Keyboard, Pressable, Text, View, type PressableStateCallbackType } from "react-native";
 import { useTranslation } from "react-i18next";
-import {
-  View,
-  Text,
-  Pressable,
-  ActivityIndicator,
-  type GestureResponderEvent,
-  type PressableStateCallbackType,
-} from "react-native";
-import { BottomSheetFlatList } from "@gorhom/bottom-sheet";
-import { StyleSheet, useUnistyles } from "react-native-unistyles";
-import { useIsCompactFormFactor } from "@/constants/layout";
-import { isNative, isWeb as platformIsWeb } from "@/constants/platform";
-import { AlertTriangle, ChevronRight, Search, Settings, Star } from "lucide-react-native";
-import { ComboboxTrigger } from "@/components/ui/combobox-trigger";
+import { StyleSheet } from "react-native-unistyles";
 import type { AgentProvider } from "@getpaseo/protocol/agent-types";
-import type { SheetHeader } from "@/components/adaptive-modal-sheet";
-import { useProviderSettingsStore } from "@/stores/provider-settings-store";
-import { Button } from "@/components/ui/button";
-const IS_WEB = platformIsWeb;
-
-import { Combobox, ComboboxItem, type ComboboxOption } from "@/components/ui/combobox";
-
-const EMPTY_COMBOBOX_OPTIONS: ComboboxOption[] = [];
-
-function noop() {}
-
-function favoriteButtonStyle({
-  hovered,
-  pressed,
-}: PressableStateCallbackType & { hovered?: boolean }) {
-  return [
-    styles.favoriteButton,
-    Boolean(hovered) && styles.favoriteButtonHovered,
-    pressed && styles.favoriteButtonPressed,
-  ];
-}
-
-function drillDownRowStyle({
-  hovered,
-  pressed,
-}: PressableStateCallbackType & { hovered?: boolean }) {
-  return [
-    styles.drillDownRow,
-    Boolean(hovered) && styles.drillDownRowHovered,
-    pressed && styles.drillDownRowPressed,
-  ];
-}
-import { getProviderIcon } from "@/components/provider-icons";
+import type { AgentProfile, AgentProfilePicker, AgentProfileSeed } from "@/agent-profiles";
+import { ComboboxTrigger } from "@/components/ui/combobox-trigger";
+import type { ComboboxProps } from "@/components/ui/combobox";
 import {
-  buildSelectedTriggerLabel,
-  filterAndRankModelRows,
-  getAllProviderModelRows,
-  getProviderModelRows,
-  resolveSelectedModelLabel,
-  type ProviderSelectionModelRow,
-  type ProviderSelectorProvider,
-} from "@/provider-selection/provider-selection";
+  AdaptiveModalSheet,
+  type SheetHeader,
+  type SheetKeyboard,
+} from "@/components/adaptive-modal-sheet";
+import { ModelProviderGlyph, useSelectedModelLabels } from "@/components/model-browser";
+import { DesktopModelPicker, type ModelPickerActions } from "@/components/model-browser-panes";
+import {
+  getSheetSearchFooterStyle,
+  handleMobileModelPageKeyDown,
+  MobileModelPageView,
+  SheetSearchDock,
+  useMobileModelPage,
+} from "@/components/mobile-model-page";
+import { MOBILE_MODEL_PAGE_KEYBOARD_KEYS } from "@/components/mobile-model-page-view";
+import { useIsCompactFormFactor } from "@/constants/layout";
+import type { ProviderSelectorProvider } from "@/provider-selection/provider-selection";
+import { ICON_SIZE } from "@/styles/theme";
+import {
+  TOOLBAR_GLYPH_SIZES,
+  toolbarContentSlot,
+  type ToolbarGlyph,
+} from "@/components/ui/control-geometry";
 
-const DESKTOP_PROVIDER_VIEW_MIN_HEIGHT = 220;
-const DESKTOP_PROVIDER_VIEW_MAX_HEIGHT = 400;
-const DESKTOP_PROVIDER_VIEW_BASE_HEIGHT = 80;
-const DESKTOP_MODEL_ROW_HEIGHT = 40;
+import {
+  KeyboardToggleClose,
+  useKeyboardToggle,
+  type KeyboardToggleAction,
+} from "@/hooks/use-keyboard-toggle";
 
-type SelectorView =
-  | { kind: "all" }
-  | { kind: "provider"; providerId: string; providerLabel: string };
+const DEFAULT_TRIGGER_DECORATION = { showCaret: true, tooltip: undefined };
+const SHEET_SNAP_POINTS = ["80%", "90%"];
+const COMPACT_SHEET_KEYS = ["Escape", ...MOBILE_MODEL_PAGE_KEYBOARD_KEYS] as const;
 
 interface CombinedModelSelectorProps {
   providers: ProviderSelectorProvider[];
@@ -73,803 +46,500 @@ interface CombinedModelSelectorProps {
   selectedModel: string;
   onSelect: (provider: AgentProvider, modelId: string) => void;
   isLoading: boolean;
-  favoriteKeys?: Set<string>;
-  onToggleFavorite?: (provider: string, modelId: string) => void;
+  profiles?: AgentProfilePicker | null;
+  onApplyProfile?: (profileId: string) => void;
+  onEditProfiles?: () => void;
+  onCreateProfile?: (seed: AgentProfileSeed) => Promise<AgentProfile | null> | void;
+  onEditProfile?: (profileId: string) => void;
   renderTrigger?: (input: {
     selectedModelLabel: string;
     onPress: () => void;
     disabled: boolean;
     isOpen: boolean;
+    hovered: boolean;
+    pressed: boolean;
   }) => React.ReactNode;
+  toggleAction?: KeyboardToggleAction;
   onOpen?: () => void;
   onClose?: () => void;
   onRetryProvider?: (provider: AgentProvider) => void;
   isRetryingProvider?: boolean;
   disabled?: boolean;
   serverId?: string | null;
+  desktopPlacement?: ComboboxProps["desktopPlacement"];
+  /**
+   * Render the custom trigger as a full-width form field: the outer Pressable
+   * becomes a transparent passthrough that stretches its child edge-to-edge and
+   * stops painting its own hover/pressed background and rounded corners. The
+   * trigger itself owns the field visuals and reads hovered/pressed to show its
+   * active state. Without this the trigger stays a content-width toolbar chip
+   * (the composer's layout).
+   */
+  triggerFill?: boolean;
+  toolbar?: {
+    glyph: ToolbarGlyph;
+    showCaret: boolean;
+    tooltip?: ReactNode;
+  };
 }
 
-interface SelectorContentProps {
-  view: SelectorView;
-  providers: ProviderSelectorProvider[];
-  selectedProvider: string;
-  selectedModel: string;
-  searchQuery: string;
-  favoriteKeys: Set<string>;
-  onSelect: (provider: string, modelId: string) => void;
-  onToggleFavorite?: (provider: string, modelId: string) => void;
-  onDrillDown: (providerId: string, providerLabel: string) => void;
-  onRetryProvider?: (provider: AgentProvider) => void;
-  isRetryingProvider: boolean;
-}
-
-function normalizeSearchQuery(value: string): string {
-  return value.trim().toLowerCase();
-}
-
-function sortFavoritesFirst(
-  rows: ProviderSelectionModelRow[],
-  favoriteKeys: Set<string>,
-): ProviderSelectionModelRow[] {
-  const favorites: ProviderSelectionModelRow[] = [];
-  const rest: ProviderSelectionModelRow[] = [];
-  for (const row of rows) {
-    if (favoriteKeys.has(row.favoriteKey)) {
-      favorites.push(row);
-    } else {
-      rest.push(row);
-    }
-  }
-  return [...favorites, ...rest];
-}
-
-function ModelRow({
-  row,
-  isSelected,
-  isFavorite,
-  elevated = false,
-  onPress,
-  onToggleFavorite,
-}: {
-  row: ProviderSelectionModelRow;
-  isSelected: boolean;
-  isFavorite: boolean;
-  elevated?: boolean;
-  onPress: () => void;
-  onToggleFavorite?: (provider: string, modelId: string) => void;
-}) {
-  const { theme } = useUnistyles();
-  const { t } = useTranslation();
-  const ProviderIcon = getProviderIcon(row.provider);
-
-  const handleToggleFavorite = useCallback(
-    (event: GestureResponderEvent) => {
-      event.stopPropagation();
-      onToggleFavorite?.(row.provider, row.modelId);
-    },
-    [onToggleFavorite, row.modelId, row.provider],
-  );
-
-  const leadingSlot = useMemo(
-    () => <ProviderIcon size={theme.iconSize.sm} color={theme.colors.foregroundMuted} />,
-    [ProviderIcon, theme.iconSize.sm, theme.colors.foregroundMuted],
-  );
-  const trailingSlot = useMemo(
-    () =>
-      onToggleFavorite ? (
-        <Pressable
-          onPress={handleToggleFavorite}
-          hitSlop={8}
-          style={favoriteButtonStyle}
-          accessibilityRole="button"
-          accessibilityLabel={
-            isFavorite ? t("modelSelector.unfavoriteModel") : t("modelSelector.favoriteModel")
-          }
-          testID={`favorite-model-${row.provider}-${row.modelId}`}
-        >
-          {({ hovered }) => {
-            let starColor: string;
-            if (isFavorite) starColor = theme.colors.palette.amber[500];
-            else if (hovered) starColor = theme.colors.foregroundMuted;
-            else starColor = theme.colors.border;
-            return (
-              <Star
-                size={16}
-                color={starColor}
-                fill={isFavorite ? theme.colors.palette.amber[500] : "transparent"}
-              />
-            );
-          }}
-        </Pressable>
-      ) : null,
-    [
-      onToggleFavorite,
-      handleToggleFavorite,
-      isFavorite,
-      row.provider,
-      row.modelId,
-      theme.colors.palette.amber,
-      theme.colors.foregroundMuted,
-      theme.colors.border,
-      t,
-    ],
-  );
-
-  return (
-    <ComboboxItem
-      label={row.modelLabel}
-      description={row.description}
-      selected={isSelected}
-      elevated={elevated}
-      onPress={onPress}
-      leadingSlot={leadingSlot}
-      trailingSlot={trailingSlot}
-    />
+export function CombinedModelSelector(props: CombinedModelSelectorProps) {
+  const isCompact = useIsCompactFormFactor();
+  // One frame per form factor: a sheet that drills into providers, or a two-pane popover.
+  return isCompact ? (
+    <CompactCombinedModelSelector {...props} />
+  ) : (
+    <DesktopCombinedModelSelector {...props} />
   );
 }
 
-interface SelectableModelRowProps {
-  row: ProviderSelectionModelRow;
-  isSelected: boolean;
-  isFavorite: boolean;
-  elevated?: boolean;
-  onSelect: (provider: string, modelId: string) => void;
-  onToggleFavorite?: (provider: string, modelId: string) => void;
-}
-
-function SelectableModelRow({
-  row,
-  isSelected,
-  isFavorite,
-  elevated,
-  onSelect,
-  onToggleFavorite,
-}: SelectableModelRowProps) {
-  const handlePress = useCallback(() => {
-    onSelect(row.provider, row.modelId);
-  }, [onSelect, row.provider, row.modelId]);
-  return (
-    <ModelRow
-      row={row}
-      isSelected={isSelected}
-      isFavorite={isFavorite}
-      elevated={elevated}
-      onPress={handlePress}
-      onToggleFavorite={onToggleFavorite}
-    />
-  );
-}
-
-function FavoritesSection({
-  favoriteRows,
-  selectedProvider,
-  selectedModel,
-  favoriteKeys,
-  onSelect,
-  onToggleFavorite,
-}: {
-  favoriteRows: ProviderSelectionModelRow[];
-  selectedProvider: string;
-  selectedModel: string;
-  favoriteKeys: Set<string>;
-  onSelect: (provider: string, modelId: string) => void;
-  onToggleFavorite?: (provider: string, modelId: string) => void;
-}) {
-  const { t } = useTranslation();
-  if (favoriteRows.length === 0) {
-    return null;
-  }
-
-  return (
-    <View style={styles.favoritesContainer}>
-      <View style={styles.sectionHeading}>
-        <Text style={styles.sectionHeadingText}>{t("modelSelector.favorites")}</Text>
-      </View>
-      {favoriteRows.map((row) => (
-        <SelectableModelRow
-          key={row.favoriteKey}
-          row={row}
-          isSelected={row.provider === selectedProvider && row.modelId === selectedModel}
-          isFavorite={favoriteKeys.has(row.favoriteKey)}
-          elevated
-          onSelect={onSelect}
-          onToggleFavorite={onToggleFavorite}
-        />
-      ))}
-    </View>
-  );
-}
-
-interface GroupProviderButtonProps {
-  provider: ProviderSelectorProvider;
-  onDrillDown: (providerId: string, providerLabel: string) => void;
-}
-
-function iconButtonStyle({ hovered, pressed }: PressableStateCallbackType & { hovered?: boolean }) {
-  return [
-    styles.rowIconButton,
-    Boolean(hovered) && styles.rowIconButtonHovered,
-    pressed && styles.rowIconButtonPressed,
-  ];
-}
-
-function GroupProviderButton({ provider, onDrillDown }: GroupProviderButtonProps) {
-  const { theme } = useUnistyles();
-  const { t } = useTranslation();
-  const ProvIcon = getProviderIcon(provider.id);
-  const selection = provider.modelSelection;
-
-  const handlePress = useCallback(() => {
-    onDrillDown(provider.id, provider.label);
-  }, [onDrillDown, provider.id, provider.label]);
-
-  let stateNode: React.ReactNode;
-  if (selection.kind === "models") {
-    const count = selection.rows.length;
-    stateNode = (
-      <Text style={styles.drillDownCount}>
-        {t(count === 1 ? "modelSelector.modelCount" : "modelSelector.modelCountPlural", {
-          count,
-        })}
-      </Text>
-    );
-  } else if (selection.kind === "loading") {
-    stateNode = (
-      <View style={styles.rowStateInline}>
-        <ActivityIndicator
-          size="small"
-          color={theme.colors.foregroundMuted}
-          style={styles.rowSpinner}
-        />
-        <Text style={styles.drillDownCount}>{t("modelSelector.loadingShort")}</Text>
-      </View>
-    );
-  } else {
-    stateNode = (
-      <View style={styles.rowStateInline}>
-        <AlertTriangle size={theme.iconSize.sm} color={theme.colors.foregroundMuted} />
-        <Text style={styles.drillDownCount}>{t("modelSelector.error")}</Text>
-      </View>
-    );
-  }
-
-  return (
-    <Pressable onPress={handlePress} style={drillDownRowStyle}>
-      <ProvIcon size={theme.iconSize.sm} color={theme.colors.foregroundMuted} />
-      <Text style={styles.drillDownText}>{provider.label}</Text>
-      <View style={styles.drillDownTrailing}>
-        {stateNode}
-        <ChevronRight size={theme.iconSize.sm} color={theme.colors.foregroundMuted} />
-      </View>
-    </Pressable>
-  );
-}
-
-function GroupedProviderRows({
-  providers,
-  onDrillDown,
-}: {
-  providers: ProviderSelectorProvider[];
-  onDrillDown: (providerId: string, providerLabel: string) => void;
-}) {
-  return (
-    <View>
-      {providers.map((provider, index) => (
-        <View key={provider.id}>
-          {index > 0 ? <View style={styles.separator} /> : null}
-          <GroupProviderButton provider={provider} onDrillDown={onDrillDown} />
-        </View>
-      ))}
-    </View>
-  );
-}
-
-function ProviderModelRows({
-  rows,
-  selectedProvider,
-  selectedModel,
-  favoriteKeys,
-  onSelect,
-  onToggleFavorite,
-  normalizedQuery,
-}: {
-  rows: ProviderSelectionModelRow[];
-  selectedProvider: string;
-  selectedModel: string;
-  favoriteKeys: Set<string>;
-  onSelect: (provider: string, modelId: string) => void;
-  onToggleFavorite?: (provider: string, modelId: string) => void;
-  normalizedQuery: string;
-}) {
-  const isMobile = useIsCompactFormFactor();
-  const useVirtualizedList = isMobile && isNative;
-  const displayRows = useMemo(
-    () => (normalizedQuery ? rows : sortFavoritesFirst(rows, favoriteKeys)),
-    [favoriteKeys, normalizedQuery, rows],
-  );
-  const renderItem = useCallback(
-    ({ item }: { item: ProviderSelectionModelRow }) => (
-      <SelectableModelRow
-        row={item}
-        isSelected={item.provider === selectedProvider && item.modelId === selectedModel}
-        isFavorite={favoriteKeys.has(item.favoriteKey)}
-        onSelect={onSelect}
-        onToggleFavorite={onToggleFavorite}
-      />
-    ),
-    [favoriteKeys, onSelect, onToggleFavorite, selectedModel, selectedProvider],
-  );
-  const keyExtractor = useCallback((row: ProviderSelectionModelRow) => row.favoriteKey, []);
-
-  if (useVirtualizedList) {
-    return (
-      <BottomSheetFlatList
-        data={displayRows}
-        renderItem={renderItem}
-        keyExtractor={keyExtractor}
-        style={styles.virtualizedModelList}
-        keyboardShouldPersistTaps="handled"
-        showsVerticalScrollIndicator={false}
-        contentContainerStyle={styles.virtualizedModelListContent}
-      />
-    );
-  }
-
-  return (
-    <View>
-      {displayRows.map((row) => (
-        <View key={row.favoriteKey}>{renderItem({ item: row })}</View>
-      ))}
-    </View>
-  );
-}
-
-function ProviderErrorEmptyState({
-  providerId,
-  message,
-  onRetryProvider,
-  isRetryingProvider,
-}: {
-  providerId: string;
-  message: string;
-  onRetryProvider?: (provider: AgentProvider) => void;
-  isRetryingProvider: boolean;
-}) {
-  const { theme } = useUnistyles();
-  const { t } = useTranslation();
-  const handleRetry = useCallback(() => {
-    onRetryProvider?.(providerId);
-  }, [onRetryProvider, providerId]);
-  return (
-    <View style={styles.emptyState}>
-      <AlertTriangle size={theme.iconSize.md} color={theme.colors.foregroundMuted} />
-      <Text style={styles.emptyStateText}>{message}</Text>
-      {onRetryProvider ? (
-        <Button variant="default" size="sm" onPress={handleRetry} disabled={isRetryingProvider}>
-          {isRetryingProvider ? t("modelSelector.retrying") : t("modelSelector.retry")}
-        </Button>
-      ) : null}
-    </View>
-  );
-}
-
-function SelectorContent({
-  view,
-  providers,
-  selectedProvider,
-  selectedModel,
-  searchQuery,
-  favoriteKeys,
-  onSelect,
-  onToggleFavorite,
-  onDrillDown,
-  onRetryProvider,
-  isRetryingProvider,
-}: SelectorContentProps) {
-  const { theme } = useUnistyles();
-  const { t } = useTranslation();
-  const normalizedQuery = useMemo(() => normalizeSearchQuery(searchQuery), [searchQuery]);
-  const selectedViewProvider = useMemo(
-    () =>
-      view.kind === "provider"
-        ? providers.find((provider) => provider.id === view.providerId)
-        : null,
-    [providers, view],
-  );
-  const visibleRows = useMemo(
-    () =>
-      selectedViewProvider
-        ? filterAndRankModelRows(getProviderModelRows(selectedViewProvider), normalizedQuery)
-        : [],
-    [normalizedQuery, selectedViewProvider],
-  );
-  const favoriteRows = useMemo(
-    () => getAllProviderModelRows(providers).filter((row) => favoriteKeys.has(row.favoriteKey)),
-    [favoriteKeys, providers],
-  );
-  const hasResults = favoriteRows.length > 0 || providers.length > 0;
-  const emptyState = (
-    <View style={styles.emptyState}>
-      <Search size={theme.iconSize.md} color={theme.colors.foregroundMuted} />
-      <Text style={styles.emptyStateText}>{t("modelSelector.noMatches")}</Text>
-    </View>
-  );
-
-  if (view.kind === "provider") {
-    if (!selectedViewProvider) {
-      return emptyState;
-    }
-    const drillSelection = selectedViewProvider.modelSelection;
-    if (drillSelection.kind === "loading") {
-      return (
-        <View style={styles.emptyState}>
-          <ActivityIndicator
-            size="small"
-            color={theme.colors.foregroundMuted}
-            style={styles.rowSpinner}
-          />
-          <Text style={styles.emptyStateText}>{t("modelSelector.loadingShort")}</Text>
-        </View>
-      );
-    }
-    if (drillSelection.kind === "error") {
-      return (
-        <ProviderErrorEmptyState
-          providerId={view.providerId}
-          message={drillSelection.message}
-          onRetryProvider={onRetryProvider}
-          isRetryingProvider={isRetryingProvider}
-        />
-      );
-    }
-    if (visibleRows.length === 0) {
-      return emptyState;
-    }
-
-    return (
-      <ProviderModelRows
-        rows={visibleRows}
-        selectedProvider={selectedProvider}
-        selectedModel={selectedModel}
-        favoriteKeys={favoriteKeys}
-        onSelect={onSelect}
-        onToggleFavorite={onToggleFavorite}
-        normalizedQuery={normalizedQuery}
-      />
-    );
-  }
-
-  return (
-    <View>
-      <FavoritesSection
-        favoriteRows={favoriteRows}
-        selectedProvider={selectedProvider}
-        selectedModel={selectedModel}
-        favoriteKeys={favoriteKeys}
-        onSelect={onSelect}
-        onToggleFavorite={onToggleFavorite}
-      />
-
-      {providers.length > 0 ? (
-        <GroupedProviderRows providers={providers} onDrillDown={onDrillDown} />
-      ) : null}
-
-      {!hasResults ? emptyState : null}
-    </View>
-  );
-}
-
-export function CombinedModelSelector({
+function DesktopCombinedModelSelector({
   providers,
   selectedProvider,
   selectedModel,
   onSelect,
   isLoading,
-  favoriteKeys = new Set<string>(),
-  onToggleFavorite,
+  profiles = null,
+  onApplyProfile,
+  onEditProfiles,
+  onCreateProfile,
+  onEditProfile,
   renderTrigger,
+  toggleAction,
   onOpen,
   onClose,
   onRetryProvider,
   isRetryingProvider = false,
   disabled = false,
   serverId = null,
+  desktopPlacement,
+  triggerFill = false,
+  toolbar,
 }: CombinedModelSelectorProps) {
-  const { theme } = useUnistyles();
-  const { t } = useTranslation();
   const anchorRef = useRef<View>(null);
   const [isOpen, setIsOpen] = useState(false);
-  const [isContentReady, setIsContentReady] = useState(platformIsWeb);
-  const [view, setView] = useState<SelectorView>({ kind: "all" });
-  const [searchQuery, setSearchQuery] = useState("");
-  const [searchResetKey, bumpSearchResetKey] = useReducer((key: number) => key + 1, 0);
-
-  // Single-provider mode: only one provider → skip Level 1 entirely
-  const singleProviderView = useMemo<SelectorView | null>(() => {
-    if (providers.length !== 1) return null;
-    const provider = providers[0];
-    if (!provider) return null;
-    return { kind: "provider", providerId: provider.id, providerLabel: provider.label };
-  }, [providers]);
-
-  const computeInitialView = useCallback((): SelectorView => {
-    if (singleProviderView) return singleProviderView;
-
-    const selectedFavoriteKey = `${selectedProvider}:${selectedModel}`;
-    if (selectedProvider && selectedModel && !favoriteKeys.has(selectedFavoriteKey)) {
-      const provider = providers.find((entry) => entry.id === selectedProvider);
-      if (provider)
-        return { kind: "provider", providerId: provider.id, providerLabel: provider.label };
-    }
-
-    return { kind: "all" };
-  }, [singleProviderView, selectedProvider, selectedModel, favoriteKeys, providers]);
+  const labels = useSelectedModelLabels({ providers, selectedProvider, selectedModel, isLoading });
 
   const handleOpenChange = useCallback(
     (open: boolean) => {
       setIsOpen(open);
-      setView(computeInitialView());
-      if (open) {
-        onOpen?.();
-      } else {
-        setSearchQuery("");
-        bumpSearchResetKey();
-        onClose?.();
-      }
+      if (open) onOpen?.();
+      else onClose?.();
     },
-    [onOpen, onClose, computeInitialView],
+    [onClose, onOpen],
   );
-
-  const handleSelect = useCallback(
-    (provider: string, modelId: string) => {
-      onSelect(provider, modelId);
-      setIsOpen(false);
-      setSearchQuery("");
-      bumpSearchResetKey();
-    },
-    [onSelect],
-  );
-
-  const hasSelectedProvider = selectedProvider.trim().length > 0;
-  const ProviderIcon = hasSelectedProvider ? getProviderIcon(selectedProvider) : null;
-
-  const selectedModelLabel = useMemo(() => {
-    return resolveSelectedModelLabel({
-      providers,
-      selectedProvider,
-      selectedModel,
-      isLoading,
-    });
-  }, [isLoading, providers, selectedModel, selectedProvider]);
-
-  const desktopFixedHeight = useMemo(() => {
-    if (view.kind !== "provider") {
-      return undefined;
-    }
-    const provider = providers.find((entry) => entry.id === view.providerId);
-    if (!provider || provider.modelSelection.kind !== "models") {
-      return DESKTOP_PROVIDER_VIEW_MIN_HEIGHT;
-    }
-    const modelCount = getProviderModelRows(provider).length;
-    return Math.min(
-      Math.max(
-        DESKTOP_PROVIDER_VIEW_MIN_HEIGHT,
-        DESKTOP_PROVIDER_VIEW_BASE_HEIGHT + modelCount * DESKTOP_MODEL_ROW_HEIGHT,
-      ),
-      DESKTOP_PROVIDER_VIEW_MAX_HEIGHT,
-    );
-  }, [providers, view]);
-
-  const triggerLabel = useMemo(() => {
-    if (
-      selectedModelLabel === t("modelSelector.loading") ||
-      selectedModelLabel === t("modelSelector.selectModel")
-    ) {
-      return selectedModelLabel;
-    }
-
-    return buildSelectedTriggerLabel(selectedModelLabel);
-  }, [selectedModelLabel, t]);
-
-  useEffect(() => {
-    if (platformIsWeb) {
-      return () => {};
-    }
-
-    if (!isOpen) {
-      setIsContentReady(false);
-      return () => {};
-    }
-
-    const frame = requestAnimationFrame(() => {
-      setIsContentReady(true);
-    });
-
-    return () => cancelAnimationFrame(frame);
-  }, [isOpen]);
-
   const handleTriggerPress = useCallback(() => {
     handleOpenChange(!isOpen);
   }, [handleOpenChange, isOpen]);
+  const actions = useModelSelectorActions({
+    onOpenChange: handleOpenChange,
+    onSelect,
+    onApplyProfile,
+    onEditProfiles,
+    onCreateProfile,
+    onEditProfile,
+  });
 
-  const triggerStyle = useCallback(
-    ({ pressed, hovered }: PressableStateCallbackType & { hovered?: boolean }) => [
-      styles.trigger,
-      Boolean(hovered) && styles.triggerHovered,
-      (pressed || isOpen) && styles.triggerPressed,
-      disabled && styles.triggerDisabled,
-      renderTrigger ? styles.customTriggerWrapper : null,
-    ],
-    [disabled, isOpen, renderTrigger],
-  );
-
-  const handleBackToAll = useCallback(() => {
-    setView({ kind: "all" });
-    setSearchQuery("");
-    bumpSearchResetKey();
-  }, []);
-
-  const handleDrillDown = useCallback((providerId: string, providerLabel: string) => {
-    setView({ kind: "provider", providerId, providerLabel });
-  }, []);
-
-  const handleSearchQueryChange = useCallback((value: string) => {
-    setSearchQuery(value);
-  }, []);
-
-  const openProviderSettings = useCallback(() => {
-    if (!serverId || view.kind !== "provider") return;
-    useProviderSettingsStore.getState().open({ serverId, provider: view.providerId });
-  }, [serverId, view]);
-
-  const sheetHeader = useMemo<SheetHeader>(() => {
-    if (view.kind === "all") {
-      return { title: t("modelSelector.title") };
-    }
-    const ProviderIconForView = getProviderIcon(view.providerId);
-    const headerActions = (
-      <Pressable
-        onPress={openProviderSettings}
-        disabled={!serverId}
-        hitSlop={8}
-        style={iconButtonStyle}
-        accessibilityRole="button"
-        accessibilityLabel={t("modelSelector.openProviderSettings", {
-          provider: view.providerLabel,
-        })}
-        testID={`selector-header-settings-${view.providerId}`}
-      >
-        <Settings
-          size={theme.iconSize.sm}
-          color={!serverId ? theme.colors.border : theme.colors.foregroundMuted}
-        />
-      </Pressable>
-    );
-    return {
-      title: view.providerLabel,
-      leading: ProviderIconForView ? (
-        <ProviderIconForView size={theme.iconSize.md} color={theme.colors.foreground} />
-      ) : undefined,
-      back: singleProviderView ? undefined : { onPress: handleBackToAll },
-      actions: headerActions,
-      search: {
-        onChange: handleSearchQueryChange,
-        resetKey: `${view.providerId}:${searchResetKey}`,
-        placeholder: t("modelSelector.searchPlaceholder"),
-        autoFocus: platformIsWeb,
-        testID: "model-search-input",
-      },
-    };
-  }, [
-    view,
-    singleProviderView,
-    serverId,
-    openProviderSettings,
-    theme.colors.border,
-    theme.colors.foregroundMuted,
-    handleBackToAll,
-    handleSearchQueryChange,
-    searchResetKey,
-    t,
-    theme.iconSize.md,
-    theme.iconSize.sm,
-    theme.colors.foreground,
-  ]);
+  useKeyboardToggle({
+    action: toggleAction,
+    disabled,
+    open: isOpen,
+    // The search field holds focus for as long as the popover is open.
+    searchFocused: isOpen,
+    onToggle: handleTriggerPress,
+  });
 
   return (
     <>
-      {renderTrigger ? (
-        <Pressable
-          ref={anchorRef}
-          collapsable={false}
-          disabled={disabled}
-          onPress={handleTriggerPress}
-          style={triggerStyle}
-          accessibilityRole="button"
-          accessibilityLabel={t("modelSelector.selectedModel", { model: selectedModelLabel })}
-          testID="combined-model-selector"
-        >
-          {renderTrigger({
-            selectedModelLabel: triggerLabel,
-            onPress: handleTriggerPress,
-            disabled,
-            isOpen,
-          })}
-        </Pressable>
-      ) : (
-        <ComboboxTrigger
-          ref={anchorRef}
-          collapsable={false}
-          disabled={disabled}
-          onPress={handleTriggerPress}
-          style={triggerStyle}
-          accessibilityRole="button"
-          accessibilityLabel={t("modelSelector.selectedModel", { model: selectedModelLabel })}
-          testID="combined-model-selector"
-        >
-          {ProviderIcon ? (
-            <ProviderIcon size={theme.iconSize.md} color={theme.colors.foregroundMuted} />
-          ) : null}
-          <Text style={styles.triggerText} numberOfLines={1} ellipsizeMode="tail">
-            {triggerLabel}
-          </Text>
-        </ComboboxTrigger>
-      )}
-      <Combobox
-        options={EMPTY_COMBOBOX_OPTIONS}
-        value=""
-        onSelect={noop}
+      <ModelSelectorTrigger
+        anchorRef={anchorRef}
+        isOpen={isOpen}
+        disabled={disabled}
+        onPress={handleTriggerPress}
+        labels={labels}
+        selectedProvider={selectedProvider}
+        serverId={serverId}
+        renderTrigger={renderTrigger}
+        triggerFill={triggerFill}
+        toolbar={toolbar}
+      />
+      <DesktopModelPicker
         open={isOpen}
         onOpenChange={handleOpenChange}
         anchorRef={anchorRef}
-        desktopPlacement="top-start"
-        desktopMinWidth={360}
-        desktopFixedHeight={desktopFixedHeight}
-        header={sheetHeader}
-        mobileChildrenScrollEnabled={view.kind !== "provider" || !isNative}
-      >
-        {isContentReady ? (
-          <SelectorContent
-            view={view}
-            providers={providers}
-            selectedProvider={selectedProvider}
-            selectedModel={selectedModel}
-            searchQuery={searchQuery}
-            favoriteKeys={favoriteKeys}
-            onSelect={handleSelect}
-            onToggleFavorite={onToggleFavorite}
-            onDrillDown={handleDrillDown}
-            onRetryProvider={onRetryProvider}
-            isRetryingProvider={isRetryingProvider}
-          />
-        ) : (
-          <View style={styles.sheetLoadingState}>
-            <ActivityIndicator size="small" color={theme.colors.foregroundMuted} />
-            <Text style={styles.sheetLoadingText}>{t("modelSelector.loadingSelector")}</Text>
-          </View>
-        )}
-      </Combobox>
+        desktopPlacement={desktopPlacement}
+        providers={providers}
+        selectedProvider={selectedProvider}
+        selectedModel={selectedModel}
+        profiles={profiles}
+        serverId={serverId}
+        onSelect={actions.handleSelect}
+        onApplyProfile={actions.handleApplyProfile}
+        onEditProfiles={onEditProfiles ? actions.handleEditProfiles : undefined}
+        onCreateProfile={onCreateProfile ? actions.handleCreateProfile : undefined}
+        onEditProfile={onEditProfile ? actions.handleEditProfile : undefined}
+        onRetryProvider={onRetryProvider}
+        isRetryingProvider={isRetryingProvider}
+        toggleActionId={toggleAction?.id}
+      />
     </>
   );
 }
 
+function CompactCombinedModelSelector({
+  providers,
+  selectedProvider,
+  selectedModel,
+  onSelect,
+  isLoading,
+  profiles = null,
+  onApplyProfile,
+  onEditProfiles,
+  onCreateProfile,
+  onEditProfile,
+  renderTrigger,
+  toggleAction,
+  onOpen,
+  onClose,
+  onRetryProvider,
+  isRetryingProvider = false,
+  disabled = false,
+  serverId = null,
+  triggerFill = false,
+  toolbar,
+}: CombinedModelSelectorProps) {
+  const { t } = useTranslation();
+  const anchorRef = useRef<View>(null);
+  const [isOpen, setIsOpen] = useState(false);
+  const labels = useSelectedModelLabels({ providers, selectedProvider, selectedModel, isLoading });
+  const page = useMobileModelPage({
+    providers,
+    profiles: profiles?.rows ?? null,
+    canCreateProfile: Boolean(onEditProfiles),
+    selectedProvider,
+    selectedModel,
+  });
+  const { reset, clearQuery } = page;
+
+  const handleOpenChange = useCallback(
+    (open: boolean) => {
+      setIsOpen(open);
+      if (open) {
+        reset();
+        onOpen?.();
+        return;
+      }
+      Keyboard.dismiss();
+      onClose?.();
+    },
+    [onClose, onOpen, reset],
+  );
+  const handleClose = useCallback(() => handleOpenChange(false), [handleOpenChange]);
+  const handleTriggerPress = useCallback(() => {
+    handleOpenChange(!isOpen);
+  }, [handleOpenChange, isOpen]);
+
+  useKeyboardToggle({
+    action: toggleAction,
+    disabled,
+    open: isOpen,
+    searchFocused: false,
+    onToggle: handleTriggerPress,
+  });
+
+  const actions = useModelSelectorActions({
+    onOpenChange: handleOpenChange,
+    onSelect,
+    onApplyProfile,
+    onEditProfiles,
+    onCreateProfile,
+    onEditProfile,
+  });
+  const pickerActions = useMemo<ModelPickerActions>(
+    () => ({
+      onSelect: actions.handleSelect,
+      onApplyProfile: actions.handleApplyProfile,
+      onEditProfiles: onEditProfiles ? actions.handleEditProfiles : undefined,
+      onCreateProfile: onCreateProfile ? actions.handleCreateProfile : undefined,
+      onEditProfile: onEditProfile ? actions.handleEditProfile : undefined,
+      onRetryProvider,
+      isRetryingProvider,
+    }),
+    [actions, isRetryingProvider, onCreateProfile, onEditProfile, onEditProfiles, onRetryProvider],
+  );
+
+  // Escape clears the search first, then closes the sheet; arrows and Enter pick rows.
+  const query = page.query;
+  const keyboard = useMemo<SheetKeyboard>(
+    () => ({
+      keys: COMPACT_SHEET_KEYS,
+      onKeyDown: (event) => {
+        if (event.key !== "Escape") {
+          return handleMobileModelPageKeyDown(page, event, pickerActions);
+        }
+        if (query.trim().length === 0) return false;
+        clearQuery();
+        return true;
+      },
+    }),
+    [clearQuery, page, pickerActions, query],
+  );
+  const header = useMemo<SheetHeader>(() => ({ title: t("modelSelector.selectModel") }), [t]);
+  const footer = useMemo(() => {
+    let placeholder = t("modelSelector.searchPlaceholder");
+    if (profiles && profiles.rows.length > 0) {
+      placeholder = t("modelSelector.searchModelsAndProfilesPlaceholder");
+    } else if (providers.length > 1) {
+      placeholder = t("modelSelector.searchAllPlaceholder");
+    }
+    return (
+      <SheetSearchDock
+        query={page.query}
+        searchKey={page.searchKey}
+        onChangeText={page.setQuery}
+        placeholder={placeholder}
+        testID="model-search-all-input"
+      />
+    );
+  }, [page.query, page.searchKey, page.setQuery, profiles, providers.length, t]);
+
+  return (
+    <>
+      <ModelSelectorTrigger
+        anchorRef={anchorRef}
+        isOpen={isOpen}
+        disabled={disabled}
+        onPress={handleTriggerPress}
+        labels={labels}
+        selectedProvider={selectedProvider}
+        serverId={serverId}
+        renderTrigger={renderTrigger}
+        triggerFill={triggerFill}
+        toolbar={toolbar}
+      />
+      <AdaptiveModalSheet
+        header={header}
+        visible={isOpen}
+        onClose={handleClose}
+        snapPoints={SHEET_SNAP_POINTS}
+        desktopHeight="80%"
+        scrollable={false}
+        footer={footer}
+        footerContainerStyle={getSheetSearchFooterStyle()}
+        keyboard={keyboard}
+        contentStyle={styles.sheetBody}
+        testID="model-selector-sheet"
+      >
+        <KeyboardToggleClose actionId={toggleAction?.id} onClose={handleClose} />
+        <MobileModelPageView
+          page={page}
+          selectedProvider={selectedProvider}
+          selectedModel={selectedModel}
+          serverId={serverId}
+          profiles={profiles?.rows ?? null}
+          actions={pickerActions}
+        />
+      </AdaptiveModalSheet>
+    </>
+  );
+}
+
+/**
+ * Every pick resolves the selector and closes it. A 1-tap `+` saves the profile, selects its model
+ * immediately, and closes the picker; useAgentProfileEditor surfaces a toast with Edit and Undo.
+ */
+function useModelSelectorActions({
+  onOpenChange,
+  onSelect,
+  onApplyProfile,
+  onEditProfiles,
+  onCreateProfile,
+  onEditProfile,
+}: Pick<
+  CombinedModelSelectorProps,
+  "onSelect" | "onApplyProfile" | "onEditProfiles" | "onCreateProfile" | "onEditProfile"
+> & { onOpenChange: (open: boolean) => void }) {
+  const handleSelect = useCallback(
+    (provider: string, modelId: string) => {
+      onSelect(provider, modelId);
+      onOpenChange(false);
+    },
+    [onOpenChange, onSelect],
+  );
+  const handleApplyProfile = useCallback(
+    (profileId: string) => {
+      onApplyProfile?.(profileId);
+      onOpenChange(false);
+    },
+    [onApplyProfile, onOpenChange],
+  );
+  const handleEditProfiles = useCallback(() => {
+    onOpenChange(false);
+    onEditProfiles?.();
+  }, [onEditProfiles, onOpenChange]);
+  const handleCreateProfile = useCallback(
+    (seed: AgentProfileSeed) => {
+      if (seed.modelId) {
+        onSelect(seed.provider, seed.modelId);
+      }
+      onOpenChange(false);
+      void onCreateProfile?.(seed);
+    },
+    [onCreateProfile, onOpenChange, onSelect],
+  );
+  const handleEditProfile = useCallback(
+    (profileId: string) => {
+      onOpenChange(false);
+      onEditProfile?.(profileId);
+    },
+    [onEditProfile, onOpenChange],
+  );
+  return {
+    handleSelect,
+    handleApplyProfile,
+    handleEditProfiles,
+    handleCreateProfile,
+    handleEditProfile,
+  };
+}
+
+function ModelSelectorTrigger({
+  anchorRef,
+  isOpen,
+  disabled,
+  onPress,
+  labels,
+  selectedProvider,
+  serverId,
+  renderTrigger,
+  triggerFill,
+  toolbar,
+}: {
+  anchorRef: RefObject<View | null>;
+  isOpen: boolean;
+  disabled: boolean;
+  onPress: () => void;
+  labels: { selectedModelLabel: string; triggerLabel: string };
+  selectedProvider: string;
+  serverId: string | null;
+  renderTrigger: CombinedModelSelectorProps["renderTrigger"];
+  triggerFill: boolean;
+  toolbar: CombinedModelSelectorProps["toolbar"];
+}) {
+  const { t } = useTranslation();
+  const triggerStyle = useCallback(
+    ({ pressed, hovered }: PressableStateCallbackType & { hovered?: boolean }) => {
+      if (triggerFill) {
+        return [
+          styles.trigger,
+          styles.customTriggerWrapper,
+          styles.triggerFill,
+          disabled && styles.triggerDisabled,
+        ];
+      }
+      return [
+        styles.trigger,
+        Boolean(hovered) && styles.triggerHovered,
+        (pressed || isOpen) && styles.triggerPressed,
+        disabled && styles.triggerDisabled,
+        renderTrigger ? styles.customTriggerWrapper : null,
+      ];
+    },
+    [disabled, isOpen, renderTrigger, triggerFill],
+  );
+  const accessibilityLabel = t("modelSelector.selectedModel", {
+    model: labels.selectedModelLabel,
+  });
+  const { showCaret, tooltip } = toolbar ?? DEFAULT_TRIGGER_DECORATION;
+
+  if (renderTrigger) {
+    return (
+      <Pressable
+        ref={anchorRef}
+        collapsable={false}
+        disabled={disabled}
+        onPress={onPress}
+        style={triggerStyle}
+        accessibilityRole="button"
+        accessibilityLabel={accessibilityLabel}
+        testID="combined-model-selector"
+      >
+        {({ pressed, hovered }: PressableStateCallbackType & { hovered?: boolean }) =>
+          renderTrigger({
+            selectedModelLabel: labels.triggerLabel,
+            onPress,
+            disabled,
+            isOpen,
+            hovered: Boolean(hovered),
+            pressed,
+          })
+        }
+      </Pressable>
+    );
+  }
+  return (
+    <ComboboxTrigger
+      ref={anchorRef}
+      collapsable={false}
+      disabled={disabled}
+      onPress={onPress}
+      style={triggerStyle}
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      testID="combined-model-selector"
+      chevron={showCaret === false ? null : undefined}
+      tooltip={tooltip}
+    >
+      {selectedProvider.trim().length > 0 ? (
+        <View style={toolbar ? styles.toolbarGlyph : styles.glyph}>
+          <ModelProviderGlyph
+            provider={selectedProvider}
+            serverId={serverId}
+            size={toolbar?.glyph.size ?? ICON_SIZE.md}
+            strokeWidth={toolbar?.glyph.strokeWidth}
+            tone={toolbar?.glyph.tone}
+          />
+        </View>
+      ) : null}
+      <Text style={styles.triggerText} numberOfLines={1} ellipsizeMode="tail">
+        {labels.triggerLabel}
+      </Text>
+    </ComboboxTrigger>
+  );
+}
+
 const styles = StyleSheet.create((theme) => ({
+  sheetBody: {
+    paddingHorizontal: 0,
+    paddingTop: 0,
+    paddingBottom: 0,
+    gap: 0,
+  },
   trigger: {
-    height: 28,
     minWidth: 0,
     flexShrink: 1,
     flexDirection: "row",
     alignItems: "center",
     backgroundColor: "transparent",
     gap: theme.spacing[1],
-    paddingHorizontal: theme.spacing[2],
-    borderRadius: theme.borderRadius["2xl"],
+    ...toolbarContentSlot(),
+    borderRadius: theme.borderRadius.full,
   },
   triggerHovered: {
     backgroundColor: theme.colors.surface2,
   },
+  glyph: {
+    width: ICON_SIZE.md,
+    height: ICON_SIZE.md,
+    flexShrink: 0,
+  },
+  toolbarGlyph: {
+    width: TOOLBAR_GLYPH_SIZES.label,
+    height: TOOLBAR_GLYPH_SIZES.label,
+    flexShrink: 0,
+  },
   triggerPressed: {
-    backgroundColor: theme.colors.surface0,
+    backgroundColor: theme.colors.surface2,
   },
   triggerDisabled: {
     opacity: 0.5,
@@ -878,132 +548,21 @@ const styles = StyleSheet.create((theme) => ({
     minWidth: 0,
     flexShrink: 1,
     color: theme.colors.foregroundMuted,
-    fontSize: theme.fontSize.sm,
+    fontSize: theme.fontSize.base,
     fontWeight: theme.fontWeight.normal,
   },
+  // A custom trigger, such as a form field, owns its own box: none of the toolbar slot applies.
   customTriggerWrapper: {
     paddingHorizontal: 0,
     paddingVertical: 0,
     height: "auto",
   },
-  favoritesContainer: {
-    backgroundColor: theme.colors.surface1,
-    borderBottomWidth: 1,
-    borderBottomColor: theme.colors.border,
-  },
-  separator: {
-    height: 1,
-    backgroundColor: theme.colors.border,
-  },
-  sectionHeading: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: theme.spacing[2],
-    paddingHorizontal: theme.spacing[3],
-    paddingTop: theme.spacing[2],
-    paddingBottom: theme.spacing[1],
-    ...(IS_WEB ? {} : { marginHorizontal: theme.spacing[1] }),
-  },
-  sectionHeadingText: {
-    fontSize: theme.fontSize.xs,
-    fontWeight: theme.fontWeight.normal,
-    color: theme.colors.foregroundMuted,
-  },
-  drillDownRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: theme.spacing[2],
-    paddingHorizontal: theme.spacing[3],
-    paddingVertical: theme.spacing[2],
-    minHeight: 36,
-    ...(IS_WEB ? {} : { marginHorizontal: theme.spacing[1] }),
-  },
-  drillDownRowHovered: {
-    backgroundColor: theme.colors.surface1,
-  },
-  drillDownRowPressed: {
-    backgroundColor: theme.colors.surface2,
-  },
-  drillDownText: {
-    flex: 1,
-    fontSize: theme.fontSize.sm,
-    color: theme.colors.foreground,
-  },
-  drillDownTrailing: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: theme.spacing[1],
-  },
-  drillDownCount: {
-    fontSize: theme.fontSize.xs,
-    color: theme.colors.foregroundMuted,
-  },
-  rowStateInline: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: theme.spacing[1],
-    flexShrink: 1,
-    minWidth: 0,
-  },
-  rowErrorText: {
-    fontSize: theme.fontSize.xs,
-    color: theme.colors.foregroundMuted,
-    maxWidth: 140,
-  },
-  rowIconButton: {
-    width: 24,
-    height: 24,
-    borderRadius: theme.borderRadius.full,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  rowSpinner: {
-    transform: [{ scale: 0.7 }],
-  },
-  rowIconButtonHovered: {
-    backgroundColor: theme.colors.surface2,
-  },
-  rowIconButtonPressed: {
-    backgroundColor: theme.colors.surface1,
-  },
-  emptyState: {
-    paddingVertical: theme.spacing[4],
-    alignItems: "center",
-    gap: theme.spacing[2],
-  },
-  emptyStateText: {
-    fontSize: theme.fontSize.sm,
-    color: theme.colors.foregroundMuted,
-  },
-  virtualizedModelList: {
-    flex: 1,
-  },
-  virtualizedModelListContent: {
-    paddingHorizontal: theme.spacing[2],
-    paddingTop: theme.spacing[1],
-    paddingBottom: theme.spacing[8],
-  },
-  favoriteButton: {
-    width: 24,
-    height: 24,
-    borderRadius: theme.borderRadius.full,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  favoriteButtonHovered: {
-    backgroundColor: theme.colors.surface2,
-  },
-  favoriteButtonPressed: {
-    backgroundColor: theme.colors.surface1,
-  },
-  sheetLoadingState: {
-    minHeight: 160,
-    justifyContent: "center",
-    alignItems: "center",
-    gap: theme.spacing[2],
-  },
-  sheetLoadingText: {
-    color: theme.colors.foregroundMuted,
-    fontSize: theme.fontSize.sm,
+  triggerFill: {
+    alignSelf: "stretch",
+    flexShrink: 0,
+    flexDirection: "column",
+    alignItems: "stretch",
+    backgroundColor: "transparent",
+    borderRadius: 0,
   },
 }));

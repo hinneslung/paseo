@@ -18,21 +18,43 @@ class ProviderSnapshots {
 }
 
 describe("resolveStructuredGenerationProviders", () => {
-  test("uses explicit configured provider models without refreshing provider snapshots", async () => {
-    const snapshots = new ProviderSnapshots([]);
+  test("tries only the configured models when metadata generation is manual", async () => {
+    const snapshots = new ProviderSnapshots([
+      {
+        provider: "work-claude",
+        status: READY,
+        enabled: true,
+        models: [
+          { provider: "work-claude", id: "claude-haiku-2026", label: "Haiku", isDefault: true },
+        ],
+      },
+      {
+        provider: "opencode",
+        status: READY,
+        enabled: true,
+        models: [{ provider: "opencode", id: "minimax-m3", label: "MiniMax M3", isDefault: true }],
+      },
+    ]);
 
     const providers = await resolveStructuredGenerationProviders({
       cwd: "/tmp/repo",
       providerSnapshotManager: snapshots,
       daemonConfig: {
         metadataGeneration: {
-          providers: [{ provider: "mock", model: "ten-second-stream" }],
+          providers: [
+            { provider: "local-llm", model: "qwen-local" },
+            { provider: "mock", model: "ten-second-stream" },
+          ],
         },
       },
+      currentSelection: { provider: "opencode", model: "minimax-m3" },
     });
 
-    expect(providers).toEqual([{ provider: "mock", model: "ten-second-stream" }]);
-    expect(snapshots.calls).toEqual([]);
+    expect(providers).toEqual([
+      { provider: "local-llm", model: "qwen-local" },
+      { provider: "mock", model: "ten-second-stream" },
+    ]);
+    expect(snapshots.calls).toEqual([{ cwd: "/tmp/repo", wait: true }]);
   });
 
   test("falls back to dynamic defaults and current selection when no provider is configured", async () => {
@@ -68,7 +90,7 @@ describe("resolveStructuredGenerationProviders", () => {
         status: READY,
         enabled: true,
         models: [
-          { provider: "router", id: "minimax-m2.5-free", label: "MiniMax M2.5", isDefault: true },
+          { provider: "router", id: "minimax-m3-free", label: "MiniMax M3", isDefault: true },
           { provider: "router", id: "nemotron-3-super-free", label: "Nemotron 3 Super" },
         ],
       },
@@ -87,7 +109,7 @@ describe("resolveStructuredGenerationProviders", () => {
     expect(providers).toEqual([
       { provider: "work-claude", model: "claude-haiku-2026" },
       { provider: "work-codex", model: "gpt-5.4-mini-2026", thinkingOptionId: "low" },
-      { provider: "router", model: "minimax-m2.5-free" },
+      { provider: "router", model: "minimax-m3-free" },
       { provider: "router", model: "nemotron-3-super-free" },
       { provider: "focused-provider", model: "focused-model", thinkingOptionId: "high" },
     ]);
@@ -155,7 +177,7 @@ describe("resolveStructuredGenerationProviders", () => {
     ]);
   });
 
-  test("uses explicit configured provider models as-is instead of waiting to normalize aliases", async () => {
+  test("normalizes configured nested-provider aliases from the provider snapshot", async () => {
     const snapshots = new ProviderSnapshots([
       {
         provider: "opencode",
@@ -186,8 +208,8 @@ describe("resolveStructuredGenerationProviders", () => {
       },
     });
 
-    expect(providers).toEqual([{ provider: "plexus", model: "small-fast" }]);
-    expect(snapshots.calls).toEqual([]);
+    expect(providers).toEqual([{ provider: "opencode", model: "plexus/small-fast" }]);
+    expect(snapshots.calls).toEqual([{ cwd: "/tmp/repo", wait: true }]);
   });
 
   test("keeps explicit candidates when provider snapshots are in error state", async () => {
@@ -216,6 +238,6 @@ describe("resolveStructuredGenerationProviders", () => {
     });
 
     expect(providers).toEqual([{ provider: "current-provider", model: "configured-model" }]);
-    expect(snapshots.calls).toEqual([]);
+    expect(snapshots.calls).toEqual([{ cwd: "/tmp/repo", wait: true }]);
   });
 });

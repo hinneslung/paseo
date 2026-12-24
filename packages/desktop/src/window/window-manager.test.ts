@@ -1,18 +1,20 @@
 import { describe, expect, it, vi } from "vitest";
 
 import {
-  applyWindowControlsOverlayUpdate,
-  createWindowControlsOverlayState,
+  applyMacWindowControlsUpdate,
+  buildStandardContextMenuItems,
   DEFAULT_WINDOW_HEIGHT,
   DEFAULT_WINDOW_WIDTH,
   getMainWindowChromeOptions,
-  getTitleBarOverlayOptions,
   readBadgeCount,
-  readWindowControlsOverlayUpdate,
+  readWindowChromeUpdate,
   readWindowTheme,
-  resolveRuntimeTitleBarOverlayOptions,
   resolveWindowBounds,
 } from "./window-manager";
+
+function hasOpenLinkAction(items: ReturnType<typeof buildStandardContextMenuItems>): boolean {
+  return items.some((item) => item.label?.startsWith("Open Link"));
+}
 
 describe("window-manager", () => {
   describe("readBadgeCount", () => {
@@ -46,141 +48,78 @@ describe("window-manager", () => {
     });
   });
 
-  describe("getTitleBarOverlayOptions", () => {
-    it("returns light title bar overlay colors", () => {
-      expect(getTitleBarOverlayOptions("light")).toEqual({
-        color: "#ffffff",
-        symbolColor: "#09090b",
-        height: 29,
-      });
-    });
-
-    it("returns dark title bar overlay colors", () => {
-      expect(getTitleBarOverlayOptions("dark")).toEqual({
-        color: "#181B1A",
-        symbolColor: "#e4e4e7",
-        height: 29,
-      });
-    });
-  });
-
-  describe("readWindowControlsOverlayUpdate", () => {
+  describe("readWindowChromeUpdate", () => {
     it("accepts partial runtime overlay updates", () => {
       expect(
-        readWindowControlsOverlayUpdate({
-          height: 48,
+        readWindowChromeUpdate({
           backgroundColor: "#181B1A",
+          trafficLightOffsetY: -5,
         }),
       ).toEqual({
-        height: 48,
         backgroundColor: "#181B1A",
+        trafficLightOffsetY: -5,
       });
     });
 
     it("rejects empty and invalid payloads", () => {
-      expect(readWindowControlsOverlayUpdate(undefined)).toBeNull();
-      expect(readWindowControlsOverlayUpdate({})).toBeNull();
-      expect(readWindowControlsOverlayUpdate({ height: 0 })).toBeNull();
-      expect(readWindowControlsOverlayUpdate({ backgroundColor: 12 })).toBeNull();
+      expect(readWindowChromeUpdate(undefined)).toBeNull();
+      expect(readWindowChromeUpdate({})).toBeNull();
+      expect(readWindowChromeUpdate({ backgroundColor: 12 })).toBeNull();
+      expect(readWindowChromeUpdate({ trafficLightOffsetY: -11 })).toBeNull();
     });
-  });
 
-  describe("resolveRuntimeTitleBarOverlayOptions", () => {
-    it("applies the VS Code height minus border adjustment", () => {
-      expect(
-        resolveRuntimeTitleBarOverlayOptions({
-          height: 48,
-          backgroundColor: "#ffffff",
-          foregroundColor: "#09090b",
-        }),
-      ).toEqual({
-        color: "#ffffff",
-        symbolColor: "#09090b",
-        height: 47,
+    it("preserves fractional traffic-light offsets", () => {
+      expect(readWindowChromeUpdate({ trafficLightOffsetY: 1.5 })).toEqual({
+        trafficLightOffsetY: 1.5,
       });
     });
   });
 
-  describe("applyWindowControlsOverlayUpdate", () => {
-    it("merges cached colors with later runtime height updates", () => {
-      const setTitleBarOverlay = vi.fn();
-      let state = createWindowControlsOverlayState("dark");
+  describe("applyMacWindowControlsUpdate", () => {
+    it("uses the focus and normal traffic-light positions", () => {
+      const setWindowButtonPosition = vi.fn();
 
-      state = applyWindowControlsOverlayUpdate({
-        win: { setTitleBarOverlay },
-        current: state,
-        update: {
-          backgroundColor: "#181B1A",
-          foregroundColor: "#e4e4e7",
-        },
+      applyMacWindowControlsUpdate({
+        win: { setWindowButtonPosition },
+        update: { trafficLightOffsetY: -5 },
       });
-
-      state = applyWindowControlsOverlayUpdate({
-        win: { setTitleBarOverlay },
-        current: state,
-        update: { height: 48 },
+      applyMacWindowControlsUpdate({
+        win: { setWindowButtonPosition },
+        update: { trafficLightOffsetY: 0.5 },
       });
 
-      expect(state).toEqual({
-        height: 48,
-        backgroundColor: "#181B1A",
-        foregroundColor: "#e4e4e7",
-      });
-      expect(setTitleBarOverlay).toHaveBeenNthCalledWith(1, {
-        color: "#181B1A",
-        symbolColor: "#e4e4e7",
-        height: 28,
-      });
-      expect(setTitleBarOverlay).toHaveBeenNthCalledWith(2, {
-        color: "#181B1A",
-        symbolColor: "#e4e4e7",
-        height: 47,
-      });
+      expect(setWindowButtonPosition).toHaveBeenNthCalledWith(1, { x: 16, y: 9 });
+      expect(setWindowButtonPosition).toHaveBeenNthCalledWith(2, { x: 16, y: 14.5 });
     });
   });
 
   describe("getMainWindowChromeOptions", () => {
-    it("uses frameless hidden title bars with overlay on windows", () => {
+    it("uses renderer-painted controls on windows", () => {
       expect(
         getMainWindowChromeOptions({
-          platform: "win32",
-          theme: "dark",
+          mode: "custom-windows",
         }),
       ).toEqual({
-        titleBarStyle: "hidden",
         frame: false,
         autoHideMenuBar: true,
-        titleBarOverlay: {
-          color: "#181B1A",
-          symbolColor: "#e4e4e7",
-          height: 29,
-        },
       });
     });
 
-    it("uses frameless hidden title bars with overlay on linux", () => {
+    it("uses renderer-painted controls on linux", () => {
       expect(
         getMainWindowChromeOptions({
-          platform: "linux",
-          theme: "light",
+          mode: "custom-linux",
         }),
       ).toEqual({
-        titleBarStyle: "hidden",
         frame: false,
         autoHideMenuBar: true,
-        titleBarOverlay: {
-          color: "#ffffff",
-          symbolColor: "#09090b",
-          height: 29,
-        },
       });
     });
 
     it("keeps the mac traffic-light path separate", () => {
       expect(
         getMainWindowChromeOptions({
-          platform: "darwin",
-          theme: "dark",
+          mode: "native-mac",
         }),
       ).toEqual({
         titleBarStyle: "hidden",
@@ -209,6 +148,89 @@ describe("window-manager", () => {
         width: 1024,
         height: 720,
       });
+    });
+  });
+
+  describe("buildStandardContextMenuItems", () => {
+    const fakeContents = {} as never;
+    const baseParams = {
+      misspelledWord: "",
+      dictionarySuggestions: [],
+      linkURL: "",
+      hasImageContents: false,
+      srcURL: "",
+      x: 0,
+      y: 0,
+      isEditable: false,
+      selectionText: "",
+      editFlags: { canCut: false },
+    } as never;
+
+    it("routes web, custom-scheme, and internal paseo:// links through onOpenLink in main window", () => {
+      const opened: string[] = [];
+      const onOpenLink = (url: string) => opened.push(url);
+
+      const webItems = buildStandardContextMenuItems(
+        fakeContents,
+        { ...(baseParams as object), linkURL: "https://example.com" } as never,
+        { onOpenLink },
+      );
+      expect(webItems[0]?.label).toBe("Open Link in Browser");
+      (webItems[0]?.click as (() => void) | undefined)?.();
+
+      const customItems = buildStandardContextMenuItems(
+        fakeContents,
+        { ...(baseParams as object), linkURL: "vscode://file/a.ts" } as never,
+        { onOpenLink },
+      );
+      expect(customItems[0]?.label).toBe("Open Link in External App");
+      (customItems[0]?.click as (() => void) | undefined)?.();
+
+      const internalItems = buildStandardContextMenuItems(
+        fakeContents,
+        { ...(baseParams as object), linkURL: "paseo://h/s1/agent/a1" } as never,
+        { onOpenLink },
+      );
+      expect(internalItems[0]?.label).toBe("Open Link in Paseo");
+      (internalItems[0]?.click as (() => void) | undefined)?.();
+
+      expect(opened).toEqual([
+        "https://example.com/",
+        "vscode://file/a.ts",
+        "paseo://h/s1/agent/a1",
+      ]);
+    });
+
+    it("omits link actions for blocked schemes and restricts httpOnlyLinks to HTTP(S)", () => {
+      const onOpenLink = vi.fn();
+
+      for (const linkURL of [
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "ms-msdt:/id",
+        "paseo://pair#offer=abc",
+      ]) {
+        const items = buildStandardContextMenuItems(
+          fakeContents,
+          { ...(baseParams as object), linkURL } as never,
+          { onOpenLink },
+        );
+        expect(hasOpenLinkAction(items)).toBe(false);
+      }
+
+      const webviewCustom = buildStandardContextMenuItems(
+        fakeContents,
+        { ...(baseParams as object), linkURL: "vscode://file/a.ts" } as never,
+        { onOpenLink, httpOnlyLinks: true },
+      );
+      expect(hasOpenLinkAction(webviewCustom)).toBe(false);
+
+      const webviewInternal = buildStandardContextMenuItems(
+        fakeContents,
+        { ...(baseParams as object), linkURL: "paseo://h/s1/agent/a1" } as never,
+        { onOpenLink, httpOnlyLinks: true },
+      );
+      expect(hasOpenLinkAction(webviewInternal)).toBe(false);
     });
   });
 });

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import type pino from "pino";
+import pino from "pino";
 import { startRelayTransport } from "./relay-transport";
 
 function createMockLogger() {
@@ -32,7 +32,10 @@ class FakeRelayWebSocket {
   sent: Array<string | Uint8Array | ArrayBuffer> = [];
   terminateCalls = 0;
   pingCalls = 0;
+  deferSendCompletion = false;
+  onSend: ((data: string | Uint8Array | ArrayBuffer) => void) | null = null;
   private readonly listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+  private readonly pendingSendCallbacks: Array<(error?: Error) => void> = [];
 
   constructor(readonly url: string) {}
 
@@ -61,11 +64,22 @@ class FakeRelayWebSocket {
     this.emit("close", 1006, "");
   }
 
-  send(data: string | Uint8Array | ArrayBuffer) {
+  send(data: string | Uint8Array | ArrayBuffer, callback?: (error?: Error) => void) {
     if (this.readyState !== FakeRelayWebSocket.OPEN) {
       throw new Error(`WebSocket not open (readyState=${this.readyState})`);
     }
     this.sent.push(data);
+    this.onSend?.(data);
+    if (!callback) return;
+    if (this.deferSendCompletion) {
+      this.pendingSendCallbacks.push(callback);
+      return;
+    }
+    callback();
+  }
+
+  completeNextSend() {
+    this.pendingSendCallbacks.shift()?.();
   }
 
   ping() {
@@ -80,8 +94,8 @@ class FakeRelayWebSocket {
     this.emit("open");
   }
 
-  message(data: unknown) {
-    this.emit("message", data);
+  message(data: unknown, isBinary = data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
+    this.emit("message", data, isBinary);
   }
 
   pong() {
@@ -234,6 +248,7 @@ describe("relay-transport control lifecycle", () => {
       {
         transport: "relay",
         externalSessionKey: "session:clt_test",
+        relayConnectionId: "clt_test",
       },
     ]);
   });
@@ -257,5 +272,39 @@ describe("relay-transport control lifecycle", () => {
 
     expect(relay.sockets[0]?.url).toMatch(/^wss:\/\/\[::1\]\/ws\?/);
     expect(relay.sockets[1]?.url).toMatch(/^wss:\/\/\[::1\]\/ws\?/);
+  });
+
+  test("never logs raw relay URLs on timeouts or disconnects", () => {
+    vi.useFakeTimers();
+    const logger = createMockLogger();
+    const controller = startRelayTransport({
+      logger: logger as unknown as pino.Logger,
+      attachSocket: async () => {},
+      relayEndpoint: "relay.paseo.sh:443",
+      relayUseTls: true,
+      serverId: "srv_secret_slot",
+      createWebSocket: relay.createWebSocket,
+    });
+    controllers.push(controller);
+
+    const firstControl = relay.sockets[0];
+    firstControl.open();
+    vi.advanceTimersByTime(8_000);
+
+    vi.advanceTimersByTime(1_000);
+    const secondControl = relay.sockets[1];
+    secondControl.open();
+    secondControl.message(JSON.stringify({ type: "sync", connectionIds: [] }));
+    secondControl.message(JSON.stringify({ type: "connected", connectionId: "clt_test" }));
+    const dataSocket = relay.sockets[2];
+    dataSocket.open();
+    dataSocket.close(1006, "dropped");
+
+    vi.advanceTimersByTime(40_000);
+
+    const serializedLogs = JSON.stringify(logger.messages);
+    expect(serializedLogs).not.toContain("wss://");
+    expect(serializedLogs).not.toContain("srv_secret_slot");
+    expect(serializedLogs).not.toContain('"url"');
   });
 });

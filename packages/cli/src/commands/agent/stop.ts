@@ -1,6 +1,6 @@
 import { Command } from "commander";
-import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
-import { connectToDaemon, getDaemonHost } from "../../utils/client.js";
+import { parseAgentSelection } from "../../utils/agent-directory.js";
+import { connectToDaemon } from "../../utils/client.js";
 import { isSameOrDescendantPath } from "../../utils/paths.js";
 import type {
   CommandOptions,
@@ -42,52 +42,31 @@ export async function runStopCommand(
   options: AgentStopOptions,
   _command: Command,
 ): Promise<AgentStopResult> {
-  const host = getDaemonHost({ host: options.host });
+  const selection = parseAgentSelection("stop", id, options);
 
-  // Validate arguments - need either an id, --all, or --cwd
-  if (!id && !options.all && !options.cwd) {
-    const error: CommandError = {
-      code: "MISSING_ARGUMENT",
-      message: "Agent ID required unless --all or --cwd is specified",
-      details: "Usage: paseo agent stop <id> | --all | --cwd <path>",
-    };
-    throw error;
-  }
-
-  let client: DaemonClient;
-  try {
-    client = await connectToDaemon({ host: options.host });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    const error: CommandError = {
-      code: "DAEMON_NOT_RUNNING",
-      message: `Cannot connect to daemon at ${host}: ${message}`,
-      details: "Start the daemon with: paseo daemon start",
-    };
-    throw error;
-  }
+  const client = await connectToDaemon({ target: options.daemonTarget });
 
   try {
     const fetchPayload = await client.fetchAgents({ filter: { includeArchived: true } });
     let agents = fetchPayload.entries.map((entry) => entry.agent);
     const stoppedIds: string[] = [];
 
-    if (options.all) {
+    if (selection.kind === "all") {
       // Stop all agents (not archived)
       agents = agents.filter((a) => !a.archivedAt);
-    } else if (options.cwd) {
+    } else if (selection.kind === "cwd") {
       // Stop agents in directory
       agents = agents.filter((a) => {
         if (a.archivedAt) return false;
-        return isSameOrDescendantPath(options.cwd!, a.cwd);
+        return isSameOrDescendantPath(selection.cwd, a.cwd);
       });
-    } else if (id) {
+    } else {
       // Stop specific agent
-      const fetchResult = await client.fetchAgent(id);
+      const fetchResult = await client.fetchAgent({ agentId: selection.id });
       if (!fetchResult) {
         const error: CommandError = {
           code: "AGENT_NOT_FOUND",
-          message: `No agent found matching: ${id}`,
+          message: `No agent found matching: ${selection.id}`,
           details: "Use `paseo ls` to list available agents",
         };
         throw error;

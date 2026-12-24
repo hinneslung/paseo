@@ -138,9 +138,12 @@ const allTestFiles = files.filter((f) => f.match(/^\d{2}-.*\.test\.ts$/)).sort()
 const KNOWN_HEAVY_TESTS = new Set([
   "05-agent-run.test.ts",
   "06-agent-send.test.ts",
+  "11-agent-archive.test.ts",
   "11-agent-wait.test.ts",
   "13-permit-allow-deny.test.ts",
   "14-worktree.test.ts",
+  "45-daemon-terminals-survive.test.ts",
+  "46-daemon-terminal-worker-upgrade.test.ts",
 ]);
 const heavyFiles = allTestFiles.filter((f) => KNOWN_HEAVY_TESTS.has(f));
 const otherFiles = allTestFiles.filter((f) => !KNOWN_HEAVY_TESTS.has(f));
@@ -196,12 +199,17 @@ async function runSingleTest(testFile: string): Promise<TestOutcome> {
   const testName = testFile.replace(/\.test\.ts$/, "");
   const startedAt = Date.now();
   const npmCache = await mkdtemp(join(tmpdir(), "paseo-cli-test-npm-cache-"));
+  const osHome = await mkdtemp(join(tmpdir(), "paseo-cli-test-os-home-"));
 
   try {
     return await new Promise<TestOutcome>((resolve) => {
       const proc = spawn("npx", ["tsx", testPath], {
         env: {
-          ...process.env,
+          ...Object.fromEntries(
+            Object.entries(process.env).filter(([key]) => !key.startsWith("PASEO_")),
+          ),
+          HOME: osHome,
+          USERPROFILE: osHome,
           PATH: [rootNodeModulesBin, process.env.PATH].filter(Boolean).join(delimiter),
           npm_config_cache: npmCache,
           PASEO_LOCAL_SPEECH_AUTO_DOWNLOAD: testEnvDefaults.PASEO_LOCAL_SPEECH_AUTO_DOWNLOAD,
@@ -249,6 +257,7 @@ async function runSingleTest(testFile: string): Promise<TestOutcome> {
     });
   } finally {
     await rm(npmCache, { recursive: true, force: true });
+    await rm(osHome, { recursive: true, force: true });
   }
 }
 

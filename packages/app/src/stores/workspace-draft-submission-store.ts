@@ -1,8 +1,14 @@
+import type { AgentSnapshotPayload } from "@getpaseo/protocol/messages";
 import { create } from "zustand";
 import type { ComposerAttachment } from "@/attachments/types";
 import type { AgentProvider } from "@getpaseo/protocol/agent-types";
+import type { WorkspaceDraftTabSetup } from "@/workspace-tabs/model";
 
 export interface PendingWorkspaceDraftSubmission {
+  /** Already-running creation. Mounting the draft only observes its result. */
+  agentCreation?: {
+    result: Promise<AgentSnapshotPayload>;
+  };
   serverId: string;
   workspaceId: string;
   draftId: string;
@@ -15,13 +21,26 @@ export interface PendingWorkspaceDraftSubmission {
   modeId?: string;
   model?: string;
   thinkingOptionId?: string;
-  featureValues?: Record<string, unknown>;
+  providerOptions?: Record<string, unknown>;
+  systemPrompt?: string;
   allowEmptyText?: boolean;
+}
+
+export interface PendingWorkspaceDraftSetup {
+  setup: WorkspaceDraftTabSetup;
+  sourceDirectory?: string | null;
 }
 
 interface WorkspaceDraftSubmissionState {
   pendingByDraftId: Record<string, PendingWorkspaceDraftSubmission>;
+  setupByDraftId: Record<string, PendingWorkspaceDraftSetup>;
   setPending: (submission: PendingWorkspaceDraftSubmission) => void;
+  setDraftSetup: (input: {
+    draftId: string;
+    setup: WorkspaceDraftTabSetup;
+    sourceDirectory?: string | null;
+  }) => void;
+  clearDraftSetup: (input: { draftId: string }) => void;
   consumePending: (input: {
     serverId: string;
     workspaceId: string;
@@ -40,9 +59,14 @@ function matchesPendingSubmission(
   );
 }
 
+function normalizeDraftId(draftId: string): string {
+  return draftId.trim();
+}
+
 export const useWorkspaceDraftSubmissionStore = create<WorkspaceDraftSubmissionState>(
   (set, get) => ({
     pendingByDraftId: {},
+    setupByDraftId: {},
     setPending: (submission) =>
       set((state) => ({
         pendingByDraftId: {
@@ -50,6 +74,24 @@ export const useWorkspaceDraftSubmissionStore = create<WorkspaceDraftSubmissionS
           [submission.draftId]: submission,
         },
       })),
+    setDraftSetup: ({ draftId, setup, sourceDirectory }) => {
+      const normalizedDraftId = normalizeDraftId(draftId);
+      if (!normalizedDraftId) return;
+      set((state) => ({
+        setupByDraftId: {
+          ...state.setupByDraftId,
+          [normalizedDraftId]: { setup, sourceDirectory: sourceDirectory ?? null },
+        },
+      }));
+    },
+    clearDraftSetup: ({ draftId }) => {
+      const normalizedDraftId = normalizeDraftId(draftId);
+      if (!normalizedDraftId) return;
+      set((state) => {
+        const { [normalizedDraftId]: _removed, ...setupByDraftId } = state.setupByDraftId;
+        return { setupByDraftId };
+      });
+    },
     consumePending: (input) => {
       const pending = get().pendingByDraftId[input.draftId];
       if (!matchesPendingSubmission(pending, input)) {
@@ -59,8 +101,10 @@ export const useWorkspaceDraftSubmissionStore = create<WorkspaceDraftSubmissionS
         if (!matchesPendingSubmission(state.pendingByDraftId[input.draftId], input)) {
           return state;
         }
-        const { [input.draftId]: _removed, ...rest } = state.pendingByDraftId;
-        return { pendingByDraftId: rest };
+        // Expo miscompiles computed member-key rest omissions; test the emitted code.
+        const pendingByDraftId = { ...state.pendingByDraftId };
+        delete pendingByDraftId[input.draftId];
+        return { pendingByDraftId };
       });
       return pending;
     },

@@ -1,6 +1,8 @@
-import { open, readdir, readFile, stat } from "node:fs/promises";
+import { createReadStream, createWriteStream, type Dirent } from "node:fs";
+import { open, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
+import { pipeline } from "node:stream/promises";
 
 import type {
   ImportableProviderSession,
@@ -13,14 +15,20 @@ const PI_CONFIG_DIR_NAME = ".pi";
 const PI_AGENT_DIR_ENV = "PI_CODING_AGENT_DIR";
 const PI_SESSION_DIR_ENV = "PI_CODING_AGENT_SESSION_DIR";
 const HEAD_BYTES = 64 * 1024;
+const PREVIEW_SCAN_BYTES = 1024 * 1024;
 const TAIL_BYTES = 256 * 1024;
 const FULL_SCAN_LINE_LIMIT = 2_000;
+const PI_SESSION_HEADER_SCAN_BYTES = 1024 * 1024;
+// Rank all discovered files cheaply, then parse only a bounded recent window.
+const IMPORT_CANDIDATE_OVERSCAN = 40;
+const IMPORT_CANDIDATE_MIN = 400;
 
 interface PiSessionDescriptorOptions extends ListImportableSessionsOptions {
   sessionDir?: string;
   runtimeSettings?: ProviderRuntimeSettings;
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
+  reader?: PiSessionFileReader;
 }
 
 interface PiSessionHeader {
@@ -53,8 +61,26 @@ interface PiSessionDescriptor {
   model: string | null;
   thinkingOptionId: string | null;
 }
+interface RankedSessionFile {
+  file: string;
+  mtime: Date;
+}
+
+interface PiSessionFileReader {
+  readHead(filePath: string, maxBytes: number): Promise<string | null>;
+  readTail(filePath: string): Promise<string>;
+}
+
+interface PiSessionDescriptorReadOptions {
+  filePath: string;
+  reader?: PiSessionFileReader;
+  matchesCwd?: ((cwd: string) => boolean) | null;
+}
+
+const sessionFileReader: PiSessionFileReader = { readHead: readHeadChunk, readTail };
 
 export interface PiImportSessionConfig {
+  title?: string;
   model?: string;
   thinkingOptionId?: string;
 }
@@ -66,24 +92,114 @@ export async function listPiImportableSessions(
   const files = await walkJsonlFiles(sessionsDir);
   const matchesCwd = options.cwd ? createRealpathAwarePathMatcher(options.cwd) : null;
   const limit = options.limit ?? 20;
+  const ranked = await rankSessionFilesByMtime(files);
+  const candidateLimit = Math.min(
+    options.scanLimit ?? Math.max(limit * IMPORT_CANDIDATE_OVERSCAN, IMPORT_CANDIDATE_MIN),
+    500,
+  );
+  const candidates =
+    options.scanLimit === undefined && matchesCwd ? ranked : ranked.slice(0, candidateLimit);
   const sessions: ImportableProviderSession[] = [];
 
-  for (const file of files) {
-    const session = await readPiImportableSession(file);
+  for (const entry of candidates) {
+    const session = await readPiImportableSession({
+      filePath: entry.file,
+      reader: options.reader,
+      matchesCwd,
+    });
     if (!session) continue;
-    if (matchesCwd && !matchesCwd(session.cwd)) continue;
     sessions.push(session);
+    if (sessions.length >= limit) {
+      break;
+    }
   }
 
-  return sessions
-    .sort((left, right) => right.lastActivityAt.getTime() - left.lastActivityAt.getTime())
-    .slice(0, limit);
+  return sessions.sort(
+    (left, right) => right.lastActivityAt.getTime() - left.lastActivityAt.getTime(),
+  );
+}
+
+export async function copyPiSessionFileWithCwd(input: {
+  sourceFile: string;
+  targetFile: string;
+  cwd: string;
+}): Promise<void> {
+  const found = findSessionHeaderLine(
+    await readSessionFileStart(input.sourceFile, PI_SESSION_HEADER_SCAN_BYTES),
+  );
+  if (!found) {
+    throw new Error(`Pi session file has no session header: ${input.sourceFile}`);
+  }
+  await writeFile(input.targetFile, `${JSON.stringify({ ...found.header, cwd: input.cwd })}\n`, {
+    mode: 0o600,
+  });
+  await pipeline(
+    createReadStream(input.sourceFile, { start: found.bodyStart }),
+    createWriteStream(input.targetFile, { flags: "a" }),
+  );
+}
+
+function findSessionHeaderLine(
+  scanned: Buffer,
+): { header: Record<string, unknown>; bodyStart: number } | null {
+  let lineStart = 0;
+  while (lineStart < scanned.length) {
+    const newline = scanned.indexOf(0x0a, lineStart);
+    const bodyStart = newline === -1 ? scanned.length : newline + 1;
+    const line = scanned.subarray(lineStart, bodyStart).toString("utf8").trim();
+    if (line) {
+      const header = parseJsonRecord(line);
+      return header?.type === "session" ? { header, bodyStart } : null;
+    }
+    lineStart = bodyStart;
+  }
+  return null;
+}
+
+async function readSessionFileStart(filePath: string, maxBytes: number): Promise<Buffer> {
+  const handle = await open(filePath, "r").catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      throw new Error(`Pi session file is missing: ${filePath}`);
+    }
+    throw error;
+  });
+  try {
+    const buffer = Buffer.alloc(maxBytes);
+    const { bytesRead } = await handle.read(buffer, 0, maxBytes, 0);
+    return buffer.subarray(0, bytesRead);
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
 }
 
 export async function readPiImportSessionConfig(filePath: string): Promise<PiImportSessionConfig> {
-  const descriptor = await readPiSessionDescriptor(filePath);
-  if (!descriptor) return {};
-  return toPiImportSessionConfig(descriptor);
+  const descriptor = await readPiSessionDescriptor({ filePath });
+  const title = await readExplicitSessionName(filePath);
+  return {
+    ...(title ? { title } : {}),
+    ...(descriptor?.model ? { model: descriptor.model } : {}),
+    ...(descriptor?.thinkingOptionId ? { thinkingOptionId: descriptor.thinkingOptionId } : {}),
+  };
+}
+
+// The preview only samples the head and tail, and Pi's RPC omits autoTitle.
+async function readExplicitSessionName(filePath: string): Promise<string | null> {
+  const file = await open(filePath, "r").catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  });
+  if (!file) return null;
+  let title: string | null = null;
+  try {
+    for await (const line of file.readLines()) {
+      if (!line.includes("session_info")) continue;
+      const entry = parseJsonRecord(line);
+      title = explicitSessionName(entry) ?? title;
+    }
+    return title;
+  } finally {
+    await file.close();
+  }
 }
 
 async function resolvePiSessionsDir(options: PiSessionDescriptorOptions): Promise<string> {
@@ -163,7 +279,7 @@ function resolveConfigPath(value: string, options: { baseDir: string; homeDir: s
 }
 
 async function walkJsonlFiles(root: string): Promise<string[]> {
-  let entries: import("node:fs").Dirent[];
+  let entries: Dirent[];
   try {
     entries = await readdir(root, { withFileTypes: true });
   } catch {
@@ -182,14 +298,26 @@ async function walkJsonlFiles(root: string): Promise<string[]> {
   return files.flat();
 }
 
+async function rankSessionFilesByMtime(files: string[]): Promise<RankedSessionFile[]> {
+  const ranked = await Promise.all(
+    files.map(async (file) => {
+      const mtime = await readFileMtime(file);
+      return mtime ? { file, mtime } : null;
+    }),
+  );
+  return ranked
+    .filter((entry): entry is RankedSessionFile => entry !== null)
+    .sort((left, right) => right.mtime.getTime() - left.mtime.getTime());
+}
+
 async function readPiImportableSession(
-  filePath: string,
+  options: PiSessionDescriptorReadOptions,
 ): Promise<ImportableProviderSession | null> {
-  const descriptor = await readPiSessionDescriptor(filePath);
+  const descriptor = await readPiSessionDescriptor(options);
   if (!descriptor) return null;
 
   return {
-    providerHandleId: filePath,
+    providerHandleId: options.filePath,
     cwd: descriptor.cwd,
     title: descriptor.title,
     firstPromptPreview: normalizePromptPreview(descriptor.firstUserMessage),
@@ -200,16 +328,29 @@ async function readPiImportableSession(
   };
 }
 
-async function readPiSessionDescriptor(filePath: string): Promise<PiSessionDescriptor | null> {
-  const firstLine = await readFirstLine(filePath);
-  if (!firstLine) return null;
-  const header = parseSessionHeader(firstLine);
+async function readPiSessionDescriptor({
+  filePath,
+  reader = sessionFileReader,
+  matchesCwd,
+}: PiSessionDescriptorReadOptions): Promise<PiSessionDescriptor | null> {
+  const headChunk = await reader.readHead(filePath, HEAD_BYTES);
+  if (!headChunk) return null;
+  const header = parseSessionHeader(headChunk.split(/\r?\n/u, 1)[0]?.trim() ?? "");
   if (!header) return null;
+  // Workspace misses need only the header, even when the match is an older file.
+  if (matchesCwd && !matchesCwd(header.cwd)) return null;
 
-  const tail = await readTail(filePath).catch(() => "");
+  const tail = await reader.readTail(filePath).catch(() => "");
   const tailInfo = parseSessionTail(tail);
-  const headInfo = await scanSessionHead(filePath);
-  const title = tailInfo.title ?? headInfo.title ?? headInfo.firstUserMessage;
+  const headInfo = parseSessionHeadFromChunk(headChunk);
+  // Pi can store the entire system prompt before the first user message.
+  // Widen the preview only for matching sessions that filled the initial window.
+  let preview = headInfo;
+  if (!headInfo.firstUserMessage && Buffer.byteLength(headChunk) >= HEAD_BYTES) {
+    const extended = await reader.readHead(filePath, PREVIEW_SCAN_BYTES);
+    if (extended) preview = parseSessionHeadFromChunk(extended);
+  }
+  const title = tailInfo.title ?? preview.title ?? preview.firstUserMessage;
   const model = tailInfo.model ?? headInfo.model;
   const thinkingOptionId = tailInfo.thinkingOptionId ?? headInfo.thinkingOptionId;
   const lastActivityAt =
@@ -218,7 +359,7 @@ async function readPiSessionDescriptor(filePath: string): Promise<PiSessionDescr
   return {
     cwd: header.cwd,
     title,
-    firstUserMessage: headInfo.firstUserMessage,
+    firstUserMessage: preview.firstUserMessage,
     lastUserMessage: tailInfo.lastUserMessage,
     lastActivityAt,
     model,
@@ -226,26 +367,50 @@ async function readPiSessionDescriptor(filePath: string): Promise<PiSessionDescr
   };
 }
 
-function toPiImportSessionConfig(descriptor: PiSessionDescriptor): PiImportSessionConfig {
-  return {
-    ...(descriptor.model ? { model: descriptor.model } : {}),
-    ...(descriptor.thinkingOptionId ? { thinkingOptionId: descriptor.thinkingOptionId } : {}),
-  };
-}
-
-async function readFirstLine(filePath: string): Promise<string | null> {
+async function readHeadChunk(filePath: string, maxBytes: number): Promise<string | null> {
   const handle = await open(filePath, "r").catch(() => null);
   if (!handle) return null;
   try {
-    const buffer = Buffer.alloc(HEAD_BYTES);
+    const buffer = Buffer.alloc(maxBytes);
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
     if (bytesRead <= 0) return null;
-    const chunk = buffer.subarray(0, bytesRead).toString("utf8");
-    const newlineIndex = chunk.indexOf("\n");
-    return (newlineIndex === -1 ? chunk : chunk.slice(0, newlineIndex)).trim();
+    return buffer.subarray(0, bytesRead).toString("utf8");
   } finally {
     await handle.close().catch(() => undefined);
   }
+}
+
+function parseSessionHeadFromChunk(chunk: string): PiSessionHead {
+  let title: string | null = null;
+  let firstUserMessage: string | null = null;
+  let model: string | null = null;
+  let thinkingOptionId: string | null = null;
+  let lineCount = 0;
+
+  for (const rawLine of chunk.split(/\r?\n/u)) {
+    lineCount += 1;
+    const entry = parseJsonRecord(rawLine.trim());
+    if (!entry) continue;
+
+    title = explicitSessionName(entry) ?? title;
+    model = extractModel(entry) ?? model;
+    thinkingOptionId = extractThinkingOptionId(entry) ?? thinkingOptionId;
+
+    if (!firstUserMessage && entry.type === "message" && isRecord(entry.message)) {
+      if (entry.message.role === "user") {
+        firstUserMessage = extractMessageText(entry.message.content);
+      }
+    }
+
+    if (title && firstUserMessage && model && thinkingOptionId) {
+      break;
+    }
+    if (lineCount >= FULL_SCAN_LINE_LIMIT && firstUserMessage) {
+      break;
+    }
+  }
+
+  return { title, firstUserMessage, model, thinkingOptionId };
 }
 
 async function readTail(filePath: string): Promise<string> {
@@ -293,10 +458,7 @@ function parseSessionTail(tail: string): PiSessionTail {
     const entry = parseJsonRecord(lines[index].trim());
     if (!entry) continue;
 
-    if (!title && entry.type === "session_info") {
-      title = readNonEmptyString(entry.name);
-    }
-
+    title ??= explicitSessionName(entry);
     if (!model) {
       model = extractModel(entry);
     }
@@ -328,49 +490,6 @@ function parseSessionTail(tail: string): PiSessionTail {
     model,
     thinkingOptionId,
   };
-}
-
-async function scanSessionHead(filePath: string): Promise<PiSessionHead> {
-  let content: string;
-  try {
-    content = await readFile(filePath, "utf8");
-  } catch {
-    return { title: null, firstUserMessage: null, model: null, thinkingOptionId: null };
-  }
-
-  let title: string | null = null;
-  let firstUserMessage: string | null = null;
-  let model: string | null = null;
-  let thinkingOptionId: string | null = null;
-  let lineCount = 0;
-
-  for (const rawLine of content.split(/\r?\n/u)) {
-    lineCount += 1;
-    const entry = parseJsonRecord(rawLine.trim());
-    if (!entry) continue;
-
-    if (entry.type === "session_info") {
-      title = readNonEmptyString(entry.name) ?? title;
-    }
-
-    model = extractModel(entry) ?? model;
-    thinkingOptionId = extractThinkingOptionId(entry) ?? thinkingOptionId;
-
-    if (!firstUserMessage && entry.type === "message" && isRecord(entry.message)) {
-      if (entry.message.role === "user") {
-        firstUserMessage = extractMessageText(entry.message.content);
-      }
-    }
-
-    if (title && firstUserMessage && model && thinkingOptionId) {
-      break;
-    }
-    if (lineCount >= FULL_SCAN_LINE_LIMIT && firstUserMessage) {
-      break;
-    }
-  }
-
-  return { title, firstUserMessage, model, thinkingOptionId };
 }
 
 function extractModel(entry: Record<string, unknown>): string | null {
@@ -410,6 +529,12 @@ function parseJsonRecord(line: string): Record<string, unknown> | null {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function explicitSessionName(entry: Record<string, unknown> | null): string | null {
+  return entry?.type === "session_info" && entry.autoTitle !== true
+    ? readNonEmptyString(entry.name)
+    : null;
 }
 
 function readNonEmptyString(value: unknown): string | null {

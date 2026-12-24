@@ -13,6 +13,7 @@ import type {
 } from "../speech/speech-provider.js";
 import { toResolver, type Resolvable } from "../speech/provider-resolver.js";
 import { parsePcmRateFromFormat, pcm16lePeakAbs } from "../speech/audio.js";
+import { readTranscriptionPromptOverride } from "./transcription-prompt.js";
 
 const PCM_CHANNELS = 1;
 const PCM_BITS_PER_SAMPLE = 16;
@@ -87,6 +88,7 @@ interface DictationStreamState {
   committedSegmentIds: string[];
   transcriptsBySegmentId: Map<string, string>;
   finalTranscriptSegmentIds: Set<string>;
+  inFlightCommitCount: number;
   awaitingFinalCommit: boolean;
   finishRequested: boolean;
   finishSealed: boolean;
@@ -130,9 +132,10 @@ export class DictationStreamManager {
   private readonly emit: (msg: DictationStreamOutboundMessage) => void;
   private readonly sessionId: string;
   private readonly resolveStt: () => SpeechToTextProvider | null;
-  private readonly language: string;
+  private readonly language: string | undefined;
   private readonly finalTimeoutMs: number;
   private readonly autoCommitSeconds: number;
+  private readonly onIdle: (() => void) | undefined;
   private readonly streams = new Map<string, DictationStreamState>();
 
   constructor(params: {
@@ -143,12 +146,14 @@ export class DictationStreamManager {
     language?: string;
     finalTimeoutMs?: number;
     autoCommitSeconds?: number;
+    onIdle?: () => void;
   }) {
+    this.onIdle = params.onIdle;
     this.logger = params.logger.child({ component: "dictation-stream-manager" });
     this.emit = params.emit;
     this.sessionId = params.sessionId;
     this.resolveStt = toResolver(params.stt);
-    this.language = params.language ?? "en";
+    this.language = params.language;
     this.finalTimeoutMs = params.finalTimeoutMs ?? DEFAULT_DICTATION_FINAL_TIMEOUT_MS;
     this.autoCommitSeconds =
       params.autoCommitSeconds ??
@@ -156,10 +161,20 @@ export class DictationStreamManager {
       DEFAULT_DICTATION_AUTO_COMMIT_SECONDS;
   }
 
+  get hasDemand(): boolean {
+    return this.streams.size > 0;
+  }
+
   public cleanupAll(): void {
+    const failures: unknown[] = [];
     for (const dictationId of this.streams.keys()) {
-      this.cleanupDictationStream(dictationId);
+      try {
+        this.cleanupDictationStream(dictationId);
+      } catch (error) {
+        failures.push(error);
+      }
     }
+    if (failures.length) throw new AggregateError(failures, "Dictation cleanup failed");
   }
 
   public async handleStart(dictationId: string, format: string): Promise<void> {
@@ -171,89 +186,20 @@ export class DictationStreamManager {
       return;
     }
 
-    const transcriptionPrompt =
-      process.env.PASEO_DICTATION_TRANSCRIPTION_PROMPT ??
-      "Transcribe only what the speaker says. Do not add words. Preserve punctuation and casing. If the audio is silence or non-speech noise, return an empty transcript.";
+    // Whisper uses the prompt as transcript context, not silence instructions.
+    // Keep context opt-in so it does not bias speech or introduce unspoken text.
+    const transcriptionPrompt = readTranscriptionPromptOverride(process.env);
 
     let stt: ReturnType<SpeechToTextProvider["createSession"]>;
     try {
       stt = sttProvider.createSession({
         logger: this.logger.child({ dictationId }),
         language: this.language,
-        prompt: transcriptionPrompt,
+        ...(transcriptionPrompt ? { prompt: transcriptionPrompt } : {}),
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       this.failDictationStream(dictationId, message, false);
-      return;
-    }
-
-    stt.on("committed", ({ segmentId }) => {
-      const state = this.streams.get(dictationId);
-      if (!state) {
-        return;
-      }
-      state.committedSegmentIds.push(segmentId);
-      state.bytesSinceCommit = 0;
-      state.peakSinceCommit = 0;
-
-      if (state.finishRequested && state.awaitingFinalCommit) {
-        state.awaitingFinalCommit = false;
-      }
-
-      this.maybeFinalizeDictationStream(dictationId);
-    });
-
-    stt.on("transcript", ({ segmentId, transcript, isFinal }) => {
-      const state = this.streams.get(dictationId);
-      if (!state) {
-        return;
-      }
-      state.transcriptsBySegmentId.set(segmentId, transcript);
-      if (isFinal) {
-        state.finalTranscriptSegmentIds.add(segmentId);
-      }
-
-      if (state.finishRequested && state.awaitingFinalCommit && isFinal) {
-        state.awaitingFinalCommit = false;
-      }
-
-      const orderedIds = state.committedSegmentIds.includes(segmentId)
-        ? state.committedSegmentIds
-        : [...state.committedSegmentIds, segmentId];
-      const partialText = orderedIds
-        .map((id) => state.transcriptsBySegmentId.get(id) ?? "")
-        .join(" ")
-        .trim();
-      this.emitDictationPartial(dictationId, partialText);
-
-      this.maybeSealDictationStreamFinish(dictationId);
-      this.maybeFinalizeDictationStream(dictationId);
-    });
-
-    stt.on("error", (err) => {
-      const message = err instanceof Error ? err.message : String(err);
-      const state = this.streams.get(dictationId);
-      if (state && state.finishRequested && isBufferTooSmallError(message)) {
-        if (state.awaitingFinalCommit) {
-          state.awaitingFinalCommit = false;
-        }
-        this.maybeFinalizeDictationStream(dictationId);
-        return;
-      }
-      void this.failAndCleanupDictationStream(dictationId, message, true);
-    });
-
-    try {
-      await stt.connect();
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      this.failDictationStream(dictationId, message, true);
-      try {
-        stt.close();
-      } catch {
-        // no-op
-      }
       return;
     }
 
@@ -309,12 +255,85 @@ export class DictationStreamManager {
       committedSegmentIds: [],
       transcriptsBySegmentId: new Map(),
       finalTranscriptSegmentIds: new Set(),
+      inFlightCommitCount: 0,
       awaitingFinalCommit: false,
       finishRequested: false,
       finishSealed: false,
       finalSeq: null,
       finalTimeout: null,
     });
+
+    stt.on("committed", ({ segmentId }) => {
+      const state = this.streams.get(dictationId);
+      if (state?.stt !== stt) {
+        return;
+      }
+      if (state.inFlightCommitCount > 0) {
+        state.inFlightCommitCount -= 1;
+      }
+      state.committedSegmentIds.push(segmentId);
+
+      if (state.finishRequested && state.awaitingFinalCommit) {
+        state.awaitingFinalCommit = false;
+      }
+
+      this.maybeFinalizeDictationStream(dictationId);
+    });
+
+    stt.on("transcript", ({ segmentId, transcript, isFinal }) => {
+      const state = this.streams.get(dictationId);
+      if (state?.stt !== stt) {
+        return;
+      }
+      state.transcriptsBySegmentId.set(segmentId, transcript);
+      if (isFinal) {
+        state.finalTranscriptSegmentIds.add(segmentId);
+      }
+
+      if (state.finishRequested && state.awaitingFinalCommit && isFinal) {
+        state.awaitingFinalCommit = false;
+      }
+
+      const orderedIds = state.committedSegmentIds.includes(segmentId)
+        ? state.committedSegmentIds
+        : [...state.committedSegmentIds, segmentId];
+      const partialText = orderedIds
+        .map((id) => state.transcriptsBySegmentId.get(id) ?? "")
+        .join(" ")
+        .trim();
+      this.emitDictationPartial(dictationId, partialText);
+
+      this.maybeSealDictationStreamFinish(dictationId);
+      this.maybeFinalizeDictationStream(dictationId);
+    });
+
+    stt.on("error", (err) => {
+      const message = err instanceof Error ? err.message : String(err);
+      const state = this.streams.get(dictationId);
+      if (state?.stt !== stt) return;
+      if (state.finishRequested && isBufferTooSmallError(message)) {
+        if (state.inFlightCommitCount > 0) {
+          state.inFlightCommitCount -= 1;
+        }
+        if (state.awaitingFinalCommit) {
+          state.awaitingFinalCommit = false;
+        }
+        this.maybeFinalizeDictationStream(dictationId);
+        return;
+      }
+      void this.failAndCleanupDictationStream(dictationId, message, true);
+    });
+
+    try {
+      await stt.connect();
+    } catch (error) {
+      if (this.streams.get(dictationId)?.stt !== stt) return;
+      const message = error instanceof Error ? error.message : String(error);
+      this.failDictationStream(dictationId, message, true);
+      this.cleanupDictationStream(dictationId);
+      return;
+    }
+    if (this.streams.get(dictationId)?.stt !== stt) return;
 
     this.emitDictationAck(dictationId, -1);
   }
@@ -327,7 +346,7 @@ export class DictationStreamManager {
   }): Promise<void> {
     const state = this.streams.get(params.dictationId);
     if (!state) {
-      this.failDictationStream(params.dictationId, "Dictation stream not started", true);
+      this.emitUnknownStreamError(params.dictationId);
       return;
     }
 
@@ -510,7 +529,17 @@ export class DictationStreamManager {
     return path;
   }
 
+  // Chunks keep arriving for a stream the daemon already dropped, one error
+  // per chunk; the failure that dropped it is logged where it happened.
+  private emitUnknownStreamError(dictationId: string): void {
+    this.emit({
+      type: "dictation_stream_error",
+      payload: { dictationId, error: "Dictation stream not started", retryable: true },
+    });
+  }
+
   private failDictationStream(dictationId: string, error: string, retryable: boolean): void {
+    this.logger.warn({ dictationId, error, retryable }, "Dictation stream failed");
     this.emit({
       type: "dictation_stream_error",
       payload: { dictationId, error, retryable },
@@ -522,7 +551,13 @@ export class DictationStreamManager {
     error: string,
     retryable: boolean,
   ): Promise<void> {
+    const state = this.streams.get(dictationId);
     const debugRecordingPath = await this.maybePersistDictationStreamAudio(dictationId);
+    if (!state || this.streams.get(dictationId) !== state) return;
+    this.logger.warn(
+      { dictationId, error, retryable, ackSeq: state.ackSeq },
+      "Dictation stream failed",
+    );
     this.emit({
       type: "dictation_stream_error",
       payload: {
@@ -555,12 +590,12 @@ export class DictationStreamManager {
     if (state.finalTimeout) {
       clearTimeout(state.finalTimeout);
     }
+    this.streams.delete(dictationId);
     try {
       state.stt.close();
-    } catch {
-      // no-op
+    } finally {
+      if (this.streams.size === 0) this.onIdle?.();
     }
-    this.streams.delete(dictationId);
   }
 
   private estimateFinalizationTimeout(state: DictationStreamState): {
@@ -573,19 +608,7 @@ export class DictationStreamManager {
     const pendingCommittedSegments = state.committedSegmentIds.reduce((count, segmentId) => {
       return state.finalTranscriptSegmentIds.has(segmentId) ? count : count + 1;
     }, 0);
-    const committedSet = new Set(state.committedSegmentIds);
-    const pendingUncommittedTranscriptSegments = Array.from(
-      state.transcriptsBySegmentId.keys(),
-    ).reduce((count, segmentId) => {
-      if (committedSet.has(segmentId)) {
-        return count;
-      }
-      return state.finalTranscriptSegmentIds.has(segmentId) ? count : count + 1;
-    }, 0);
-    const pendingSegments =
-      pendingCommittedSegments +
-      pendingUncommittedTranscriptSegments +
-      (state.awaitingFinalCommit ? 1 : 0);
+    const pendingSegments = pendingCommittedSegments + state.inFlightCommitCount;
     const pendingAudioSeconds = Math.ceil(Math.max(0, state.bytesSinceCommit) / bytesPerSecond);
     const missingSeqCount =
       state.finalSeq === null ? 0 : Math.max(0, state.finalSeq - state.ackSeq);
@@ -622,9 +645,19 @@ export class DictationStreamManager {
       return;
     }
 
+    this.requestDictationCommit(state);
+  }
+
+  private requestDictationCommit(state: DictationStreamState): void {
     state.bytesSinceCommit = 0;
     state.peakSinceCommit = 0;
-    state.stt.commit();
+    state.inFlightCommitCount += 1;
+    try {
+      state.stt.commit();
+    } catch (error) {
+      state.inFlightCommitCount -= 1;
+      throw error;
+    }
   }
 
   private maybeSealDictationStreamFinish(dictationId: string): void {
@@ -656,20 +689,10 @@ export class DictationStreamManager {
         state.bytesSinceCommit = 0;
         state.peakSinceCommit = 0;
         state.awaitingFinalCommit = false;
-        const droppedSegments = this.dropUncommittedNonFinalTranscripts(state);
-        if (droppedSegments > 0) {
-          this.logger.debug(
-            {
-              dictationId,
-              droppedSegments,
-            },
-            "Dictation finish: dropped uncommitted non-final transcript segments after silence clear",
-          );
-        }
       } else {
         state.awaitingFinalCommit = true;
         try {
-          state.stt.commit();
+          this.requestDictationCommit(state);
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           void this.failAndCleanupDictationStream(dictationId, message, true);
@@ -714,6 +737,17 @@ export class DictationStreamManager {
     if (state.awaitingFinalCommit) {
       return;
     }
+    if (state.inFlightCommitCount > 0) {
+      return;
+    }
+
+    const droppedSegments = this.dropUncommittedNonFinalTranscripts(state);
+    if (droppedSegments > 0) {
+      this.logger.debug(
+        { dictationId, droppedSegments },
+        "Dropped abandoned non-final dictation transcript segments before finalization",
+      );
+    }
 
     const committedSet = new Set(state.committedSegmentIds);
     const orderedSegmentIds: string[] = [...state.committedSegmentIds];
@@ -726,6 +760,7 @@ export class DictationStreamManager {
     if (orderedSegmentIds.length === 0) {
       void (async () => {
         const debugRecordingPath = await this.maybePersistDictationStreamAudio(dictationId);
+        if (this.streams.get(dictationId) !== state) return;
         this.emit({
           type: "dictation_stream_final",
           payload: {
@@ -765,6 +800,7 @@ export class DictationStreamManager {
 
     void (async () => {
       const debugRecordingPath = await this.maybePersistDictationStreamAudio(dictationId);
+      if (this.streams.get(dictationId) !== state) return;
       this.emit({
         type: "dictation_stream_final",
         payload: {

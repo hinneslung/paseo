@@ -49,4 +49,44 @@ describe("useMountedTabSet", () => {
     rerender({ activeTabId: "third" });
     expect(mountedIds(result)).toEqual(["third", "second"]);
   });
+
+  it("keeps retained panels mounted beyond the normal cap", () => {
+    const { result, rerender } = renderHook(
+      ({ activeTabId }) =>
+        useMountedTabSet({
+          activeTabId,
+          allTabIds: ["modified", "second", "third", "fourth"],
+          retainedTabIds: new Set(["modified"]),
+          cap: 2,
+        }),
+      { initialProps: { activeTabId: "modified" } },
+    );
+
+    rerender({ activeTabId: "second" });
+    rerender({ activeTabId: "third" });
+    rerender({ activeTabId: "fourth" });
+
+    expect(mountedIds(result)).toEqual(["fourth", "modified"]);
+  });
+
+  it("does not count a retained tab twice against the cap", () => {
+    const { result, rerender } = renderHook(
+      ({ activeTabId }) =>
+        useMountedTabSet({
+          activeTabId,
+          allTabIds: ["a", "b", "c"],
+          retainedTabIds: new Set(["a"]),
+          cap: 3,
+        }),
+      { initialProps: { activeTabId: "b" } },
+    );
+
+    expect(mountedIds(result)).toEqual(["b", "a"]);
+
+    rerender({ activeTabId: "a" });
+    expect(mountedIds(result)).toEqual(["a", "b"]);
+
+    rerender({ activeTabId: "c" });
+    expect(mountedIds(result)).toEqual(["c", "a", "b"]);
+  });
 });

@@ -1,23 +1,16 @@
 /// <reference lib="dom" />
-import { EventEmitter } from "node:events";
 import { WebSocket } from "ws";
 import type pino from "pino";
-import {
-  createDaemonChannel,
-  type EncryptedChannel,
-  type Transport as RelayTransport,
-  type KeyPair,
-} from "@getpaseo/relay/e2ee";
 import { buildRelayWebSocketUrl } from "@getpaseo/protocol/daemon-endpoints";
+import { webSocketProxyAgent } from "./network/index.js";
 import type { ExternalSocketMetadata } from "./websocket-server.js";
 
-interface RelayTransportOptions {
+export interface RelayTransportOptions {
   logger: pino.Logger;
   attachSocket: (ws: RelaySocketLike, metadata?: ExternalSocketMetadata) => Promise<void>;
   relayEndpoint: string; // "host:port"
   relayUseTls: boolean;
   serverId: string;
-  daemonKeyPair?: KeyPair;
   createWebSocket?: RelayWebSocketFactory;
 }
 
@@ -25,16 +18,17 @@ export interface RelayTransportController {
   stop: () => Promise<void>;
 }
 
-interface RelaySocketLike {
+export interface RelaySocketLike {
   readyState: number;
-  send: (data: string | Uint8Array | ArrayBuffer) => void;
+  bufferedAmount?: number;
+  send: (data: string | Uint8Array | ArrayBuffer, callback?: (error?: Error) => void) => void;
   close: (code?: number, reason?: string) => void;
+  terminate: () => void;
   on: (event: "message" | "close" | "error", listener: (...args: unknown[]) => void) => void;
   once: (event: "close" | "error", listener: (...args: unknown[]) => void) => void;
 }
 
 interface RelayWebSocketLike extends RelaySocketLike {
-  terminate: () => void;
   ping: () => void;
   on: (
     event: "open" | "message" | "close" | "error" | "pong",
@@ -54,22 +48,16 @@ type ControlMessage =
 const CONTROL_PING_INTERVAL_MS = 10_000;
 const CONTROL_STALE_TIMEOUT_MS = 30_000;
 const CONTROL_READY_TIMEOUT_MS = 8_000;
-const RELAY_WEBSOCKET_OPTIONS = { handshakeTimeout: 10_000, perMessageDeflate: false } as const;
+const RELAY_WEBSOCKET_OPTIONS = {
+  handshakeTimeout: 10_000,
+  perMessageDeflate: false,
+  // Node cancels each non-final address when this expires, even if the next
+  // address is unreachable. Allow high-latency routes time to connect.
+  autoSelectFamilyAttemptTimeout: 5_000,
+} as const;
 
 function createDefaultRelayWebSocket(url: string): RelayWebSocketLike {
-  return new WebSocket(url, RELAY_WEBSOCKET_OPTIONS);
-}
-
-function normalizeRelaySendPayload(data: string | Uint8Array | ArrayBuffer): string | ArrayBuffer {
-  if (typeof data === "string") return data;
-  if (data instanceof ArrayBuffer) return data;
-  if (ArrayBuffer.isView(data)) {
-    const view = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-    const out = new Uint8Array(view.byteLength);
-    out.set(view);
-    return out.buffer;
-  }
-  return String(data);
+  return new WebSocket(url, { ...RELAY_WEBSOCKET_OPTIONS, agent: webSocketProxyAgent(url) });
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -122,7 +110,6 @@ export function startRelayTransport({
   relayEndpoint,
   relayUseTls,
   serverId,
-  daemonKeyPair,
   createWebSocket = createDefaultRelayWebSocket,
 }: RelayTransportOptions): RelayTransportController {
   const relayLogger = logger.child({ module: "relay-transport" });
@@ -212,7 +199,7 @@ export function startRelayTransport({
         if (controlWs !== socket) return;
         if (controlConnected) return;
         relayLogger.warn(
-          { url, connectionId, waitedMs: CONTROL_READY_TIMEOUT_MS },
+          { connectionId, waitedMs: CONTROL_READY_TIMEOUT_MS },
           "relay_control_ready_timeout_terminating",
         );
         try {
@@ -234,7 +221,7 @@ export function startRelayTransport({
         // hibernated relay Durable Object, so this keepalive does not incur DO CPU billing.
         if (staleForMs > CONTROL_STALE_TIMEOUT_MS) {
           relayLogger.warn(
-            { url, staleForMs, connectionId, staleTimeoutMs: CONTROL_STALE_TIMEOUT_MS },
+            { staleForMs, connectionId, staleTimeoutMs: CONTROL_STALE_TIMEOUT_MS },
             "relay_control_stale_terminating",
           );
           try {
@@ -272,7 +259,7 @@ export function startRelayTransport({
     socket.on("close", (code, reason) => {
       if (controlWs !== socket) return;
       relayLogger.warn(
-        { code, reason: reason?.toString?.(), url, connectionId },
+        { code, reason: reason?.toString?.(), connectionId },
         "relay_control_disconnected",
       );
       controlWs = null;
@@ -387,24 +374,15 @@ export function startRelayTransport({
       const externalMetadata: ExternalSocketMetadata = {
         transport: "relay",
         externalSessionKey: `session:${connectionId}`,
+        relayConnectionId: connectionId,
       };
-      if (daemonKeyPair) {
-        void attachEncryptedSocket(
-          socket,
-          daemonKeyPair,
-          relayLogger.child({ connectionId }),
-          attachSocket,
-          externalMetadata,
-        );
-      } else {
-        void attachSocket(socket, externalMetadata);
-      }
+      void attachSocket(socket, externalMetadata);
     });
 
     socket.on("close", (code, reason) => {
       clearTimeout(openTimeout);
       relayLogger.warn(
-        { code, reason: reason?.toString?.(), url, connectionId },
+        { code, reason: reason?.toString?.(), connectionId },
         "relay_data_disconnected",
       );
       if (dataSockets.get(connectionId) === socket) {
@@ -420,166 +398,4 @@ export function startRelayTransport({
   connectControl();
 
   return { stop };
-}
-
-async function attachEncryptedSocket(
-  socket: RelayWebSocketLike,
-  daemonKeyPair: KeyPair,
-  logger: pino.Logger,
-  attachSocket: (ws: RelaySocketLike, metadata?: ExternalSocketMetadata) => Promise<void>,
-  metadata?: ExternalSocketMetadata,
-): Promise<void> {
-  try {
-    const relayTransport = createRelayTransportAdapter(socket, logger);
-    const emitter = new EventEmitter();
-    const pendingMessages: Array<string | ArrayBuffer> = [];
-    let attached = false;
-    const emitMessage = (data: string | ArrayBuffer) => {
-      if (attached) {
-        emitter.emit("message", data);
-        return;
-      }
-      pendingMessages.push(data);
-    };
-    const channel = await createDaemonChannel(relayTransport, daemonKeyPair, {
-      onmessage: emitMessage,
-      onclose: (code, reason) => emitter.emit("close", code, reason),
-      onerror: (error) => {
-        logger.warn({ err: error }, "relay_e2ee_error");
-        emitter.emit("error", error);
-      },
-    });
-    const encryptedSocket = createEncryptedSocket(channel, emitter);
-    await attachSocket(encryptedSocket, metadata);
-    attached = true;
-    for (const message of pendingMessages) {
-      emitter.emit("message", message);
-    }
-    pendingMessages.length = 0;
-  } catch (error) {
-    logger.warn({ err: error }, "relay_e2ee_handshake_failed");
-    try {
-      socket.close(1011, "E2EE handshake failed");
-    } catch {
-      // ignore
-    }
-  }
-}
-
-function createRelayTransportAdapter(
-  socket: RelayWebSocketLike,
-  logger: pino.Logger,
-): RelayTransport {
-  const relayTransport: RelayTransport = {
-    send: (data) => {
-      try {
-        socket.send(data);
-      } catch (err) {
-        // Socket likely transitioned to closed between checks; let onclose/onerror
-        // drive cleanup. Without this guard the synchronous throw would propagate
-        // up as an uncaughtException and take down the daemon.
-        logger.warn({ err }, "relay_socket_send_failed");
-      }
-    },
-    close: (code?: number, reason?: string) => socket.close(code, reason),
-    onmessage: null,
-    onclose: null,
-    onerror: null,
-  };
-
-  socket.on("message", (data, isBinary) => {
-    relayTransport.onmessage?.(normalizeMessageData(data, isBinary === true));
-  });
-  socket.on("close", (code, reason) => {
-    const closeCode = typeof code === "number" ? code : 1006;
-    relayTransport.onclose?.(closeCode, String(reason ?? ""));
-  });
-  socket.on("error", (err) => {
-    relayTransport.onerror?.(err instanceof Error ? err : new Error(String(err)));
-  });
-
-  return relayTransport;
-}
-
-function createEncryptedSocket(channel: EncryptedChannel, emitter: EventEmitter): RelaySocketLike {
-  let readyState = 1;
-
-  channel.setState("open");
-
-  const close = (code?: number, reason?: string) => {
-    if (readyState === 3) return;
-    readyState = 3;
-    channel.close(code, reason);
-  };
-
-  emitter.on("close", () => {
-    if (readyState === 3) return;
-    readyState = 3;
-  });
-
-  return {
-    get readyState() {
-      return readyState;
-    },
-    send: (data) => {
-      const outbound = normalizeRelaySendPayload(data);
-      void channel.send(outbound).catch((error) => {
-        emitter.emit("error", error);
-      });
-    },
-    close,
-    on: (event, listener) => {
-      emitter.on(event, listener);
-    },
-    once: (event, listener) => {
-      emitter.once(event, listener);
-    },
-  };
-}
-
-function normalizeMessageData(data: unknown, isBinary: boolean): string | ArrayBuffer {
-  if (!isBinary) {
-    if (typeof data === "string") return data;
-    const buffer = bufferFromWsData(data);
-    if (buffer) return buffer.toString("utf8");
-    return String(data);
-  }
-
-  if (data instanceof ArrayBuffer) return data;
-
-  const buffer = bufferFromWsData(data);
-  if (buffer) {
-    const view = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
-    const out = new Uint8Array(view.byteLength);
-    out.set(view);
-    return out.buffer;
-  }
-
-  return String(data);
-}
-
-function bufferFromWsData(data: unknown): Buffer | null {
-  if (Buffer.isBuffer(data)) return data;
-  if (Array.isArray(data)) {
-    const buffers: Buffer[] = [];
-    for (const part of data) {
-      if (Buffer.isBuffer(part)) {
-        buffers.push(part);
-      } else if (part instanceof ArrayBuffer) {
-        buffers.push(Buffer.from(part));
-      } else if (ArrayBuffer.isView(part)) {
-        buffers.push(Buffer.from(part.buffer, part.byteOffset, part.byteLength));
-      } else if (typeof part === "string") {
-        buffers.push(Buffer.from(part, "utf8"));
-      } else {
-        return null;
-      }
-    }
-    return Buffer.concat(buffers);
-  }
-  if (data instanceof ArrayBuffer) return Buffer.from(data);
-  if (ArrayBuffer.isView(data)) {
-    return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-  }
-  return null;
 }

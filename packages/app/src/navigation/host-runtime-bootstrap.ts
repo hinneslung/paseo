@@ -1,63 +1,48 @@
+import type { AppState } from "react-native";
 import type { ActiveWorkspaceSelection } from "@/stores/navigation-active-workspace-store";
-import type { DaemonStartResult } from "@/runtime/daemon-start-service";
+import type {
+  DaemonStartCondition,
+  DaemonStartResult,
+  StartDaemonIfEnabledInput,
+} from "@/runtime/daemon-start-service";
 import type { Href } from "expo-router";
 import {
-  buildHostOpenProjectRoute,
   buildHostRootRoute,
   buildHostWorkspaceRoute,
+  buildNewWorkspaceRoute,
 } from "@/utils/host-routes";
 
 export interface HostRuntimeBootstrapStore {
-  boot: () => void;
+  boot: () => Promise<void>;
 }
 
 export interface HostRuntimeBootstrapDaemonStartService {
-  start: () => Promise<DaemonStartResult>;
+  startIfEnabled: (input: StartDaemonIfEnabledInput) => Promise<DaemonStartResult>;
 }
-
-type HostRuntimeBootstrapStartGate = boolean | (() => boolean | Promise<boolean>);
 
 export interface StartHostRuntimeBootstrapInput {
   store: HostRuntimeBootstrapStore;
   daemonStartService: HostRuntimeBootstrapDaemonStartService;
-  shouldStartDaemon: HostRuntimeBootstrapStartGate;
-  onGateError?: (message: string) => void;
+  shouldStartDaemon: DaemonStartCondition;
 }
 
-export function startHostRuntimeBootstrap(input: StartHostRuntimeBootstrapInput): void {
-  input.store.boot();
-  startDaemonIfGateAllows({
-    daemonStartService: input.daemonStartService,
-    shouldStartDaemon: input.shouldStartDaemon,
-    onGateError: input.onGateError,
+/**
+ * Starts every source that can add a host at launch: the registry boot with its connection probes,
+ * and the managed daemon. Settles once none of them can still add one.
+ */
+export async function startHostRuntimeBootstrap(
+  input: StartHostRuntimeBootstrapInput,
+): Promise<void> {
+  const registryReady = input.store.boot();
+  const daemonStart = input.daemonStartService.startIfEnabled({
+    shouldStart: async () => {
+      await registryReady;
+      return typeof input.shouldStartDaemon === "boolean"
+        ? input.shouldStartDaemon
+        : input.shouldStartDaemon();
+    },
   });
-}
-
-export function startDaemonIfGateAllows(input: {
-  daemonStartService: HostRuntimeBootstrapDaemonStartService;
-  shouldStartDaemon: HostRuntimeBootstrapStartGate;
-  onGateError?: (message: string) => void;
-}): void {
-  const gate = input.shouldStartDaemon;
-  if (typeof gate === "boolean") {
-    if (gate) {
-      void input.daemonStartService.start();
-    }
-    return;
-  }
-
-  void Promise.resolve()
-    .then(() => gate())
-    .then((shouldStartDaemon) => {
-      if (shouldStartDaemon) {
-        void input.daemonStartService.start();
-      }
-      return null;
-    })
-    .catch((error) => {
-      const message = error instanceof Error ? error.message : String(error);
-      input.onGateError?.(`Failed to evaluate desktop daemon settings: ${message}`);
-    });
+  await Promise.allSettled([registryReady, daemonStart]);
 }
 
 const WELCOME_ROUTE: Href = "/welcome";
@@ -98,20 +83,6 @@ export function resolveStartupNavigationReady(input: { startupBlocker: StartupBl
   return input.startupBlocker.kind !== "managed-daemon-starting";
 }
 
-export function shouldRunStartupGiveUpTimer(input: {
-  startupBlocker: StartupBlocker;
-  anyOnlineHostServerId: string | null;
-  hasGivenUpWaitingForHost: boolean;
-}): boolean {
-  if (input.anyOnlineHostServerId) {
-    return false;
-  }
-  if (input.hasGivenUpWaitingForHost) {
-    return false;
-  }
-  return input.startupBlocker.kind === "none";
-}
-
 export type StartupRegistryStatus = "loading" | "ready";
 
 export interface IndexStartupRouteTarget {
@@ -138,11 +109,17 @@ export interface ResolveIndexStartupRouteInput extends ResolveStartupRouteBaseIn
   workspaceSelection: ActiveWorkspaceSelection | null;
   workspaceSelectionStatus: WorkspaceSelectionStatus;
   isWorkspaceSelectionLoaded: boolean;
-  hasGivenUpWaitingForHost: boolean;
+  /** A startup host source can still add a host; see `startHostRuntimeBootstrap`. */
+  isWaitingForHost: boolean;
+  /** Setup may still open over the empty home; see `useIsSetupDecisionPending`. */
+  isWaitingForSetup: boolean;
+  /** A missing pinned endpoint must never fall through to another saved host. */
+  pinnedServerId?: string | null;
 }
 
 export interface ResolveHostStartupRouteInput extends ResolveStartupRouteBaseInput {
   route: HostStartupRouteTarget;
+  pinnedServerId?: string | null;
 }
 
 export type ResolveStartupRouteInput = ResolveIndexStartupRouteInput | ResolveHostStartupRouteInput;
@@ -185,7 +162,7 @@ export function resolveHostIndexRoute(input: {
   ) {
     return buildHostWorkspaceRoute(input.serverId, input.workspaceSelection.workspaceId);
   }
-  return buildHostOpenProjectRoute(input.serverId);
+  return buildNewWorkspaceRoute({ serverId: input.serverId });
 }
 
 function isIndexPathname(pathname: string) {
@@ -208,17 +185,28 @@ function resolveReadyIndexStartupRoute(input: ResolveIndexStartupRouteInput): St
     return { kind: "splash" };
   }
 
+  if (input.pinnedServerId !== undefined) {
+    return input.pinnedServerId
+      ? { kind: "redirect", href: buildHostRootRoute(input.pinnedServerId) }
+      : { kind: "splash" };
+  }
+
   if (
     shouldRestoreWorkspaceSelection(input) &&
     hostExists(input.hosts, input.workspaceSelection.serverId)
   ) {
+    // Native cold launch must enter the host boundary first. The host index
+    // owns workspace restore after its local dynamic params exist.
     return {
       kind: "redirect",
-      href: buildHostWorkspaceRoute(
-        input.workspaceSelection.serverId,
-        input.workspaceSelection.workspaceId,
-      ),
+      href: buildHostRootRoute(input.workspaceSelection.serverId),
     };
+  }
+
+  // Without a workspace to restore, startup lands on the empty home. A new user's setup opens
+  // over it, so hold the splash until that is known instead of flashing the home first.
+  if (input.isWaitingForSetup) {
+    return { kind: "splash" };
   }
 
   if (input.anyOnlineHostServerId) {
@@ -230,21 +218,24 @@ function resolveReadyIndexStartupRoute(input: ResolveIndexStartupRouteInput): St
     return { kind: "redirect", href: buildHostRootRoute(savedHostServerId) };
   }
 
-  if (input.hasGivenUpWaitingForHost) {
-    return { kind: "redirect", href: WELCOME_ROUTE };
+  if (input.isWaitingForHost) {
+    return { kind: "splash" };
   }
 
-  return { kind: "splash" };
+  return { kind: "redirect", href: WELCOME_ROUTE };
 }
 
 function resolveReadyHostStartupRoute(input: ResolveHostStartupRouteInput): StartupRouteDecision {
+  if (input.pinnedServerId && input.route.serverId !== input.pinnedServerId) {
+    return { kind: "redirect", href: buildHostRootRoute(input.pinnedServerId) };
+  }
   if (hostExists(input.hosts, input.route.serverId)) {
     return { kind: "render" };
   }
 
   const fallbackServerId = input.hosts[0]?.serverId ?? null;
   if (fallbackServerId) {
-    return { kind: "redirect", href: buildHostOpenProjectRoute(fallbackServerId) };
+    return { kind: "redirect", href: buildNewWorkspaceRoute({ serverId: fallbackServerId }) };
   }
 
   return { kind: "redirect", href: WELCOME_ROUTE };
@@ -273,4 +264,15 @@ export function resolveStartupRoute(input: ResolveStartupRouteInput): StartupRou
   }
 
   return resolveReadyIndexStartupRoute(input);
+}
+
+export function bindHostRuntimeAppState(
+  store: { setAppVisible: (visible: boolean) => void },
+  appState: Pick<typeof AppState, "currentState" | "addEventListener">,
+): () => void {
+  const subscription = appState.addEventListener("change", (state) => {
+    store.setAppVisible(state === "active");
+  });
+  store.setAppVisible(appState.currentState === "active");
+  return () => subscription.remove();
 }

@@ -1,209 +1,413 @@
-import { describe, expect, it } from "vitest";
+import { subscribeMobilePanelSelection } from "@/mobile-panels/selection";
+import { workspaceRef } from "@/workspace/ref";
+import { beforeEach, describe, expect, it } from "vitest";
+import { selectExpandedPathsForWorkspace, usePanelStore } from ".";
 import {
-  buildExplorerCheckoutKey,
-  resolveExplorerTabForCheckout,
-  type ExplorerTab,
-} from "@/stores/explorer-tab-memory";
-import {
-  buildOpenFileExplorerPatch,
-  buildToggleFileExplorerPatch,
+  DEFAULT_TREE_RAIL_WIDTH,
   migratePanelState,
+  resolveDefaultAgentListOpen,
   selectIsAgentListOpen,
-  selectIsFileExplorerOpen,
-  selectPanelVisibility,
+  selectIsCompactFileExplorerOpen,
+  setMobilePanelTarget,
   type PanelCoreState,
 } from "./state";
 
 function makePanelState(overrides: Partial<PanelCoreState> = {}): PanelCoreState {
   return {
-    mobileView: "agent",
+    mobilePanel: { target: "agent", revision: 0 },
     desktop: {
       agentListOpen: false,
-      fileExplorerOpen: false,
       focusModeEnabled: false,
     },
-    explorerTab: "changes",
-    explorerTabByCheckout: {},
     ...overrides,
   };
 }
 
-describe("panel-store explorer tab resolution", () => {
-  const serverId = "server-1";
-  const cwd = "/tmp/repo";
+it("skips repeated workspace paths while saving real changes", () => {
+  const panels = usePanelStore.getState();
+  const workspace = workspaceRef("repeat-host", "repeat-path-fixture");
+  panels.setExpandedPathsForWorkspace(workspace, [".", "src"]);
+  panels.setDiffCollapsedFoldersForWorkspace(workspace.key, ["src"]);
+  panels.setCollapsedFilePathsForWorkspace(workspace.key, ["file"]);
+  const saved = usePanelStore.getState();
+  panels.setExpandedPathsForWorkspace(workspace, (paths) => [...paths]);
+  panels.setDiffCollapsedFoldersForWorkspace(workspace.key, ["src"]);
+  panels.setCollapsedFilePathsForWorkspace(workspace.key, ["file"]);
+  expect(usePanelStore.getState()).toBe(saved);
+  panels.setExpandedPathsForWorkspace(workspace, ["."]);
+  panels.setDiffCollapsedFoldersForWorkspace(workspace.key, ["lib"]);
+  panels.setCollapsedFilePathsForWorkspace(workspace.key, ["other"]);
+  const changed = usePanelStore.getState();
+  expect(changed.diffCollapsedFoldersByWorkspace[workspace.key]).toEqual(["lib"]);
+  expect(changed.collapsedFilePathsByWorkspace[workspace.key]).toEqual(["other"]);
+  expect(usePanelStore.getState().expandedPathsByWorkspace[workspace.key]).toEqual(["."]);
+});
 
-  it("defaults to changes for git checkouts", () => {
-    expect(
-      resolveExplorerTabForCheckout({
-        serverId,
-        cwd,
-        isGit: true,
-        explorerTabByCheckout: {},
-      }),
-    ).toBe("changes");
+it("drops the legacy expanded-paths key even when the paths are unchanged", () => {
+  const workspace = workspaceRef("repeat-host", "legacy-path-fixture");
+  const legacyKey = `workspace:${workspace.workspaceId}`;
+  usePanelStore.setState({
+    expandedPathsByWorkspace: { [workspace.key]: ["."], [legacyKey]: ["src"] },
   });
+  usePanelStore.getState().setExpandedPathsForWorkspace(workspace, ["."]);
+  expect(usePanelStore.getState().expandedPathsByWorkspace).toEqual({ [workspace.key]: ["."] });
+});
 
-  it("defaults to files for non-git checkouts", () => {
+describe("resolveDefaultAgentListOpen", () => {
+  it.each([
+    { isVscode: true, isWeb: true, expected: false },
+    { isVscode: true, isWeb: false, expected: false },
+    { isVscode: false, isWeb: true, expected: true },
+    { isVscode: false, isWeb: false, expected: false },
+  ])("returns $expected for isVscode=$isVscode and isWeb=$isWeb", (testCase) => {
     expect(
-      resolveExplorerTabForCheckout({
-        serverId,
-        cwd,
-        isGit: false,
-        explorerTabByCheckout: {},
-      }),
-    ).toBe("files");
-  });
-
-  it("restores a stored files tab for git checkouts", () => {
-    const key = buildExplorerCheckoutKey(serverId, cwd)!;
-    expect(
-      resolveExplorerTabForCheckout({
-        serverId,
-        cwd,
-        isGit: true,
-        explorerTabByCheckout: {
-          [key]: "files",
-        },
-      }),
-    ).toBe("files");
-  });
-
-  it("falls back to default when stored tab is invalid", () => {
-    const key = buildExplorerCheckoutKey(serverId, cwd)!;
-    expect(
-      resolveExplorerTabForCheckout({
-        serverId,
-        cwd,
-        isGit: true,
-        explorerTabByCheckout: {
-          [key]: "terminals" as unknown as ExplorerTab,
-        },
-      }),
-    ).toBe("changes");
-  });
-
-  it("coerces stored changes to files for non-git checkouts", () => {
-    const key = buildExplorerCheckoutKey(serverId, cwd)!;
-    expect(
-      resolveExplorerTabForCheckout({
-        serverId,
-        cwd,
-        isGit: false,
-        explorerTabByCheckout: {
-          [key]: "changes",
-        },
-      }),
-    ).toBe("files");
+      resolveDefaultAgentListOpen({ isWeb: testCase.isWeb, isVscode: testCase.isVscode }),
+    ).toBe(testCase.expected);
   });
 });
 
 describe("panel-store migration", () => {
   it("defaults hidden-file visibility to showing hidden files", () => {
-    const state = migratePanelState({}, 10, { isWeb: false });
+    const state = migratePanelState({}, 10);
 
     expect(state.explorerShowHiddenFiles).toBe(true);
+  });
+
+  it("initializes diffCollapsedFoldersByWorkspace for pre-v12 state", () => {
+    const state = migratePanelState({}, 11);
+
+    expect(state.diffCollapsedFoldersByWorkspace).toEqual({});
+  });
+
+  it("preserves an existing diffCollapsedFoldersByWorkspace map", () => {
+    const state = migratePanelState({ diffCollapsedFoldersByWorkspace: { ws: ["src/app"] } }, 12);
+
+    expect(state.diffCollapsedFoldersByWorkspace).toEqual({ ws: ["src/app"] });
+  });
+
+  it("initializes and preserves collapsed diff file paths by workspace", () => {
+    expect(migratePanelState({}, 14).collapsedFilePathsByWorkspace).toEqual({});
+    expect(
+      migratePanelState({ collapsedFilePathsByWorkspace: { ws: ["src/app.ts"] } }, 14)
+        .collapsedFilePathsByWorkspace,
+    ).toEqual({ ws: ["src/app.ts"] });
+  });
+
+  it("drops the retired per-file diff expansion state", () => {
+    const state = migratePanelState({ diffExpandedPathsByWorkspace: { ws: ["src/app.ts"] } }, 13);
+
+    expect(state.diffExpandedPathsByWorkspace).toBeUndefined();
+  });
+
+  it("replaces the dead explorer split ratio with the shared tree rail width", () => {
+    const state = migratePanelState({ explorerFilesSplitRatio: 0.5 }, 12);
+
+    expect(state.explorerFilesSplitRatio).toBeUndefined();
+    expect(state.treeRailWidth).toBe(DEFAULT_TREE_RAIL_WIDTH);
+  });
+
+  it("narrows an existing install's tree rail to the new default width", () => {
+    expect(DEFAULT_TREE_RAIL_WIDTH).toBeLessThan(320);
+    expect(migratePanelState({ treeRailWidth: 320 }, 15).treeRailWidth).toBe(
+      DEFAULT_TREE_RAIL_WIDTH,
+    );
+  });
+
+  it("defaults the file panel tree to open and keeps it closed once closed", () => {
+    expect(migratePanelState({}, 15).fileTreeVisible).toBe(true);
+    expect(migratePanelState({ fileTreeVisible: false }, 16).fileTreeVisible).toBe(false);
+  });
+
+  it("drops persisted compact panel state so cold starts return to content", () => {
+    const state = migratePanelState(
+      { mobileView: "agent-list", mobilePanel: { target: "file-explorer", revision: 42 } },
+      11,
+    );
+
+    expect(state.mobileView).toBeUndefined();
+    expect(state.mobilePanel).toBeUndefined();
   });
 });
 
 describe("panel-store visibility selectors", () => {
-  it("uses mobileView for compact layout visibility", () => {
-    const state = makePanelState({
-      mobileView: "file-explorer",
-      desktop: { agentListOpen: true, fileExplorerOpen: false, focusModeEnabled: false },
-    });
+  it("increments the mobile panel revision only when the target changes", () => {
+    const initial = { target: "agent" as const, revision: 4 };
 
-    expect(selectPanelVisibility(state, { isCompact: true })).toEqual({
-      isAgentListOpen: false,
-      isFileExplorerOpen: true,
+    expect(setMobilePanelTarget(initial, "agent")).toBe(initial);
+    expect(setMobilePanelTarget(initial, "agent-list")).toEqual({
+      target: "agent-list",
+      revision: 5,
     });
-    expect(selectIsAgentListOpen(state, { isCompact: true })).toBe(false);
-    expect(selectIsFileExplorerOpen(state, { isCompact: true })).toBe(true);
   });
 
-  it("uses desktop flags for expanded layout visibility", () => {
+  it("uses the mobile panel target for compact layout visibility", () => {
     const state = makePanelState({
-      mobileView: "file-explorer",
-      desktop: { agentListOpen: true, fileExplorerOpen: false, focusModeEnabled: false },
+      mobilePanel: { target: "file-explorer", revision: 1 },
+      desktop: { agentListOpen: true, focusModeEnabled: false },
     });
 
-    expect(selectPanelVisibility(state, { isCompact: false })).toEqual({
-      isAgentListOpen: true,
-      isFileExplorerOpen: false,
+    expect(selectIsAgentListOpen(state, { isCompact: true })).toBe(false);
+    expect(selectIsCompactFileExplorerOpen(state)).toBe(true);
+  });
+
+  it("uses the desktop flag for the expanded agent list", () => {
+    const state = makePanelState({
+      mobilePanel: { target: "file-explorer", revision: 1 },
+      desktop: { agentListOpen: true, focusModeEnabled: false },
     });
+
     expect(selectIsAgentListOpen(state, { isCompact: false })).toBe(true);
-    expect(selectIsFileExplorerOpen(state, { isCompact: false })).toBe(false);
   });
 });
 
-describe("panel-store checkout-intent file explorer actions", () => {
-  it("opens the compact explorer and resolves the tab from the explicit checkout", () => {
-    const checkout = { serverId: "server-1", cwd: "/tmp/repo", isGit: true };
-    const key = buildExplorerCheckoutKey(checkout.serverId, checkout.cwd)!;
-    const state = makePanelState({
-      explorerTab: "changes",
-      explorerTabByCheckout: { [key]: "files" },
-    });
+it("discards obsolete checkout selection while preserving other panel preferences", () => {
+  const state = migratePanelState(
+    { explorerTab: "files", explorerTabByCheckout: { checkout: "changes" }, sidebarWidth: 400 },
+    16,
+  );
+  expect(state).not.toHaveProperty("explorerTab");
+  expect(state).not.toHaveProperty("explorerTabByCheckout");
+  expect(state.sidebarWidth).toBe(400);
+});
 
-    const patch = buildOpenFileExplorerPatch(state, { isCompact: true, checkout });
-
-    expect(patch.mobileView).toBe("file-explorer");
-    expect(patch.desktop).toBeUndefined();
-    expect(patch.explorerTab).toBe("files");
+describe("panel-store wide navigation overlay", () => {
+  it("subscribes with the current selection and observes future commands until unsubscribe", () => {
+    usePanelStore.getState().showMobileAgent();
+    const published = usePanelStore.getState().mobilePanel;
+    const received: (typeof published)[] = [];
+    const unsubscribe = subscribeMobilePanelSelection((selection) => received.push(selection));
+    try {
+      expect(received).toEqual([published]);
+      usePanelStore.getState().showMobileAgentList();
+      expect(received).toEqual([published, usePanelStore.getState().mobilePanel]);
+      unsubscribe();
+      const before = [...received];
+      usePanelStore.getState().showMobileAgent();
+      expect(received).toEqual(before);
+    } finally {
+      unsubscribe();
+    }
   });
 
-  it("opens the expanded explorer and resolves the tab from the explicit checkout", () => {
-    const checkout = { serverId: "server-1", cwd: "/tmp/repo", isGit: true };
-    const key = buildExplorerCheckoutKey(checkout.serverId, checkout.cwd)!;
-    const state = makePanelState({
-      explorerTab: "changes",
-      explorerTabByCheckout: { [key]: "files" },
-    });
-
-    const patch = buildOpenFileExplorerPatch(state, { isCompact: false, checkout });
-
-    expect(patch.mobileView).toBeUndefined();
-    expect(patch.desktop?.fileExplorerOpen).toBe(true);
-    expect(patch.explorerTab).toBe("files");
+  beforeEach(() => {
+    const panels = usePanelStore.getState();
+    panels.showMobileAgent();
+    panels.closeDesktopAgentList();
   });
 
-  it("toggles the explorer closed without changing the active tab", () => {
-    const state = makePanelState({
-      desktop: { agentListOpen: false, fileExplorerOpen: true, focusModeEnabled: false },
-      explorerTab: "files",
-    });
+  it.each([
+    ["openDesktopAgentList", () => usePanelStore.getState().openDesktopAgentList()],
+    ["toggleDesktopAgentList", () => usePanelStore.getState().toggleDesktopAgentList()],
+    [
+      "openAgentListForLayout",
+      () => usePanelStore.getState().openAgentListForLayout({ isCompact: false }),
+    ],
+    [
+      "toggleAgentListForLayout",
+      () => usePanelStore.getState().toggleAgentListForLayout({ isCompact: false }),
+    ],
+  ])("drops the overlay target immediately when %s docks the sidebar", (_name, dock) => {
+    usePanelStore.getState().showMobileAgentList();
 
-    const patch = buildToggleFileExplorerPatch(state, {
-      isCompact: false,
-      checkout: { serverId: "server-1", cwd: "/tmp/repo", isGit: true },
-    });
+    dock();
 
-    expect(patch).toEqual({
-      desktop: { agentListOpen: false, fileExplorerOpen: false, focusModeEnabled: false },
-    });
+    expect(usePanelStore.getState().desktop.agentListOpen).toBe(true);
+    expect(usePanelStore.getState().mobilePanel.target).toBe("agent");
+    expect(usePanelStore.getState().mobilePanel.immediate).toBe(true);
   });
 
-  it("coerces changes to files for a non-git checkout", () => {
-    const checkout = { serverId: "server-1", cwd: "/tmp/repo", isGit: false };
-    const key = buildExplorerCheckoutKey(checkout.serverId, checkout.cwd)!;
-    const state = makePanelState({
-      explorerTab: "changes",
-      explorerTabByCheckout: { [key]: "changes" },
-    });
-
-    const patch = buildOpenFileExplorerPatch(state, { isCompact: false, checkout });
-
-    expect(patch.explorerTab).toBe("files");
+  it("publishes panel commands across overlay open and close transitions", () => {
+    const panels = usePanelStore.getState();
+    panels.showMobileAgentList();
+    const targets: string[] = [];
+    const unsubscribe = subscribeMobilePanelSelection((selection) =>
+      targets.push(selection.target),
+    );
+    panels.showMobileAgent();
+    panels.showMobileAgentList();
+    unsubscribe();
+    expect(targets).toEqual(["agent-list", "agent", "agent-list"]);
   });
 
-  it("opens with the default files tab for an explicit non-git checkout with no stored tab", () => {
-    const state = makePanelState({ explorerTab: "changes", explorerTabByCheckout: {} });
+  it("reconciles leading overlay immediately and invalidates in-flight opening swipes", () => {
+    const panels = usePanelStore.getState();
+    panels.showMobileAgentList();
+    const commands: { target: string; immediate: boolean }[] = [];
+    const unsubscribe = subscribeMobilePanelSelection((selection) => {
+      commands.push({ target: selection.target, immediate: Boolean(selection.immediate) });
+    });
+    panels.reconcileOverlayTarget({
+      allowLeading: false,
+      allowTrailing: false,
+      invalidateLeadingGesture: true,
+    });
+    expect(usePanelStore.getState().mobilePanel.target).toBe("agent");
+    expect(commands.at(-1)).toEqual({ target: "agent", immediate: true });
 
-    const patch = buildOpenFileExplorerPatch(state, {
-      isCompact: false,
-      checkout: { serverId: "server-1", cwd: "/tmp/non-git", isGit: false },
+    // Even when an opening swipe has not committed agent-list yet, losing leading overlay
+    // eligibility bumps revision so the worklet cancels the in-flight gesture.
+    const startedRevision = usePanelStore.getState().mobilePanel.revision;
+    panels.reconcileOverlayTarget({
+      allowLeading: false,
+      allowTrailing: false,
+      invalidateLeadingGesture: true,
+    });
+    unsubscribe();
+    expect(usePanelStore.getState().mobilePanel.target).toBe("agent");
+    expect(usePanelStore.getState().mobilePanel.revision).toBeGreaterThan(startedRevision);
+  });
+
+  it("reconciles compact explorer overlay atomically without disturbing retained leading overlay", () => {
+    const panels = usePanelStore.getState();
+    panels.showMobileFileExplorer();
+    const openedRevision = usePanelStore.getState().mobilePanel.revision;
+
+    panels.reconcileOverlayTarget({
+      allowLeading: true,
+      allowTrailing: false,
+      invalidateLeadingGesture: false,
     });
 
-    expect(patch.desktop?.fileExplorerOpen).toBe(true);
-    expect(patch.explorerTab).toBe("files");
+    expect(usePanelStore.getState().mobilePanel.target).toBe("agent");
+    expect(usePanelStore.getState().mobilePanel.revision).toBeGreaterThan(openedRevision);
+    expect(usePanelStore.getState().mobilePanel.immediate).toBe(true);
+
+    // Disallowing trailing while leading remains allowed leaves an active leading overlay untouched.
+    panels.showMobileAgentList();
+    const leadingRevision = usePanelStore.getState().mobilePanel.revision;
+    panels.reconcileOverlayTarget({
+      allowLeading: true,
+      allowTrailing: false,
+      invalidateLeadingGesture: false,
+    });
+    expect(usePanelStore.getState().mobilePanel.target).toBe("agent-list");
+    expect(usePanelStore.getState().mobilePanel.revision).toBe(leadingRevision);
+  });
+
+  it("publishes an immediate revision when snapping the mobile sidebar open", () => {
+    const panels = usePanelStore.getState();
+    panels.showMobileAgentList();
+    const opening = usePanelStore.getState().mobilePanel;
+
+    panels.snapMobileAgentList();
+    expect(usePanelStore.getState().mobilePanel).toEqual({
+      target: "agent-list",
+      revision: opening.revision + 1,
+      immediate: true,
+    });
+
+    // A normal selection afterward returns to animated transitions without retaining immediate.
+    panels.showMobileAgent();
+    expect(usePanelStore.getState().mobilePanel).toEqual({
+      target: "agent",
+      revision: opening.revision + 2,
+    });
+  });
+});
+it("keeps the sidebar presented through a workspace close and ignores stale settlements", () => {
+  const panels = usePanelStore.getState();
+  panels.showMobileAgentList();
+  panels.closeWorkspaceSidebar();
+  const closing = usePanelStore.getState();
+  expect(closing.mobilePanel.target).toBe("agent");
+  expect(selectIsAgentListOpen(closing, { isCompact: true })).toBe(true);
+  panels.showMobileAgentList();
+  panels.closeWorkspaceSidebar();
+  panels.finishWorkspaceClose(closing.mobilePanel.revision);
+  expect(selectIsAgentListOpen(usePanelStore.getState(), { isCompact: true })).toBe(true);
+  panels.finishWorkspaceClose(usePanelStore.getState().mobilePanel.revision);
+  expect(selectIsAgentListOpen(usePanelStore.getState(), { isCompact: true })).toBe(false);
+});
+
+describe("panel-store expandedPathsByWorkspace", () => {
+  const hostAWorkspace = workspaceRef("host-a", "ws-shared");
+  const hostBWorkspace = workspaceRef("host-b", "ws-shared");
+
+  beforeEach(() => {
+    usePanelStore.setState({ expandedPathsByWorkspace: {} });
+  });
+
+  it("isolates expanded paths across hosts that share the same workspaceId", () => {
+    const store = usePanelStore.getState();
+
+    store.setExpandedPathsForWorkspace(hostAWorkspace, [".", "src", "src/a"]);
+    store.setExpandedPathsForWorkspace(hostBWorkspace, [".", "packages", "packages/b"]);
+
+    expect(selectExpandedPathsForWorkspace(usePanelStore.getState(), hostAWorkspace)).toEqual([
+      ".",
+      "src",
+      "src/a",
+    ]);
+    expect(selectExpandedPathsForWorkspace(usePanelStore.getState(), hostBWorkspace)).toEqual([
+      ".",
+      "packages",
+      "packages/b",
+    ]);
+
+    usePanelStore
+      .getState()
+      .setExpandedPathsForWorkspace(hostAWorkspace, (current) => [...current, "src/nested"]);
+
+    expect(selectExpandedPathsForWorkspace(usePanelStore.getState(), hostAWorkspace)).toEqual([
+      ".",
+      "src",
+      "src/a",
+      "src/nested",
+    ]);
+    expect(selectExpandedPathsForWorkspace(usePanelStore.getState(), hostBWorkspace)).toEqual([
+      ".",
+      "packages",
+      "packages/b",
+    ]);
+  });
+
+  it("reads persisted legacy workspace:${workspaceId} keys through COMPAT fallback and migrates on write", () => {
+    const migrated = migratePanelState(
+      { expandedPathsByWorkspace: { "workspace:ws-shared": [".", "src"] } },
+      17,
+    );
+    expect(migrated.expandedPathsByWorkspace).toEqual({
+      "workspace:ws-shared": [".", "src"],
+    });
+
+    usePanelStore.setState({
+      expandedPathsByWorkspace: migrated.expandedPathsByWorkspace ?? {},
+    });
+
+    expect(selectExpandedPathsForWorkspace(usePanelStore.getState(), hostAWorkspace)).toEqual([
+      ".",
+      "src",
+    ]);
+
+    usePanelStore
+      .getState()
+      .setExpandedPathsForWorkspace(hostAWorkspace, (current) => [...current, "src/components"]);
+
+    expect(usePanelStore.getState().expandedPathsByWorkspace).toEqual({
+      "host-a:ws-shared": [".", "src", "src/components"],
+    });
+    expect(selectExpandedPathsForWorkspace(usePanelStore.getState(), hostAWorkspace)).toEqual([
+      ".",
+      "src",
+      "src/components",
+    ]);
+    expect(
+      selectExpandedPathsForWorkspace(usePanelStore.getState(), hostBWorkspace),
+    ).toBeUndefined();
+  });
+
+  it("prefers the scoped WorkspaceRef key over a legacy key even when empty", () => {
+    usePanelStore.setState({
+      expandedPathsByWorkspace: {
+        "workspace:ws-shared": [".", "legacy-dir"],
+        "host-a:ws-shared": [],
+      },
+    });
+
+    expect(selectExpandedPathsForWorkspace(usePanelStore.getState(), hostAWorkspace)).toEqual([]);
+    expect(selectExpandedPathsForWorkspace(usePanelStore.getState(), hostBWorkspace)).toEqual([
+      ".",
+      "legacy-dir",
+    ]);
   });
 });

@@ -1,50 +1,67 @@
 import type { ReactNode } from "react";
 import { createContext, useContext } from "react";
 import { Outlet, createRootRoute, HeadContent, Scripts } from "@tanstack/react-router";
+import type { ReleaseChannels, ReleaseInfo } from "~/latest-release";
+import type { NightlyRelease } from "~/nightly-release";
+import type { VisitorPlatform } from "~/platform";
+import { getVisitorPlatform } from "~/platform";
 import { getLatestRelease } from "~/release";
 import { getStarCount } from "~/stars";
-
-interface ReleaseContext {
-  version: string;
-  linuxAppImageAsset: string;
-  windowsX64Asset: string | null;
-  windowsArm64Asset: string | null;
-}
+import { useLocale } from "~/i18n";
+import { THEME_INIT_SCRIPT, useThemeSync } from "~/theme";
 
 interface StarsContext {
   stars: string;
 }
 
-const ReleaseCtx = createContext<ReleaseContext>({
-  version: "",
-  linuxAppImageAsset: "",
-  windowsX64Asset: null,
-  windowsArm64Asset: null,
+const ReleaseCtx = createContext<ReleaseChannels>({
+  stable: {
+    version: "",
+    linuxAppImageAsset: "",
+    windowsX64Asset: null,
+    windowsArm64Asset: null,
+  },
+  nightly: null,
 });
 const StarsCtx = createContext<StarsContext>({ stars: "" });
+const PlatformCtx = createContext<VisitorPlatform>("mac");
 
 const PLAUSIBLE_INIT_SCRIPT = {
   __html: `window.plausible=window.plausible||function(){(plausible.q=plausible.q||[]).push(arguments)},plausible.init=plausible.init||function(i){plausible.o=i||{}};plausible.init()`,
 };
 
-export function useRelease(): ReleaseContext {
-  return useContext(ReleaseCtx);
+/** The latest stable release. Everything on the site points here by default. */
+export function useRelease(): ReleaseInfo {
+  return useContext(ReleaseCtx).stable;
+}
+
+/** The newest Nightly on each platform, or null before the first one publishes. */
+export function useNightlyRelease(): NightlyRelease | null {
+  return useContext(ReleaseCtx).nightly;
 }
 
 export function useStars(): StarsContext {
   return useContext(StarsCtx);
 }
 
+/** The platform the visitor is browsing from, resolved from the request user agent during SSR. */
+export function useVisitorPlatform(): VisitorPlatform {
+  return useContext(PlatformCtx);
+}
+
 export const Route = createRootRoute({
   loader: async () => {
-    const [release, stars] = await Promise.all([getLatestRelease(), getStarCount()]);
-    return { ...release, ...stars };
+    const [release, stars, platform] = await Promise.all([
+      getLatestRelease(),
+      getStarCount(),
+      getVisitorPlatform(),
+    ]);
+    return { release, platform, ...stars };
   },
   head: () => ({
     meta: [
       { charSet: "utf-8" },
       { name: "viewport", content: "width=device-width, initial-scale=1" },
-      { name: "theme-color", content: "#101615" },
       { property: "og:site_name", content: "Paseo" },
       { property: "og:type", content: "website" },
       { property: "og:image", content: "https://paseo.sh/og-image.png" },
@@ -63,21 +80,26 @@ export const Route = createRootRoute({
 function RootComponent() {
   const data = Route.useLoaderData();
   return (
-    <ReleaseCtx value={data}>
+    <ReleaseCtx value={data.release}>
       <StarsCtx value={data}>
-        <RootDocument>
-          <Outlet />
-        </RootDocument>
+        <PlatformCtx value={data.platform}>
+          <RootDocument>
+            <Outlet />
+          </RootDocument>
+        </PlatformCtx>
       </StarsCtx>
     </ReleaseCtx>
   );
 }
 
 function RootDocument({ children }: Readonly<{ children: ReactNode }>) {
+  const locale = useLocale();
+  useThemeSync();
   return (
-    <html lang="en">
+    <html lang={locale} suppressHydrationWarning>
       <head>
         <HeadContent />
+        <script dangerouslySetInnerHTML={THEME_INIT_SCRIPT} />
         <script async src="https://plausible.io/js/pa-cKNUoWbeH_Iksb2fh82s3.js" />
         <script dangerouslySetInnerHTML={PLAUSIBLE_INIT_SCRIPT} />
       </head>

@@ -1,7 +1,23 @@
 import { Platform } from "react-native";
 import { getElectronHost } from "@/desktop/electron/host";
+import type { BrowserKeyboardPolicy } from "@/keyboard";
+import { getVscodeHost, isVscodeRuntime } from "@/desktop/vscode/host";
+import type { IdentityColorName } from "@/styles/identity-colors";
+import type { HostTransportSpec } from "@getpaseo/protocol/host-target";
+import type { PaseoInternalLinkTarget } from "@getpaseo/protocol/internal-link";
+import type { SessionInboundMessage, SessionOutboundMessage } from "@getpaseo/protocol/messages";
+
+type BrowserAutomationExecuteRequest = Extract<
+  SessionOutboundMessage,
+  { type: "browser.automation.execute.request" }
+>;
+type BrowserAutomationExecuteResponse = Extract<
+  SessionInboundMessage,
+  { type: "browser.automation.execute.response" }
+>;
 
 export type DesktopNotificationPermission = "granted" | "denied" | "default";
+export type DesktopWindowChromeMode = "native-mac" | "custom-windows" | "custom-linux";
 
 export interface DesktopDialogAskOptions {
   title?: string;
@@ -14,6 +30,7 @@ export interface DesktopDialogOpenOptions {
   title?: string;
   defaultPath?: string;
   directory?: boolean;
+  createDirectory?: boolean;
   multiple?: boolean;
   filters?: Array<{
     name: string;
@@ -49,24 +66,38 @@ export interface DesktopNotificationBridge {
 
 export interface DesktopOpenerBridge {
   openUrl?: (url: string) => Promise<void>;
+  listAllowedProtocols?: () => Promise<string[]>;
+  resetAllowedProtocols?: () => Promise<void>;
 }
 
 export interface DesktopEditorTargetDescriptor {
   id: string;
   label: string;
   kind: "editor" | "file-manager";
+  icon: { kind: "image"; dataUrl: string } | { kind: "symbol"; name: "folder" | "terminal" };
 }
 
 export interface DesktopEditorOpenTargetInput {
   editorId: string;
-  path: string;
-  cwd?: string;
-  mode?: "open" | "reveal";
+  workspacePath: string;
+  filePath?: string;
+  line?: number;
+  column?: number;
+  lineEnd?: number;
+}
+
+export interface VscodeRuntimeConfig {
+  endpoint: string | null;
+  hasPassword: boolean;
+  bridgeProtocol: number;
+  workspaceFolders: string[];
 }
 
 export interface DesktopEditorBridge {
-  listTargets?: () => Promise<DesktopEditorTargetDescriptor[]>;
+  listTargets?: (input?: { workspacePath?: string }) => Promise<DesktopEditorTargetDescriptor[]>;
   openTarget?: (input: DesktopEditorOpenTargetInput) => Promise<void>;
+  /** Opens a file with the application the operating system associates with it. */
+  openDefaultApp?: (input: { path: string }) => Promise<void>;
 }
 
 export interface DesktopWebUtilsBridge {
@@ -75,19 +106,23 @@ export interface DesktopWebUtilsBridge {
 
 export interface DesktopMenuBridge {
   showContextMenu?: (input?: { kind?: "terminal"; hasSelection?: boolean }) => Promise<void>;
+  setCapturingShortcut?: (capturing: boolean) => Promise<void>;
 }
 
-export interface DesktopWindowControlsOverlayUpdate {
-  height?: number;
+export interface DesktopWindowChromeUpdate {
   backgroundColor?: string;
-  foregroundColor?: string;
+  trafficLightOffsetY?: number;
 }
 
 export interface DesktopWindowBridge {
   label?: string;
+  minimize?: () => Promise<void>;
+  close?: () => Promise<void>;
   toggleMaximize?: () => Promise<void>;
+  isMaximized?: () => Promise<boolean>;
+  setFullscreen?: (fullscreen: boolean) => Promise<void>;
   isFullscreen?: () => Promise<boolean>;
-  updateWindowControls?: (update: DesktopWindowControlsOverlayUpdate) => Promise<void>;
+  updateChrome?: (update: DesktopWindowChromeUpdate) => Promise<void>;
   onResized?: <TEvent = unknown>(
     handler: (event: TEvent) => void,
   ) => Promise<() => void> | (() => void);
@@ -106,20 +141,126 @@ export interface DesktopEventsBridge {
   on?: (event: string, handler: (payload: unknown) => void) => Promise<() => void> | (() => void);
 }
 
-export interface DesktopBrowserShortcutEvent {
-  browserId?: string;
-  action: "focus-url";
+export interface DesktopAgentNavigationBridge {
+  ready?: () => Promise<PaseoInternalLinkTarget | { serverId: string; agentId: string } | null>;
 }
+
+export type DesktopBrowserShortcutEvent =
+  | { browserId?: string; action: "focus-url" }
+  | { browserId: string; action: "new-tab" };
 
 export interface DesktopBrowserNewTabRequestEvent {
   sourceBrowserId: string;
   url: string;
 }
 
+export interface DesktopAttachedBrowserRegistration {
+  partition: string;
+  browserId: string;
+  serverId: string;
+  workspaceId: string;
+  webContentsId: number;
+}
+
+export interface DesktopAutomationExecutionContext {
+  serverId: string;
+  uploadRoot: string | null;
+}
+
+export type BrowserProfileColor = IdentityColorName;
+
+export interface BrowserProfileEntry {
+  slug: string;
+  name: string;
+  color: BrowserProfileColor | null;
+}
+
+export interface BrowserProfileCatalogEntry {
+  slug: string;
+  name: string;
+  color: BrowserProfileColor;
+}
+
+export type BrowserProfileMutationError = "duplicate" | "reserved" | "invalid" | "not_found" | "io";
+
+export type BrowserProfileMutationResult =
+  | { ok: true; profile: BrowserProfileCatalogEntry }
+  | { ok: false; code: BrowserProfileMutationError };
+
+export type BrowserProfileRemoveResult =
+  | { ok: true }
+  | { ok: false; code: "reserved" | "invalid" | "not_found" | "io" };
+
+export type DesktopBrowserProxyStatus = "idle" | "connecting" | "ready" | "reconnecting" | "error";
+
+export interface DesktopBrowserProxyStatusSnapshot {
+  serverId: string;
+  /** Profile slug -> partition, for every profile session bound to this host's proxy. */
+  profilePartitions: Record<string, string>;
+  status: DesktopBrowserProxyStatus;
+  error: string | null;
+  socksPort: number | null;
+}
+
+export interface DesktopBrowserProxyTicketRequestEvent {
+  requestId: string;
+  serverId: string;
+}
+
 export interface DesktopBrowserBridge {
-  setWorkspaceActiveBrowser?: (browserId: string | null) => Promise<void>;
+  readonly profilePartition?: string;
+  listProfiles?: () => Promise<BrowserProfileCatalogEntry[]>;
+  createProfile?: (input: {
+    name: string;
+    color?: BrowserProfileColor;
+  }) => Promise<BrowserProfileMutationResult>;
+  renameProfile?: (input: {
+    slug: string;
+    name: string;
+    color: BrowserProfileColor;
+  }) => Promise<BrowserProfileMutationResult>;
+  removeProfile?: (input: { slug: string }) => Promise<BrowserProfileRemoveResult>;
+  setShortcutPolicy?: (input: BrowserKeyboardPolicy) => Promise<void>;
+  registerAttachedBrowser?: (input: DesktopAttachedBrowserRegistration) => Promise<void>;
+  unregisterWorkspaceBrowser?: (browserId: string) => Promise<void>;
+  setWorkspaceActiveBrowser?: (input: {
+    serverId: string;
+    workspaceId: string;
+    browserId: string | null;
+  }) => Promise<void>;
+  focus?: (browserId: string) => Promise<boolean>;
   openDevTools?: (browserId: string) => Promise<unknown>;
-  clearPartition?: (browserId: string) => Promise<void>;
+  clearProfile?: (input?: {
+    slug?: string;
+    legacyBrowserIds?: string[];
+    hostServerIds?: string[];
+  }) => Promise<void>;
+  ensureHostProxy?: (input: {
+    serverId: string;
+    target: HostTransportSpec;
+    profileSlug?: string;
+    forceReconnect?: boolean;
+  }) => Promise<DesktopBrowserProxyStatusSnapshot>;
+  updateHostProxyTarget?: (input: { serverId: string; target: HostTransportSpec }) => Promise<void>;
+  getHostProxyStatus?: (serverId: string) => Promise<DesktopBrowserProxyStatusSnapshot | null>;
+  releaseHostProxy?: (serverId: string) => Promise<void>;
+  deliverProxyTicket?: (input: {
+    requestId: string;
+    ticket?: string;
+    error?: string;
+  }) => Promise<void>;
+  executeAutomationCommand?: (
+    request: BrowserAutomationExecuteRequest,
+    context: DesktopAutomationExecutionContext,
+  ) => Promise<BrowserAutomationExecuteResponse["payload"]>;
+  acknowledgeFocusGuard?: (input: { token: string; composing: boolean }) => void;
+  /** Capture a PNG screenshot of the guest viewport cropped to `rect`. */
+  captureElement?: (
+    browserId: string,
+    rect: { x: number; y: number; width: number; height: number },
+  ) => Promise<string | null>;
+  /** Copy element text and/or an image to the system clipboard from main. */
+  copyElement?: (payload: { text?: string; imageDataUrl?: string }) => Promise<boolean>;
 }
 
 export interface DesktopInvokeBridge {
@@ -128,8 +269,14 @@ export interface DesktopInvokeBridge {
 
 export interface DesktopHostBridge {
   platform?: string;
+  deviceName?: string;
+  osVersion?: string;
+  windowChromeMode?: string;
+  browserHostLabel?: string;
+  browserHostInstanceId?: string;
   invoke?: DesktopInvokeBridge["invoke"];
   getPendingOpenProject?: () => Promise<string | null>;
+  agentNavigation?: DesktopAgentNavigationBridge;
   events?: DesktopEventsBridge;
   window?: DesktopWindowModuleBridge;
   dialog?: DesktopDialogBridge;
@@ -144,6 +291,7 @@ export interface DesktopHostBridge {
 declare global {
   interface Window {
     paseoDesktop?: DesktopHostBridge;
+    paseoVscode?: VscodeRuntimeConfig;
   }
 }
 
@@ -151,11 +299,11 @@ export function getDesktopHost(): DesktopHostBridge | null {
   if (Platform.OS !== "web") {
     return null;
   }
-  return getElectronHost();
+  return getVscodeHost() ?? getElectronHost();
 }
 
 export function isElectronRuntime(): boolean {
-  return getDesktopHost() !== null;
+  return getElectronHost() !== null && !isVscodeRuntime();
 }
 
 export function isElectronRuntimeMac(): boolean {
@@ -171,4 +319,17 @@ export function isElectronRuntimeMac(): boolean {
   }
   const ua = navigator.userAgent;
   return ua.includes("Mac OS") || ua.includes("Macintosh");
+}
+
+export function getDesktopWindowChromeMode(): DesktopWindowChromeMode | null {
+  const host = getDesktopHost();
+  if (!host) return null;
+  const mode = host.windowChromeMode;
+  if (mode === "native-mac" || mode === "custom-windows" || mode === "custom-linux") {
+    return mode;
+  }
+  // COMPAT(windowChromeMode): added in v0.5.3; remove after 2026-11-25.
+  if (isElectronRuntimeMac()) return "native-mac";
+  if (host.platform?.toLowerCase() === "linux") return "custom-linux";
+  return "custom-windows";
 }

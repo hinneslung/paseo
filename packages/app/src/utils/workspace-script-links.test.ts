@@ -1,49 +1,55 @@
 import { describe, expect, it } from "vitest";
 import type { WorkspaceScriptPayload } from "@getpaseo/protocol/messages";
 import type { ActiveConnection } from "@/runtime/host-runtime";
-import { resolveWorkspaceScriptLink } from "./workspace-script-links";
+import { resolveWorkspaceScriptLink, stripUrlProtocol } from "./workspace-script-links";
 
 const runningService: WorkspaceScriptPayload = {
   scriptName: "web",
   type: "service",
-  hostname: "web--feature--paseo.localhost",
+  hostname: "web",
   port: 3000,
-  localProxyUrl: "http://web--feature--paseo.localhost:6767",
+  localProxyUrl: null,
   publicProxyUrl: null,
-  proxyUrl: "http://web--feature--paseo.localhost:6767",
+  proxyUrl: null,
+  tunnel: null,
   lifecycle: "running",
   health: "healthy",
   exitCode: null,
   terminalId: null,
 };
 
-function resolveLink(activeConnection: ActiveConnection | null) {
-  return resolveWorkspaceScriptLink({
-    script: runningService,
-    activeConnection,
-  });
+function resolveLink(
+  activeConnection: ActiveConnection | null,
+  script: WorkspaceScriptPayload = runningService,
+) {
+  return resolveWorkspaceScriptLink({ script, activeConnection });
 }
 
 describe("resolveWorkspaceScriptLink", () => {
-  it("uses the local proxy URL for loopback TCP connections", () => {
+  it("resolves running services to localhost:<port> for local, socket, and relay connections", () => {
     expect(
       resolveLink({ type: "directTcp", endpoint: "localhost:6767", display: "localhost:6767" }),
     ).toEqual({
-      openUrl: "http://web--feature--paseo.localhost:6767",
-      labelUrl: "http://web--feature--paseo.localhost:6767",
+      label: "localhost:3000",
+      url: "http://localhost:3000",
     });
-  });
 
-  it("uses the local proxy URL for socket and pipe connections", () => {
     expect(
       resolveLink({ type: "directSocket", endpoint: "/tmp/paseo.sock", display: "socket" }),
     ).toEqual({
-      openUrl: "http://web--feature--paseo.localhost:6767",
-      labelUrl: "http://web--feature--paseo.localhost:6767",
+      label: "localhost:3000",
+      url: "http://localhost:3000",
+    });
+
+    expect(
+      resolveLink({ type: "relay", endpoint: "relay.paseo.sh:443", display: "relay" }),
+    ).toEqual({
+      label: "localhost:3000",
+      url: "http://localhost:3000",
     });
   });
 
-  it("degrades to daemon-host plus service port for direct network connections", () => {
+  it("uses the daemon host and service port over a direct non-loopback TCP connection", () => {
     expect(
       resolveLink({
         type: "directTcp",
@@ -51,124 +57,43 @@ describe("resolveWorkspaceScriptLink", () => {
         display: "mac-mini.tail123.ts.net:6767",
       }),
     ).toEqual({
-      openUrl: "http://mac-mini.tail123.ts.net:3000",
-      labelUrl: "http://mac-mini.tail123.ts.net:3000",
+      label: "mac-mini.tail123.ts.net:3000",
+      url: "http://mac-mini.tail123.ts.net:3000",
     });
-  });
 
-  it("shows the local proxy URL but disables opening over relay", () => {
     expect(
-      resolveLink({ type: "relay", endpoint: "relay.paseo.sh:443", display: "relay" }),
-    ).toEqual({
-      openUrl: null,
-      labelUrl: "http://web--feature--paseo.localhost:6767",
-    });
-  });
-
-  it("opens the public URL over relay when one is provided", () => {
-    expect(
-      resolveWorkspaceScriptLink({
-        script: {
-          ...runningService,
-          publicProxyUrl: "https://web--feature--paseo.services.example.com",
-          proxyUrl: "https://web--feature--paseo.services.example.com",
-        },
-        activeConnection: { type: "relay", endpoint: "relay.paseo.sh:443", display: "relay" },
+      resolveLink({
+        type: "directTcp",
+        endpoint: "[fd7a:115c:a1e0::1]:6767",
+        display: "[fd7a:115c:a1e0::1]:6767",
       }),
     ).toEqual({
-      openUrl: "https://web--feature--paseo.services.example.com",
-      labelUrl: "https://web--feature--paseo.services.example.com",
+      label: "[fd7a:115c:a1e0::1]:3000",
+      url: "http://[fd7a:115c:a1e0::1]:3000",
     });
   });
 
-  it("uses local URL for direct loopback even when public URL exists", () => {
+  it("ignores legacy *.localhost proxy URLs and returns localhost:<port>", () => {
     expect(
-      resolveWorkspaceScriptLink({
-        script: {
-          ...runningService,
-          publicProxyUrl: "https://web--feature--paseo.services.example.com",
-          proxyUrl: "https://web--feature--paseo.services.example.com",
-        },
-        activeConnection: { type: "directTcp", endpoint: "127.0.0.1:6767", display: "localhost" },
+      resolveLink(null, {
+        ...runningService,
+        localProxyUrl: "http://web--feature--paseo.localhost:6767",
+        proxyUrl: "http://web--feature--paseo.localhost:6767",
       }),
     ).toEqual({
-      openUrl: "http://web--feature--paseo.localhost:6767",
-      labelUrl: "http://web--feature--paseo.localhost:6767",
+      label: "localhost:3000",
+      url: "http://localhost:3000",
     });
   });
 
-  it("uses local URL for direct socket and pipe even when public URL exists", () => {
-    expect(
-      resolveWorkspaceScriptLink({
-        script: {
-          ...runningService,
-          publicProxyUrl: "https://web--feature--paseo.services.example.com",
-          proxyUrl: "https://web--feature--paseo.services.example.com",
-        },
-        activeConnection: { type: "directPipe", endpoint: "paseo", display: "pipe" },
-      }),
-    ).toEqual({
-      openUrl: "http://web--feature--paseo.localhost:6767",
-      labelUrl: "http://web--feature--paseo.localhost:6767",
-    });
+  it("returns null for stopped services, plain scripts, or services without a port", () => {
+    expect(resolveLink(null, { ...runningService, lifecycle: "stopped" })).toBeNull();
+    expect(resolveLink(null, { ...runningService, type: "script" })).toBeNull();
+    expect(resolveLink(null, { ...runningService, port: null })).toBeNull();
   });
 
-  it("uses public URL for direct remote TCP when split URLs exist", () => {
-    expect(
-      resolveWorkspaceScriptLink({
-        script: {
-          ...runningService,
-          publicProxyUrl: "https://web--feature--paseo.services.example.com",
-          proxyUrl: "https://web--feature--paseo.services.example.com",
-        },
-        activeConnection: {
-          type: "directTcp",
-          endpoint: "mac-mini.tail123.ts.net:6767",
-          display: "remote",
-        },
-      }),
-    ).toEqual({
-      openUrl: "https://web--feature--paseo.services.example.com",
-      labelUrl: "https://web--feature--paseo.services.example.com",
-    });
-  });
-
-  it("keeps old daemon local-only proxyUrl payloads working", () => {
-    const {
-      localProxyUrl: _localProxyUrl,
-      publicProxyUrl: _publicProxyUrl,
-      ...oldPayload
-    } = runningService;
-
-    expect(
-      resolveWorkspaceScriptLink({
-        script: oldPayload,
-        activeConnection: { type: "directTcp", endpoint: "localhost:6767", display: "localhost" },
-      }),
-    ).toEqual({
-      openUrl: "http://web--feature--paseo.localhost:6767",
-      labelUrl: "http://web--feature--paseo.localhost:6767",
-    });
-  });
-
-  it("keeps old daemon public proxyUrl payloads working over relay", () => {
-    const {
-      localProxyUrl: _localProxyUrl,
-      publicProxyUrl: _publicProxyUrl,
-      ...oldPayload
-    } = {
-      ...runningService,
-      proxyUrl: "https://web--feature--paseo.services.example.com",
-    };
-
-    expect(
-      resolveWorkspaceScriptLink({
-        script: oldPayload,
-        activeConnection: { type: "relay", endpoint: "relay.paseo.sh:443", display: "relay" },
-      }),
-    ).toEqual({
-      openUrl: "https://web--feature--paseo.services.example.com",
-      labelUrl: "https://web--feature--paseo.services.example.com",
-    });
+  it("strips http and https protocols for display labels", () => {
+    expect(stripUrlProtocol("http://localhost:3000")).toBe("localhost:3000");
+    expect(stripUrlProtocol("https://demo.trycloudflare.com")).toBe("demo.trycloudflare.com");
   });
 });

@@ -1,0 +1,55 @@
+---
+title: Agent profiles
+description: Save reusable agent launch settings on a host and add routing notes that guide delegation across providers.
+nav: Agent profiles
+order: 13
+category: Features
+---
+
+# Agent profiles
+
+Save the settings you use together as a named agent profile. Choose **UI work**, **Planning**, or **Review** when starting an agent session instead of selecting a provider, model, thinking level, and mode each time.
+
+- **For you:** one selection applies the saved provider, model, mode, thinking level, feature options, and optional system prompt.
+- **For an orchestrating agent:** **When to use** notes explain when to pick those settings for delegated subagents.
+
+## Create an agent profile
+
+1. Open **Settings → Host → Agent profiles**.
+2. Select **New profile** and give it a name, such as **UI work**.
+3. Choose a [provider](/docs/providers), model, mode, thinking level, and any available feature options.
+4. Optionally add a **System prompt** to guide new agent sessions launched from this profile.
+5. Fill in **When to use** with the kind of work this profile should handle.
+6. Select **Save**.
+
+Agent profiles are stored on that host under `daemon.agentProfiles`. Available settings depend on the provider and model you choose.
+
+## Apply settings in one click
+
+When creating an agent session, open the model picker and select a saved entry under **Profiles**. Paseo copies all of the profile's values into the agent controls so you can still adjust any setting before sending your prompt.
+
+The **System prompt** applies to new agent sessions only. Paseo ignores it when you apply an agent profile to a session that is already running.
+
+Applying an agent profile writes its values and does not bind the session to that profile. Editing a saved agent profile affects future selections only and does not change running agent sessions.
+
+## Guide delegation with notes {#guide-delegation-with-notes}
+
+The **When to use** field stores the profile's routing notes. Paseo exposes saved agent profiles and their notes through the [`list_profiles`](/docs/reference/mcp#list_profiles) tool so an orchestrating agent can inspect them before launching a subagent.
+
+Give each agent profile a clear specialty:
+
+| Agent profile | Example notes                                                                                |
+| ------------- | -------------------------------------------------------------------------------------------- |
+| UI work       | Use for components, layout, styling, and visual polish.                                      |
+| Planning      | Use for architecture, investigating root causes, and comparing implementation approaches.    |
+| Review        | Use for independent review of diffs, correctness, missing tests, and unnecessary complexity. |
+
+Each profile can target a different provider and model, or different settings for the same model.
+
+After [enabling Paseo tools](/docs/orchestration#get-started), ask an agent to delegate with your profiles:
+
+> Check my Paseo agent profiles and their notes. Choose one for the settings-page UI change, then use a review profile for an independent review of the diff.
+
+The orchestrator calls [`list_profiles`](/docs/reference/mcp#list_profiles), picks matching settings for each task, and launches the subagents. Notes guide which settings to choose; put the subagent's actual assignment in its task prompt.
+
+The bundled [Paseo skill](/docs/skills#paseo-paseo-reference) instructs agents to check saved profiles and read their notes before delegating. If no profile fits, it directs the agent to inspect configured [providers](/docs/providers) and models and tell you which fallback it used.

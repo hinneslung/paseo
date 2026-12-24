@@ -1,9 +1,14 @@
-import { type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import { readPiTranscript, type PiTranscript } from "./transcript.js";
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import type { Logger } from "pino";
 
-import { spawnProcess } from "../../../../utils/spawn.js";
-import { terminateWithTreeKill } from "../../../../utils/tree-kill.js";
-import type { ProviderRuntimeSettings } from "../../provider-launch-config.js";
+import { createProviderEnv, type ProviderRuntimeSettings } from "../../provider-launch-config.js";
+import {
+  JSONL_RPC_NO_TIMEOUT,
+  JsonlRpcProcess,
+  type JsonlRpcLaunch,
+} from "../jsonl-rpc-process.js";
 import {
   buildPiLaunch,
   type PiRuntime,
@@ -12,11 +17,9 @@ import {
   type PiStartSessionInput,
 } from "./runtime.js";
 import type {
-  PiAgentMessage,
-  PiCommandsRpcType,
   PiModel,
+  PiPromptAck,
   PiRpcCommand,
-  PiRpcResponse,
   PiRpcSlashCommand,
   PiRuntimeEvent,
   PiSessionState,
@@ -26,54 +29,26 @@ import type {
 const DEFAULT_PI_COMMAND: [string, ...string[]] = [
   process.env.PI_COMMAND ?? process.env.PI_ACP_PI_COMMAND ?? "pi",
 ];
-const DEFAULT_TIMEOUT_MS = 30_000;
-const DEFAULT_COMMANDS_RPC_TYPE: PiCommandsRpcType = "get_commands";
-const STDERR_BUFFER_LIMIT = 8192;
-const GRACEFUL_SHUTDOWN_TIMEOUT_MS = 2_000;
-const FORCE_SHUTDOWN_TIMEOUT_MS = 1_000;
-
-function assertChildWithPipes(
-  child: ChildProcess,
-): asserts child is ChildProcessWithoutNullStreams {
-  if (!child.stdin || !child.stdout || !child.stderr) {
-    throw new Error("Pi process was spawned without stdio streams");
-  }
-}
-
-interface PendingRequest {
-  resolve: (value: unknown) => void;
-  reject: (error: Error) => void;
-  timer: NodeJS.Timeout;
-}
+const DEFAULT_COMMANDS_RPC_NAME = "get_commands";
 
 export interface PiCliRuntimeOptions {
   logger: Logger;
   runtimeSettings?: ProviderRuntimeSettings;
   command?: [string, ...string[]];
-  commandsRpcType?: PiCommandsRpcType;
+  commandsRpcName?: string;
+  requestTimeoutMs?: number;
   spawnProcess?: (launch: PiRuntimeLaunch) => ChildProcessWithoutNullStreams;
 }
 
 export class PiCliRuntime implements PiRuntime {
   private readonly command: [string, ...string[]];
-  private readonly commandsRpcType: PiCommandsRpcType;
-  private readonly spawnProcess: (launch: PiRuntimeLaunch) => ChildProcessWithoutNullStreams;
+  private readonly commandsRpcName: string;
+  private readonly spawnProcess?: (launch: PiRuntimeLaunch) => ChildProcessWithoutNullStreams;
 
   constructor(private readonly options: PiCliRuntimeOptions) {
     this.command = options.command ?? DEFAULT_PI_COMMAND;
-    this.commandsRpcType = options.commandsRpcType ?? DEFAULT_COMMANDS_RPC_TYPE;
-    this.spawnProcess =
-      options.spawnProcess ??
-      ((launch) => {
-        const [command, ...args] = launch.argv;
-        const child = spawnProcess(command, args, {
-          cwd: launch.cwd,
-          envOverlay: launch.env,
-          stdio: ["pipe", "pipe", "pipe"],
-        });
-        assertChildWithPipes(child);
-        return child;
-      });
+    this.commandsRpcName = options.commandsRpcName ?? DEFAULT_COMMANDS_RPC_NAME;
+    this.spawnProcess = options.spawnProcess;
   }
 
   async startSession(input: PiStartSessionInput): Promise<PiRuntimeSession> {
@@ -82,48 +57,66 @@ export class PiCliRuntime implements PiRuntime {
       runtimeSettings: this.options.runtimeSettings,
       session: input,
     });
-    return new PiCliRuntimeSession(
-      launch,
-      this.spawnProcess(launch),
-      this.options.logger,
-      this.commandsRpcType,
-    );
+    launch.env = createProviderEnv({
+      baseEnv: globalThis.process.env,
+      overlays: [launch.env],
+    });
+    const [command, ...args] = launch.argv;
+    const processLaunch: JsonlRpcLaunch = {
+      command,
+      args,
+      cwd: launch.cwd,
+      env: launch.env,
+      wrap: launch.wrap,
+    };
+    const spawn = this.spawnProcess;
+    const processOptions = {
+      launch: processLaunch,
+      logger: this.options.logger,
+      diagnosticName: "Pi RPC",
+      defaultRequestTimeoutMs: this.options.requestTimeoutMs,
+      ...(spawn ? { spawn: () => spawn(launch) } : {}),
+    };
+    const process = new JsonlRpcProcess(processOptions);
+    if (input.signal?.aborted) {
+      await process.close(input.signal.reason);
+      input.signal.throwIfAborted();
+    }
+    return new PiCliRuntimeSession({
+      process,
+      commandsRpcName: this.commandsRpcName,
+      launchEnvironment: launch.env,
+      newSession: input.session === undefined,
+    });
   }
 }
 
-class PiCliRuntimeSession implements PiRuntimeSession {
-  private readonly pending = new Map<string, PendingRequest>();
-  private readonly subscribers = new Set<(event: PiRuntimeEvent) => void>();
-  private stderrBuffer = "";
-  private nextRequestId = 1;
-  private disposed = false;
-  private stdoutBuffer = "";
+interface PiCliRuntimeSessionOptions {
+  process: JsonlRpcProcess;
+  commandsRpcName: string;
+  launchEnvironment: Record<string, string>;
+  newSession: boolean;
+}
 
-  constructor(
-    _launch: PiRuntimeLaunch,
-    private readonly child: ChildProcessWithoutNullStreams,
-    private readonly logger: Logger,
-    private readonly commandsRpcType: PiCommandsRpcType,
-  ) {
-    child.stdout.on("data", (chunk) => {
-      this.handleStdoutChunk(chunk.toString());
+class PiCliRuntimeSession implements PiRuntimeSession {
+  private readonly subscribers = new Set<(event: PiRuntimeEvent) => void>();
+
+  constructor(private readonly options: PiCliRuntimeSessionOptions) {
+    const { process } = options;
+    process.onMessage((message) => {
+      this.emit(message as PiRuntimeEvent);
     });
-    child.stderr.on("data", (chunk) => {
-      this.stderrBuffer += chunk.toString();
-      if (this.stderrBuffer.length > STDERR_BUFFER_LIMIT) {
-        this.stderrBuffer = this.stderrBuffer.slice(-STDERR_BUFFER_LIMIT);
-      }
+    process.onExit(({ error, stopTimedOut }) => {
+      this.emit({
+        type: "process_exit",
+        error: error.message,
+        ...(stopTimedOut ? { stopTimedOut } : {}),
+      });
     });
-    child.on("error", (error) => {
-      this.failAll(error instanceof Error ? error : new Error(String(error)));
-    });
-    child.on("exit", (code, signal) => {
-      const error = new Error(
-        `Pi RPC process exited with code ${code ?? "null"} and signal ${signal ?? "null"}\n${this.stderrBuffer}`.trim(),
-      );
-      this.emit({ type: "process_exit", error: error.message });
-      this.failAll(error);
-    });
+  }
+
+  get environment(): Record<string, string> {
+    return this.options.launchEnvironment;
   }
 
   onEvent(callback: (event: PiRuntimeEvent) => void): () => void {
@@ -136,12 +129,53 @@ class PiCliRuntimeSession implements PiRuntimeSession {
   async prompt(
     message: string,
     images?: Array<{ type: "image"; data: string; mimeType: string }>,
+  ): Promise<PiPromptAck> {
+    // Pi answers after extension preflight, which can wait for user input or compaction.
+    const { id: requestId, promise } = this.options.process.startRequest(
+      {
+        type: "prompt",
+        message,
+        ...(images?.length ? { images } : {}),
+        // Pi can be busy with a run it started itself (an extension message, a background
+        // result) before it reports agent_start. It rejects a bare prompt then; followUp queues
+        // the prompt into that run. Pi ignores the option when it is idle.
+        streamingBehavior: "followUp",
+      },
+      JSONL_RPC_NO_TIMEOUT,
+    );
+    const data = await promise;
+    if (typeof data === "object" && data !== null && !Array.isArray(data)) {
+      const { agentInvoked, disposition } = data as Record<string, unknown>;
+      if (typeof agentInvoked === "boolean") {
+        return { requestId, agentInvoked };
+      }
+      if (disposition === "handled") {
+        return { requestId, handledByExtension: true };
+      }
+      if (disposition === "started" || disposition === "queued") {
+        return { requestId, agentInvoked: true };
+      }
+    }
+    return { requestId };
+  }
+
+  async steer(
+    message: string,
+    images?: Array<{ type: "image"; data: string; mimeType: string }>,
   ): Promise<void> {
-    await this.request({ type: "prompt", message, ...(images?.length ? { images } : {}) });
+    await this.request({
+      type: "steer",
+      message,
+      ...(images?.length ? { images } : {}),
+    });
+  }
+
+  async clearQueue(canRetire?: () => boolean): Promise<void> {
+    await this.requestStopWork({ type: "clear_queue" }, canRetire);
   }
 
   async compact(customInstructions?: string): Promise<void> {
-    await this.request({
+    await this.waitForCompletion({
       type: "compact",
       ...(customInstructions ? { customInstructions } : {}),
     });
@@ -151,20 +185,34 @@ class PiCliRuntimeSession implements PiRuntimeSession {
     await this.request({ type: "set_auto_compaction", enabled });
   }
 
-  async abort(): Promise<void> {
-    await this.request({ type: "abort" });
+  async abort(canRetire?: () => boolean): Promise<void> {
+    await this.requestStopWork({ type: "abort" }, canRetire);
   }
 
   async getState(): Promise<PiSessionState> {
     return (await this.request({ type: "get_state" })) as PiSessionState;
   }
 
-  async getMessages(): Promise<PiAgentMessage[]> {
-    const data = (await this.request({ type: "get_messages" })) as { messages?: PiAgentMessage[] };
-    return data.messages ?? [];
+  async getHistory(): Promise<PiTranscript> {
+    const state = await this.getState();
+    if (!state.sessionFile) throw new Error("Pi history requires a persisted session file");
+    try {
+      return readPiTranscript(await readFile(state.sessionFile, "utf8"));
+    } catch (error) {
+      // Pi does not create the file until the first conversation message is saved.
+      if (
+        this.options.newSession &&
+        state.messageCount === 0 &&
+        error instanceof Error &&
+        "code" in error &&
+        error.code === "ENOENT"
+      )
+        return { messages: [], userEntries: [] };
+      throw error;
+    }
   }
 
-  async getAvailableModels(timeoutMs?: number): Promise<PiModel[]> {
+  async getAvailableModels(timeoutMs?: number | null): Promise<PiModel[]> {
     const data = (await this.request({ type: "get_available_models" }, timeoutMs)) as {
       models?: PiModel[];
     };
@@ -180,21 +228,53 @@ class PiCliRuntimeSession implements PiRuntimeSession {
   }
 
   async getSessionStats(): Promise<PiSessionStats> {
-    return (await this.request({ type: "get_session_stats" })) as PiSessionStats;
+    // COMPAT(piGetStateFallback): added in v0.1.105 — older Oh My Pi binaries
+    // lack the `get_session_stats` RPC command; fall back to extracting
+    // context window usage from `get_state`. Remove after 2027-01-10 once the
+    // supported Oh My Pi floor includes `get_session_stats`.
+    let stats: PiSessionStats | undefined;
+    try {
+      stats = (await this.request({ type: "get_session_stats" })) as PiSessionStats;
+    } catch {
+      // get_session_stats not supported by this binary — will try get_state below
+    }
+    if (stats?.tokens == null && stats?.cost == null && stats?.contextUsage == null) {
+      try {
+        const state = (await this.request({ type: "get_state" })) as Record<string, unknown>;
+        const ctx = state.contextUsage as
+          | { tokens?: number | null; contextWindow?: number | null }
+          | undefined;
+        if (ctx) {
+          return {
+            contextUsage: {
+              tokens: typeof ctx.tokens === "number" ? ctx.tokens : undefined,
+              contextWindow: typeof ctx.contextWindow === "number" ? ctx.contextWindow : undefined,
+            },
+          };
+        }
+      } catch {
+        // get_state also failed — nothing we can do
+      }
+    }
+    return stats ?? {};
   }
 
   async getCommands(): Promise<PiRpcSlashCommand[]> {
-    const data = (await this.request({ type: this.commandsRpcType })) as {
+    const data = (await this.request({ type: this.options.commandsRpcName })) as {
       commands?: PiRpcSlashCommand[];
     };
     return data.commands ?? [];
+  }
+
+  sendRawFrame(frame: object & { type: string }): void {
+    this.options.process.send(frame);
   }
 
   respondToExtensionUiRequest(
     id: string,
     response: { value?: string; confirmed?: boolean; cancelled?: boolean },
   ): void {
-    this.writeJsonLine({ type: "extension_ui_response", id, ...response });
+    this.options.process.send({ type: "extension_ui_response", id, ...response });
   }
 
   cancelExtensionUiRequest(id: string): void {
@@ -202,123 +282,27 @@ class PiCliRuntimeSession implements PiRuntimeSession {
   }
 
   async close(): Promise<void> {
-    if (this.disposed) return;
-    this.disposed = true;
-    try {
-      this.child.stdin.end();
-    } catch {
-      // ignore
-    }
-    const result = await terminateWithTreeKill(this.child, {
-      gracefulTimeoutMs: GRACEFUL_SHUTDOWN_TIMEOUT_MS,
-      forceTimeoutMs: FORCE_SHUTDOWN_TIMEOUT_MS,
-      onForceSignal: () => {
-        this.logger.warn(
-          { timeoutMs: GRACEFUL_SHUTDOWN_TIMEOUT_MS },
-          "Pi RPC process did not exit after SIGTERM; sending SIGKILL",
-        );
-      },
-    });
-    if (result === "kill-timeout") {
-      this.logger.warn(
-        { timeoutMs: FORCE_SHUTDOWN_TIMEOUT_MS },
-        "Pi RPC process did not report exit after SIGKILL",
-      );
-    }
+    await this.options.process.close(new Error("Pi RPC session is closed"));
   }
 
-  private request(command: PiRpcCommand, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<unknown> {
-    if (this.disposed) {
-      return Promise.reject(new Error("Pi RPC session is closed"));
-    }
-    const id = `req_${this.nextRequestId}`;
-    this.nextRequestId += 1;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(
-          new Error(`Pi RPC request timed out for ${command.type}\n${this.stderrBuffer}`.trim()),
-        );
-      }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
-      this.writeJsonLine({ ...command, id });
-    });
+  request(command: PiRpcCommand, timeoutMs?: number | null): Promise<unknown> {
+    return this.options.process.request(command, timeoutMs);
   }
 
-  private writeJsonLine(value: unknown): void {
-    if (this.disposed || this.child.stdin.destroyed || !this.child.stdin.writable) {
-      return;
-    }
-    this.child.stdin.write(`${JSON.stringify(value)}\n`);
+  private requestStopWork(command: PiRpcCommand, canRetire?: () => boolean): Promise<void> {
+    return this.options.process.requestStopWork(command, { canRetire });
   }
 
-  private handleStdoutChunk(chunk: string): void {
-    this.stdoutBuffer += chunk;
-    for (;;) {
-      const newlineIndex = this.stdoutBuffer.indexOf("\n");
-      if (newlineIndex === -1) {
-        break;
-      }
-      const line = this.stdoutBuffer.slice(0, newlineIndex).replace(/\r$/, "");
-      this.stdoutBuffer = this.stdoutBuffer.slice(newlineIndex + 1);
-      if (line.trim()) {
-        this.handleLine(line);
-      }
-    }
-  }
-
-  private handleLine(line: string): void {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(line);
-    } catch (error) {
-      this.logger.warn({ error, line }, "Ignoring non-JSON Pi RPC stdout line");
-      return;
-    }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return;
-    }
-    const message = parsed as Record<string, unknown>;
-    if (message.type === "response") {
-      this.handleResponse(message as unknown as PiRpcResponse);
-      return;
-    }
-    this.emit(message as PiRuntimeEvent);
-  }
-
-  private handleResponse(response: PiRpcResponse): void {
-    const id = response.id;
-    if (!id) {
-      return;
-    }
-    const pending = this.pending.get(id);
-    if (!pending) {
-      return;
-    }
-    clearTimeout(pending.timer);
-    this.pending.delete(id);
-    if (!response.success) {
-      pending.reject(new Error(response.error ?? `Pi RPC ${response.command} failed`));
-      return;
-    }
-    pending.resolve(response.data);
+  private async waitForCompletion(command: PiRpcCommand): Promise<void> {
+    // Pi only replies after its compaction work is durable. Its child process and
+    // session close paths already reject pending RPCs, so no elapsed-time failure
+    // is useful here.
+    await this.options.process.request(command, JSONL_RPC_NO_TIMEOUT);
   }
 
   private emit(event: PiRuntimeEvent): void {
     for (const subscriber of this.subscribers) {
       subscriber(event);
     }
-  }
-
-  private failAll(error: Error): void {
-    if (this.disposed) {
-      return;
-    }
-    this.disposed = true;
-    for (const pending of this.pending.values()) {
-      clearTimeout(pending.timer);
-      pending.reject(error);
-    }
-    this.pending.clear();
   }
 }

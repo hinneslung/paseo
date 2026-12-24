@@ -1,5 +1,29 @@
 // Exact SVG paths from packages/app/src/components/icons/
 
+import { OpenCodeIcon as OpenCodeBrandIcon, PiIcon as PiBrandIcon } from "../agent-icons";
+import { PaseoMark as CanonicalPaseoMark } from "../paseo-brand";
+
+/** The Paseo butterfly mark, drawn as a small sidebar avatar or tool-call mark. */
+export function PaseoMark({ size = 13, className }: { size?: number; className?: string }) {
+  return <CanonicalPaseoMark width={size} height={size} className={className} />;
+}
+
+/** GitHub mark for the toolbar and PR panel. */
+export function GithubGlyph({ size = 14, className }: { size?: number; className?: string }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="currentColor"
+      aria-hidden="true"
+      className={className}
+    >
+      <path d="M12 2C6.48 2 2 6.58 2 12.25c0 4.53 2.87 8.37 6.84 9.73.5.1.68-.22.68-.49 0-.24-.01-.87-.01-1.71-2.78.62-3.37-1.37-3.37-1.37-.46-1.19-1.11-1.5-1.11-1.5-.91-.64.07-.62.07-.62 1 .07 1.53 1.06 1.53 1.06.89 1.57 2.34 1.12 2.91.85.09-.66.35-1.12.63-1.38-2.22-.26-4.56-1.14-4.56-5.06 0-1.12.39-2.03 1.03-2.75-.1-.26-.45-1.3.1-2.7 0 0 .84-.28 2.75 1.05a9.32 9.32 0 0 1 5 0c1.91-1.33 2.75-1.05 2.75-1.05.55 1.4.2 2.44.1 2.7.64.72 1.03 1.63 1.03 2.75 0 3.93-2.34 4.79-4.57 5.05.36.32.68.94.68 1.9 0 1.37-.01 2.48-.01 2.82 0 .27.18.6.69.49A10.02 10.02 0 0 0 22 12.25C22 6.58 17.52 2 12 2Z" />
+    </svg>
+  );
+}
+
 export function ClaudeIcon({ size = 13, className }: { size?: number; className?: string }) {
   return (
     <svg
@@ -30,6 +54,36 @@ export function CodexIcon({ size = 13, className }: { size?: number; className?:
   );
 }
 
+/** Material file-icon theme's React mark — what the app shows next to a .tsx file. */
+export function ReactFileIcon({ size = 11, className }: { size?: number; className?: string }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={className}>
+      <circle cx={12} cy={12} r={2.2} fill="#61dafb" />
+      <g stroke="#61dafb" strokeWidth={1.2} fill="none">
+        <ellipse cx={12} cy={12} rx={9.6} ry={4} />
+        <ellipse cx={12} cy={12} rx={9.6} ry={4} transform="rotate(60 12 12)" />
+        <ellipse cx={12} cy={12} rx={9.6} ry={4} transform="rotate(120 12 12)" />
+      </g>
+    </svg>
+  );
+}
+
+/** The blue "open in editor" chip in the title bar. */
+export function EditorChipIcon({ size = 13, className }: { size?: number; className?: string }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={className}>
+      <rect x={1} y={1} width={22} height={22} rx={5} fill="#2f86ff" />
+      <path
+        d="M16.4 5.6 10 12l6.4 6.4V5.6ZM8.3 9.9 5.6 12l2.7 2.1"
+        stroke="#fff"
+        strokeWidth={1.7}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
 export function SourceControlIcon({ size = 14, className }: { size?: number; className?: string }) {
   return (
     <svg
@@ -47,6 +101,68 @@ export function SourceControlIcon({ size = 14, className }: { size?: number; cla
       <line x1={9} y1={9.5} x2={15} y2={9.5} />
       <line x1={12} y1={6.5} x2={12} y2={12.5} />
       <line x1={9} y1={16} x2={15} y2={16} />
+    </svg>
+  );
+}
+
+export function OpenCodeIcon({ size = 13, className }: { size?: number; className?: string }) {
+  return <OpenCodeBrandIcon width={size} height={size} className={className} />;
+}
+
+export function PiIcon({ size = 13, className }: { size?: number; className?: string }) {
+  return <PiBrandIcon width={size} height={size} className={className} />;
+}
+
+const TAILSCALE_DOTS = [3, 12, 21].flatMap((cy, row) =>
+  [3, 12, 21].map((cx, column) => ({
+    cx,
+    cy,
+    // The mark is a T: the middle row and the dot under its center are solid.
+    solid: row === 1 || (row === 2 && column === 1),
+  })),
+);
+
+/** The Tailscale mark: a three by three dot grid with a solid T. */
+export function TailscaleMark({ size = 12, className }: { size?: number; className?: string }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="currentColor"
+      aria-hidden="true"
+      className={className}
+    >
+      {TAILSCALE_DOTS.map((dot) => (
+        <circle
+          key={`${dot.cx}:${dot.cy}`}
+          cx={dot.cx}
+          cy={dot.cy}
+          r={3}
+          opacity={dot.solid ? 1 : 0.3}
+        />
+      ))}
+    </svg>
+  );
+}
+
+/** A mouse pointer. Its tip is the top left corner of the glyph. */
+export function PointerArrow({ size = 24, className }: { size?: number; className?: string }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 20 20"
+      aria-hidden="true"
+      className={`drop-shadow-[0_1px_2px_rgba(0,0,0,0.5)] ${className ?? ""}`}
+    >
+      <path
+        d="M1 1v14.6l3.9-3.7 2.7 6.1 2.7-1.2-2.7-6h5.5z"
+        fill="#0b0b0b"
+        stroke="#fff"
+        strokeWidth={1.2}
+        strokeLinejoin="round"
+      />
     </svg>
   );
 }

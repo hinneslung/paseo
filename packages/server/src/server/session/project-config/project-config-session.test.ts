@@ -1,11 +1,15 @@
 import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { execFileSync } from "node:child_process";
 import { afterEach, describe, expect, test } from "vitest";
 import pino from "pino";
 import { ProjectConfigSession, type ProjectConfigSessionHost } from "./project-config-session.js";
+import { statPaseoConfigPath } from "../../../utils/paseo-config-file.js";
+import { createTestProjectConfigStore } from "../../../test-utils/project-config-store.js";
 import type { PersistedProjectRecord } from "../../workspace-registry.js";
 import type { SessionOutboundMessage } from "../../messages.js";
+import { startGitCommandMetrics, stopGitCommandMetrics } from "../../../utils/run-git-command.js";
 
 const tempDirs: string[] = [];
 
@@ -39,12 +43,45 @@ function makeSubsystem(records: PersistedProjectRecord[]) {
   const subsystem = new ProjectConfigSession({
     host,
     projectRegistry: { list: async () => records },
+    projectConfigStore: createTestProjectConfigStore(),
     logger: pino({ level: "silent" }),
   });
   return { subsystem, emitted };
 }
 
 describe("ProjectConfigSession", () => {
+  test("read reports when the saved worktree setup differs from HEAD", async () => {
+    const repoRoot = makeRoot();
+    execFileSync("git", ["init", "-b", "main"], { cwd: repoRoot });
+    execFileSync("git", ["config", "user.email", "test@test.com"], { cwd: repoRoot });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: repoRoot });
+    writeFileSync(join(repoRoot, "paseo.json"), JSON.stringify({ worktree: { setup: "npm ci" } }));
+    execFileSync("git", ["add", "paseo.json"], { cwd: repoRoot });
+    execFileSync("git", ["commit", "-m", "add config"], { cwd: repoRoot });
+    writeFileSync(
+      join(repoRoot, "paseo.json"),
+      JSON.stringify({ worktree: { setup: "npm install" } }),
+    );
+    const { subsystem, emitted } = makeSubsystem([projectRecord(repoRoot)]);
+
+    await subsystem.handleReadProjectConfigRequest({
+      type: "read_project_config_request",
+      requestId: "read-uncommitted-setup",
+      repoRoot,
+    });
+
+    expect(emitted).toEqual([
+      {
+        type: "read_project_config_response",
+        payload: expect.objectContaining({
+          requestId: "read-uncommitted-setup",
+          ok: true,
+          hasUncommittedWorktreeSetupChanges: true,
+        }),
+      },
+    ]);
+  });
+
   test("read resolves a known root despite a trailing slash and returns the raw config + revision", async () => {
     const repoRoot = makeRoot();
     writeFileSync(join(repoRoot, "paseo.json"), JSON.stringify({ worktree: { setup: "npm ci" } }));
@@ -179,6 +216,36 @@ describe("ProjectConfigSession", () => {
     ]);
   });
 
+  test("write recomputes the worktree setup commit status", async () => {
+    const repoRoot = makeRoot();
+    execFileSync("git", ["init", "-b", "main"], { cwd: repoRoot });
+    execFileSync("git", ["config", "user.email", "test@test.com"], { cwd: repoRoot });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: repoRoot });
+    writeFileSync(join(repoRoot, "paseo.json"), JSON.stringify({ worktree: { setup: "npm ci" } }));
+    execFileSync("git", ["add", "paseo.json"], { cwd: repoRoot });
+    execFileSync("git", ["commit", "-m", "add config"], { cwd: repoRoot });
+    const { subsystem, emitted } = makeSubsystem([projectRecord(repoRoot)]);
+
+    await subsystem.handleWriteProjectConfigRequest({
+      type: "write_project_config_request",
+      requestId: "write-uncommitted-setup",
+      repoRoot,
+      config: { worktree: { setup: "npm install" } },
+      expectedRevision: await statPaseoConfigPath(repoRoot),
+    });
+
+    expect(emitted).toEqual([
+      {
+        type: "write_project_config_response",
+        payload: expect.objectContaining({
+          requestId: "write-uncommitted-setup",
+          ok: true,
+          hasUncommittedWorktreeSetupChanges: true,
+        }),
+      },
+    ]);
+  });
+
   test("write rejects a stale revision and an unknown root with their inline domain failures", async () => {
     const staleRoot = makeRoot();
     writeFileSync(join(staleRoot, "paseo.json"), JSON.stringify({ worktree: { setup: "old" } }));
@@ -226,5 +293,50 @@ describe("ProjectConfigSession", () => {
         },
       },
     ]);
+  });
+
+  test("read and write avoid redundant projectRegistry.list calls and repeated git spawns", async () => {
+    const repoRoot = makeRoot();
+    execFileSync("git", ["init", "-b", "main"], { cwd: repoRoot });
+    execFileSync("git", ["config", "user.email", "test@test.com"], { cwd: repoRoot });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: repoRoot });
+    writeFileSync(join(repoRoot, "paseo.json"), JSON.stringify({ worktree: { setup: "npm ci" } }));
+    execFileSync("git", ["add", "paseo.json"], { cwd: repoRoot });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: repoRoot });
+
+    let listCount = 0;
+    const emitted: SessionOutboundMessage[] = [];
+    const subsystem = new ProjectConfigSession({
+      host: { emit: (msg) => emitted.push(msg) },
+      projectRegistry: {
+        list: async () => {
+          listCount += 1;
+          return [projectRecord(repoRoot)];
+        },
+      },
+      projectConfigStore: createTestProjectConfigStore(),
+      logger: pino({ level: "silent" }),
+    });
+
+    startGitCommandMetrics();
+    await subsystem.handleReadProjectConfigRequest({
+      type: "read_project_config_request",
+      requestId: "r-first",
+      repoRoot,
+    });
+    const firstGitMetrics = stopGitCommandMetrics();
+    expect(listCount).toBe(1);
+    expect(firstGitMetrics.commands.length).toBeLessThanOrEqual(1);
+
+    startGitCommandMetrics();
+    await subsystem.handleReadProjectConfigRequest({
+      type: "read_project_config_request",
+      requestId: "r-second",
+      repoRoot,
+    });
+    const secondGitMetrics = stopGitCommandMetrics();
+    expect(listCount).toBe(2);
+    expect(secondGitMetrics.commands).toHaveLength(0);
+    expect(emitted).toHaveLength(2);
   });
 });

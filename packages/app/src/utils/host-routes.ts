@@ -1,4 +1,9 @@
 import { Buffer } from "buffer";
+import { buildAgentDeepLinkRoute } from "@getpaseo/protocol/agent-deep-link";
+import {
+  INTERNAL_SETTINGS_SECTION_SLUGS,
+  type InternalSettingsSectionSlug,
+} from "@getpaseo/protocol/internal-link";
 
 type NullableString = string | null | undefined;
 const BASE64_WORKSPACE_ID_PREFIX = "b64_";
@@ -23,6 +28,11 @@ function extractSearch(pathname: string): string {
     : pathname.slice(queryIndex + 1);
 }
 
+function extractHash(pathname: string): string {
+  const hashIndex = pathname.indexOf("#");
+  return hashIndex >= 0 ? pathname.slice(hashIndex) : "";
+}
+
 function trimNonEmpty(value: NullableString): string | null {
   if (typeof value !== "string") {
     return null;
@@ -35,12 +45,16 @@ function encodeSegment(value: string): string {
   return encodeURIComponent(value);
 }
 
-function decodeSegment(value: string): string {
+export function decodeHostRouteSegment(value: string): string {
   try {
     return decodeURIComponent(value);
   } catch {
     return value;
   }
+}
+
+function decodeSegment(value: string): string {
+  return decodeHostRouteSegment(value);
 }
 
 function toBase64UrlNoPad(input: string): string {
@@ -169,11 +183,16 @@ export function parseWorkspaceOpenIntent(
 export function parseHostWorkspaceOpenIntentFromPathname(
   pathname: string,
 ): WorkspaceOpenIntent | null {
+  return parseWorkspaceOpenIntent(getHostWorkspaceOpenParamFromPathname(pathname));
+}
+
+export function getHostWorkspaceOpenParamFromPathname(pathname: string): string | null {
   const search = extractSearch(pathname);
   if (!search) {
     return null;
   }
-  return parseWorkspaceOpenIntent(new URLSearchParams(search).get("open"));
+  const open = new URLSearchParams(search).get("open");
+  return parseWorkspaceOpenIntent(open) ? open : null;
 }
 
 export function encodeWorkspaceIdForPathSegment(workspaceId: string): string {
@@ -298,6 +317,43 @@ export function parseHostWorkspaceRouteFromPathname(
   return { serverId, workspaceId };
 }
 
+export function stripHostWorkspaceRouteEchoSearch(route: string): string {
+  const pathname = stripSearchAndHash(route);
+  const selection = parseHostWorkspaceRouteFromPathname(pathname);
+  const search = extractSearch(route);
+  if (!selection || !search) {
+    return route;
+  }
+
+  const params = new URLSearchParams(search);
+  let didStrip = false;
+
+  const serverId = params.get("serverId");
+  if (serverId && trimNonEmpty(decodeSegment(serverId)) === selection.serverId) {
+    params.delete("serverId");
+    didStrip = true;
+  }
+
+  const workspaceId = params.get("workspaceId");
+  if (workspaceId && decodeWorkspaceIdFromPathSegment(workspaceId) === selection.workspaceId) {
+    params.delete("workspaceId");
+    didStrip = true;
+  }
+
+  if (params.get("pop") === "true") {
+    params.delete("pop");
+    didStrip = true;
+  }
+
+  if (!didStrip) {
+    return route;
+  }
+
+  const nextSearch = params.toString();
+  const nextQuery = nextSearch ? `?${nextSearch}` : "";
+  return `${pathname}${nextQuery}${extractHash(route)}`;
+}
+
 export function buildHostWorkspaceRoute(serverId: string, workspaceId: string) {
   const normalizedServerId = trimNonEmpty(serverId);
   const normalizedWorkspaceId = trimNonEmpty(workspaceId);
@@ -342,7 +398,10 @@ export function buildHostAgentDetailRoute(serverId: string, agentId: string, wor
   if (!normalizedServerId || !normalizedAgentId) {
     return "/" as const;
   }
-  return `${buildHostRootRoute(normalizedServerId)}/agent/${encodeSegment(normalizedAgentId)}` as const;
+  return buildAgentDeepLinkRoute({
+    serverId: normalizedServerId,
+    agentId: normalizedAgentId,
+  });
 }
 
 export function buildHostRootRoute(serverId: string) {
@@ -353,80 +412,121 @@ export function buildHostRootRoute(serverId: string) {
   return `/h/${encodeSegment(normalized)}` as const;
 }
 
-export function buildHostSessionsRoute(serverId: string) {
-  const base = buildHostRootRoute(serverId);
-  if (base === "/") {
-    return "/" as const;
-  }
-  return `${base}/sessions` as const;
+export function buildSchedulesRoute() {
+  return "/schedules" as const;
 }
 
-export function buildHostOpenProjectRoute(serverId: string) {
-  const base = buildHostRootRoute(serverId);
-  if (base === "/") {
-    return "/" as const;
-  }
-  return `${base}/open-project` as const;
+interface NewWorkspaceRouteOptions {
+  serverId?: string;
+  sourceDirectory?: string;
+  displayName?: string;
+  projectId?: string;
+  draftId?: string;
+  /** Starts the workspace with no project. */
+  noProject?: boolean;
 }
 
-export function buildHostNewWorkspaceRoute(
-  serverId: string,
-  sourceDirectory?: string,
-  options?: { displayName?: string; projectId?: string },
-) {
-  const base = buildHostRootRoute(serverId);
-  if (base === "/") {
-    return "/" as const;
-  }
+function buildNewWorkspaceSearch(options: NewWorkspaceRouteOptions): string {
   const params = new URLSearchParams();
-  if (sourceDirectory) {
-    params.set("dir", sourceDirectory);
+  const serverId = trimNonEmpty(options.serverId);
+  if (serverId) {
+    params.set("serverId", serverId);
   }
-  if (options?.displayName) {
+  if (options.sourceDirectory) {
+    params.set("dir", options.sourceDirectory);
+  }
+  if (options.displayName) {
     params.set("name", options.displayName);
   }
-  if (options?.projectId) {
+  if (options.projectId) {
     params.set("projectId", options.projectId);
   }
-  const query = params.toString();
-  if (!query) {
-    return `${base}/new` as const;
+  if (options.draftId) {
+    params.set("draftId", options.draftId);
   }
-  return `${base}/new?${query}` as const;
+  if (options.noProject) {
+    params.set("noProject", "1");
+  }
+  return params.toString();
 }
 
-export const SETTINGS_SECTION_SLUGS = [
-  "general",
-  "daemon",
-  "appearance",
-  "shortcuts",
-  "integrations",
-  "permissions",
-  "diagnostics",
-  "about",
-] as const;
+export function buildNewWorkspaceRoute(options: NewWorkspaceRouteOptions = {}) {
+  const query = buildNewWorkspaceSearch(options);
+  if (!query) {
+    return "/new" as const;
+  }
+  return `/new?${query}` as const;
+}
 
-export type SettingsSectionSlug = (typeof SETTINGS_SECTION_SLUGS)[number];
+export type KnownHostRouteResolution =
+  | { kind: "render" }
+  | { kind: "redirect"; href: ReturnType<typeof buildNewWorkspaceRoute> | "/welcome" };
+
+export function resolveKnownHostRoute(input: {
+  routeServerId: string | null | undefined;
+  hosts: readonly { serverId: string }[];
+}): KnownHostRouteResolution {
+  const routeServerId = trimNonEmpty(input.routeServerId);
+  if (routeServerId && input.hosts.some((host) => host.serverId === routeServerId)) {
+    return { kind: "render" };
+  }
+
+  const fallbackServerId = input.hosts[0]?.serverId;
+  if (fallbackServerId) {
+    return { kind: "redirect", href: buildNewWorkspaceRoute({ serverId: fallbackServerId }) };
+  }
+
+  return { kind: "redirect", href: "/welcome" };
+}
+
+export const SETTINGS_SECTION_SLUGS = INTERNAL_SETTINGS_SECTION_SLUGS;
+
+export type SettingsSectionSlug = InternalSettingsSectionSlug;
+
+const LEGACY_SETTINGS_SECTION_SLUGS: Record<string, SettingsSectionSlug> = {
+  terminal: "chat",
+  browser: "chat",
+  editor: "chat",
+  files: "chat",
+  integrations: "general",
+  permissions: "notifications",
+  diagnostics: "about",
+};
 
 export function isSettingsSectionSlug(value: string): value is SettingsSectionSlug {
   return (SETTINGS_SECTION_SLUGS as readonly string[]).includes(value);
 }
 
+export function normalizeSettingsSectionSlug(value: string): SettingsSectionSlug | null {
+  if (isSettingsSectionSlug(value)) {
+    return value;
+  }
+  return LEGACY_SETTINGS_SECTION_SLUGS[value] ?? null;
+}
+
 export const HOST_SECTION_SLUGS = [
-  "connections",
-  "agents",
-  "workspaces",
   "providers",
+  "agent-profiles",
+  "tools",
+  "projects",
+  "workspaces",
+  "voice",
   "usage",
   "terminals",
-  "host",
+  "plugins",
+  "devices",
+  "mcp-server",
+  "daemon",
 ] as const;
 
 export type HostSectionSlug = (typeof HOST_SECTION_SLUGS)[number];
 
 const LEGACY_HOST_SECTION_SLUGS: Record<string, HostSectionSlug> = {
-  orchestration: "agents",
-  daemon: "host",
+  "pair-device": "devices",
+  agents: "tools",
+  orchestration: "tools",
+  metadata: "workspaces",
+  host: "daemon",
 };
 
 export function isHostSectionSlug(value: string): value is HostSectionSlug {
@@ -448,6 +548,14 @@ export function buildSettingsSectionRoute(section: SettingsSectionSlug) {
   return `/settings/${section}` as const;
 }
 
+export function buildClientHostSettingsRoute(serverId: string) {
+  const normalized = trimNonEmpty(serverId);
+  if (!normalized) {
+    throw new Error("buildClientHostSettingsRoute requires a non-empty serverId");
+  }
+  return `/settings/device-hosts/${encodeSegment(normalized)}` as const;
+}
+
 export function buildSettingsHostRoute(serverId: string) {
   const normalized = trimNonEmpty(serverId);
   if (!normalized) {
@@ -464,41 +572,29 @@ export function buildSettingsHostSectionRoute(serverId: string, section: HostSec
   return `/settings/hosts/${encodeSegment(normalized)}/${section}` as const;
 }
 
-export function buildProjectsSettingsRoute() {
-  return "/settings/projects" as const;
+export function buildProjectsSettingsRoute(serverId: string) {
+  const normalized = trimNonEmpty(serverId);
+  if (!normalized) {
+    throw new Error("buildProjectsSettingsRoute requires a non-empty serverId");
+  }
+  return `/settings/hosts/${encodeSegment(normalized)}/projects` as const;
 }
 
-export function buildProjectSettingsRoute(projectKey: string) {
-  const normalized = trimNonEmpty(projectKey);
-  if (!normalized) {
-    throw new Error("buildProjectSettingsRoute requires a non-empty projectKey");
+export function buildProjectSettingsRoute(serverId: string, projectId: string) {
+  if (!serverId.trim() || !projectId.trim()) {
+    throw new Error("buildProjectSettingsRoute requires a serverId and projectId");
   }
-  return `/settings/projects/${encodeSegment(normalized)}` as const;
+  return `/settings/hosts/${encodeSegment(serverId)}/projects/${encodeSegment(projectId)}` as const;
 }
 
-export function mapPathnameToServer(pathname: string, nextServerId: string) {
-  const normalized = trimNonEmpty(nextServerId);
-  if (!normalized) {
-    return "/" as const;
+export function buildProviderSettingsRoute(serverId: string, providerId: string) {
+  if (!serverId.trim() || !providerId.trim()) {
+    throw new Error("buildProviderSettingsRoute requires a serverId and providerId");
   }
+  return `/settings/hosts/${encodeSegment(serverId)}/providers/${encodeSegment(providerId)}` as const;
+}
 
-  const suffix = pathname.replace(/^\/h\/[^/]+\/?/, "");
-  const base = buildHostRootRoute(normalized);
-  if (suffix.startsWith("settings")) {
-    return buildSettingsHostRoute(normalized);
-  }
-  if (suffix.startsWith("sessions")) {
-    return `${base}/sessions` as const;
-  }
-  if (suffix.startsWith("open-project")) {
-    return `${base}/open-project` as const;
-  }
-  const workspaceRoute = parseHostWorkspaceRouteFromPathname(pathname);
-  if (workspaceRoute) {
-    return buildHostWorkspaceRoute(normalized, workspaceRoute.workspaceId);
-  }
-  if (suffix.startsWith("agent/")) {
-    return `${base}/${suffix}` as const;
-  }
-  return base;
+export function normalizeProjectSettingsRouteId(value: string | string[] | undefined): string {
+  const id = Array.isArray(value) ? value[0] : value;
+  return typeof id === "string" ? id : "";
 }

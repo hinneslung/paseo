@@ -6,10 +6,18 @@
 
 import type { Command } from "commander";
 import type { AnyCommandResult, CommandError, OutputOptions } from "./types.js";
-import { render, renderError, toCommandError, defaultOutputOptions } from "./render.js";
+import {
+  renderAsync,
+  renderErrorAsync,
+  toCommandError,
+  defaultOutputOptions,
+} from "./render-async.js";
+import { withGlobalOptions } from "../utils/command-options.js";
 
 /** Options that include output settings from global options */
 export interface CommandOptions extends Partial<OutputOptions> {
+  daemonTarget: import("../utils/daemon-target.js").DaemonTarget;
+  home?: string;
   /** Daemon host target from --host option */
   host?: string;
   /** JSON output flag from --json option */
@@ -34,7 +42,7 @@ function normalizeFormat(raw: unknown): OutputOptions["format"] {
 }
 
 /** Extract output options from command options */
-function extractOutputOptions(options: CommandOptions): OutputOptions {
+export function extractOutputOptions(options: Partial<CommandOptions>): OutputOptions {
   const hasStructuredOutputSchema =
     typeof options.outputSchema === "string" && options.outputSchema.trim().length > 0;
 
@@ -53,6 +61,11 @@ function extractOutputOptions(options: CommandOptions): OutputOptions {
     noHeaders: options.headers === false, // Commander uses --no-headers -> headers: false
     noColor: options.color === false, // Commander uses --no-color -> color: false
   };
+}
+
+export function isHumanOutput(options: Partial<CommandOptions>): boolean {
+  const { format, quiet } = extractOutputOptions(options);
+  return format === "table" && !quiet;
 }
 
 /**
@@ -77,27 +90,24 @@ function extractOutputOptions(options: CommandOptions): OutputOptions {
 export function withOutput<T, Args extends unknown[]>(
   handler: (...args: [...Args, CommandOptions, Command]) => Promise<AnyCommandResult<T>>,
 ): (...args: [...Args, CommandOptions, Command]) => Promise<void> {
-  return async (...args) => {
-    // Last two args are options and command
-    const command = args[args.length - 1] as Command;
-    // Use optsWithGlobals() to get both local and global options
-    const options = command.optsWithGlobals() as CommandOptions;
+  return withGlobalOptions(async (...args) => {
+    const options = args[args.length - 2] as CommandOptions;
     const outputOptions = extractOutputOptions(options);
 
     try {
       const result = await handler(...args);
-      const output = render(result, outputOptions);
+      const output = await renderAsync(result, outputOptions);
 
       if (output) {
         process.stdout.write(output + "\n");
       }
     } catch (error) {
       const commandError = toCommandError(error);
-      const errorOutput = renderError(commandError, outputOptions);
+      const errorOutput = await renderErrorAsync(commandError, outputOptions);
       process.stderr.write(errorOutput + "\n");
       process.exit(1);
     }
-  };
+  });
 }
 
 /**

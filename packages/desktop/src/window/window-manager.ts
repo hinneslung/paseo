@@ -7,12 +7,15 @@ import {
   clipboard,
   ipcMain,
   nativeTheme,
-  shell,
 } from "electron";
+import { classifyLink } from "@getpaseo/protocol/link-classification";
 
 import type { WindowState, WindowStateStore } from "../settings/window-state.js";
+import type { DesktopWindowChromeMode } from "./chrome.js";
 
 const WINDOW_STATE_SAVE_DEBOUNCE_MS = 400;
+const MAC_TRAFFIC_LIGHT_POSITION = { x: 16, y: 14 } as const;
+const MAX_TRAFFIC_LIGHT_OFFSET_Y = 10;
 
 export function readBadgeCount(input: unknown): number {
   if (typeof input !== "number" || !Number.isSafeInteger(input) || input < 0) {
@@ -23,16 +26,9 @@ export function readBadgeCount(input: unknown): number {
 }
 
 export type WindowTheme = "light" | "dark";
-export interface WindowControlsOverlayUpdate {
-  height?: number;
+export interface WindowChromeUpdate {
   backgroundColor?: string;
-  foregroundColor?: string;
-}
-
-export interface WindowControlsOverlayState {
-  height: number;
-  backgroundColor?: string;
-  foregroundColor?: string;
+  trafficLightOffsetY?: number;
 }
 
 export function readWindowTheme(input: unknown): WindowTheme | null {
@@ -51,44 +47,33 @@ export function getWindowBackgroundColor(theme: WindowTheme): string {
   return theme === "dark" ? "#181B1A" : "#ffffff";
 }
 
-export function createWindowControlsOverlayState(theme: WindowTheme): WindowControlsOverlayState {
-  const overlay = getTitleBarOverlayOptions(theme);
-  return {
-    height: overlay.height ?? 29,
-    backgroundColor: overlay.color,
-    foregroundColor: overlay.symbolColor,
-  };
-}
-
-export function getTitleBarOverlayOptions(theme: WindowTheme): Electron.TitleBarOverlayOptions {
-  if (theme === "dark") {
-    return { color: "#181B1A", symbolColor: "#e4e4e7", height: 29 };
-  }
-
-  return { color: "#ffffff", symbolColor: "#09090b", height: 29 };
-}
-
 export function getMainWindowChromeOptions(input: {
-  platform: NodeJS.Platform;
-  theme: WindowTheme;
+  mode: DesktopWindowChromeMode;
 }): Pick<
   Electron.BrowserWindowConstructorOptions,
   "titleBarStyle" | "trafficLightPosition" | "frame" | "titleBarOverlay" | "autoHideMenuBar"
 > {
-  if (input.platform === "darwin") {
+  if (input.mode === "native-mac") {
     return {
       titleBarStyle: "hidden",
       titleBarOverlay: true,
-      trafficLightPosition: { x: 16, y: 14 },
+      trafficLightPosition: MAC_TRAFFIC_LIGHT_POSITION,
     };
   }
 
   return {
-    titleBarStyle: "hidden",
     frame: false,
-    titleBarOverlay: getTitleBarOverlayOptions(input.theme),
     autoHideMenuBar: true,
   };
+}
+
+export function applyDesktopWindowChromeMode(input: {
+  win: Pick<BrowserWindow, "setWindowButtonVisibility">;
+  mode: DesktopWindowChromeMode;
+  platform?: NodeJS.Platform;
+}): void {
+  if ((input.platform ?? process.platform) !== "darwin") return;
+  input.win.setWindowButtonVisibility(input.mode === "native-mac");
 }
 
 export const DEFAULT_WINDOW_WIDTH = 1200;
@@ -111,15 +96,6 @@ export function resolveWindowBounds(
   return { width, height };
 }
 
-function readFiniteOverlayHeight(input: unknown): number | null {
-  if (typeof input !== "number" || !Number.isFinite(input)) {
-    return null;
-  }
-
-  const rounded = Math.round(input);
-  return rounded >= 1 ? rounded : null;
-}
-
 function readOverlayColor(input: unknown): string | null {
   if (typeof input !== "string") {
     return null;
@@ -128,56 +104,55 @@ function readOverlayColor(input: unknown): string | null {
   return input;
 }
 
-export function readWindowControlsOverlayUpdate(
-  input: unknown,
-): WindowControlsOverlayUpdate | null {
+function readTrafficLightOffsetY(input: unknown): number | null {
+  if (typeof input !== "number" || !Number.isFinite(input)) {
+    return null;
+  }
+
+  return Math.abs(input) <= MAX_TRAFFIC_LIGHT_OFFSET_Y ? input : null;
+}
+
+export function readWindowChromeUpdate(input: unknown): WindowChromeUpdate | null {
   if (!input || typeof input !== "object") {
     return null;
   }
 
   const candidate = input as Record<string, unknown>;
-  const height = readFiniteOverlayHeight(candidate.height);
   const backgroundColor = readOverlayColor(candidate.backgroundColor);
-  const foregroundColor = readOverlayColor(candidate.foregroundColor);
+  const trafficLightOffsetY = readTrafficLightOffsetY(candidate.trafficLightOffsetY);
 
-  if (height === null && backgroundColor === null && foregroundColor === null) {
+  if (backgroundColor === null && trafficLightOffsetY === null) {
     return null;
   }
 
   return {
-    ...(height !== null ? { height } : {}),
     ...(backgroundColor !== null ? { backgroundColor } : {}),
-    ...(foregroundColor !== null ? { foregroundColor } : {}),
+    ...(trafficLightOffsetY !== null ? { trafficLightOffsetY } : {}),
   };
 }
 
-export function resolveRuntimeTitleBarOverlayOptions(
-  state: WindowControlsOverlayState,
-): Electron.TitleBarOverlayOptions {
-  return {
-    color: state.backgroundColor?.trim() === "" ? undefined : state.backgroundColor,
-    symbolColor: state.foregroundColor?.trim() === "" ? undefined : state.foregroundColor,
-    height: Math.max(0, state.height - 1),
-  };
+export function applyMacWindowControlsUpdate(input: {
+  win: Pick<BrowserWindow, "setWindowButtonPosition">;
+  update: WindowChromeUpdate;
+}): void {
+  if (input.update.trafficLightOffsetY === undefined) {
+    return;
+  }
+
+  input.win.setWindowButtonPosition({
+    x: MAC_TRAFFIC_LIGHT_POSITION.x,
+    y: MAC_TRAFFIC_LIGHT_POSITION.y + input.update.trafficLightOffsetY,
+  });
 }
 
-export function applyWindowControlsOverlayUpdate(input: {
-  win: Pick<BrowserWindow, "setTitleBarOverlay">;
-  current: WindowControlsOverlayState;
-  update: WindowControlsOverlayUpdate;
-}): WindowControlsOverlayState {
-  const next: WindowControlsOverlayState = {
-    height: input.update.height ?? input.current.height,
-    backgroundColor: input.update.backgroundColor ?? input.current.backgroundColor,
-    foregroundColor: input.update.foregroundColor ?? input.current.foregroundColor,
-  };
+export function registerWindowManager(input: { mode: DesktopWindowChromeMode }): void {
+  ipcMain.handle("paseo:window:minimize", (event) => {
+    BrowserWindow.fromWebContents(event.sender)?.minimize();
+  });
 
-  input.win.setTitleBarOverlay(resolveRuntimeTitleBarOverlayOptions(next));
-  return next;
-}
-
-export function registerWindowManager(): void {
-  const overlayStateByWindow = new WeakMap<BrowserWindow, WindowControlsOverlayState>();
+  ipcMain.handle("paseo:window:close", (event) => {
+    BrowserWindow.fromWebContents(event.sender)?.close();
+  });
 
   ipcMain.handle("paseo:window:toggleMaximize", (event) => {
     const win = BrowserWindow.fromWebContents(event.sender);
@@ -192,6 +167,15 @@ export function registerWindowManager(): void {
   ipcMain.handle("paseo:window:isFullscreen", (event) => {
     const win = BrowserWindow.fromWebContents(event.sender);
     return win?.isFullScreen() ?? false;
+  });
+
+  ipcMain.handle("paseo:window:isMaximized", (event) => {
+    return BrowserWindow.fromWebContents(event.sender)?.isMaximized() ?? false;
+  });
+
+  ipcMain.handle("paseo:window:setFullscreen", (event, fullscreen: unknown) => {
+    if (typeof fullscreen !== "boolean") return;
+    BrowserWindow.fromWebContents(event.sender)?.setFullScreen(fullscreen);
   });
 
   ipcMain.handle("paseo:window:setBadgeCount", (_event, count?: unknown) => {
@@ -209,13 +193,13 @@ export function registerWindowManager(): void {
     }
   });
 
-  ipcMain.handle("paseo:window:updateWindowControls", (event, update?: unknown) => {
+  ipcMain.handle("paseo:window:updateChrome", (event, update?: unknown) => {
     const win = BrowserWindow.fromWebContents(event.sender);
     if (!win) {
       return;
     }
 
-    const nextUpdate = readWindowControlsOverlayUpdate(update);
+    const nextUpdate = readWindowChromeUpdate(update);
     if (!nextUpdate) {
       return;
     }
@@ -224,18 +208,9 @@ export function registerWindowManager(): void {
       win.setBackgroundColor(nextUpdate.backgroundColor);
     }
 
-    if (process.platform === "darwin") {
-      return;
+    if (input.mode === "native-mac") {
+      applyMacWindowControlsUpdate({ win, update: nextUpdate });
     }
-
-    const current =
-      overlayStateByWindow.get(win) ?? createWindowControlsOverlayState(resolveSystemWindowTheme());
-    const nextState = applyWindowControlsOverlayUpdate({
-      win,
-      current,
-      update: nextUpdate,
-    });
-    overlayStateByWindow.set(win, nextState);
   });
 }
 
@@ -345,9 +320,26 @@ export function setupWindowStatePersistence(win: BrowserWindow, store: WindowSta
   });
 }
 
+export interface StandardContextMenuOptions {
+  onOpenLink?: (url: string) => void;
+  /** Restrict context-menu link actions to HTTP(S) only (used for untrusted browser webviews). */
+  httpOnlyLinks?: boolean;
+}
+
+function getContextMenuOpenLinkLabel(kind: "web" | "external-protocol" | "internal"): string {
+  if (kind === "internal") {
+    return "Open Link in Paseo";
+  }
+  if (kind === "external-protocol") {
+    return "Open Link in External App";
+  }
+  return "Open Link in Browser";
+}
+
 export function buildStandardContextMenuItems(
   contents: WebContents,
   params: Electron.ContextMenuParams,
+  options: StandardContextMenuOptions = {},
 ): MenuItemConstructorOptions[] {
   const items: MenuItemConstructorOptions[] = [];
 
@@ -370,18 +362,30 @@ export function buildStandardContextMenuItems(
     items.push({ type: "separator" });
   }
 
-  if (params.linkURL && /^https?:/i.test(params.linkURL)) {
-    items.push({
-      label: "Open Link in Browser",
-      click: () => {
-        void shell.openExternal(params.linkURL);
-      },
-    });
-    items.push({
-      label: "Copy Link Address",
-      click: () => clipboard.writeText(params.linkURL),
-    });
-    items.push({ type: "separator" });
+  if (params.linkURL) {
+    const classified = classifyLink(params.linkURL);
+    const allowedLink =
+      classified.kind === "web" ||
+      (!options.httpOnlyLinks &&
+        (classified.kind === "external-protocol" || classified.kind === "internal"));
+    if (allowedLink) {
+      const openLabel = getContextMenuOpenLinkLabel(classified.kind);
+      if (options.onOpenLink) {
+        const targetUrl = classified.url;
+        const onOpenLink = options.onOpenLink;
+        items.push({
+          label: openLabel,
+          click: () => {
+            onOpenLink(targetUrl);
+          },
+        });
+      }
+      items.push({
+        label: "Copy Link Address",
+        click: () => clipboard.writeText(classified.url),
+      });
+      items.push({ type: "separator" });
+    }
   }
 
   if (params.hasImageContents && params.srcURL) {
@@ -412,23 +416,14 @@ export function buildStandardContextMenuItems(
   return items;
 }
 
-export function setupDefaultContextMenu(win: BrowserWindow): void {
+export function setupDefaultContextMenu(
+  win: BrowserWindow,
+  options: StandardContextMenuOptions = {},
+): void {
   win.webContents.on("context-menu", (_event, params) => {
-    const menu = Menu.buildFromTemplate(buildStandardContextMenuItems(win.webContents, params));
+    const menu = Menu.buildFromTemplate(
+      buildStandardContextMenuItems(win.webContents, params, options),
+    );
     menu.popup({ window: win });
-  });
-}
-
-/**
- * Prevent Electron from navigating to files dragged onto the window.
- * The renderer handles drag-drop via standard HTML5 APIs instead.
- */
-export function setupDragDropPrevention(win: BrowserWindow): void {
-  win.webContents.on("will-navigate", (event, url) => {
-    // Allow normal navigation (e.g. dev server hot-reload) but block file:// URLs
-    // that result from dropping files onto the window.
-    if (url.startsWith("file://")) {
-      event.preventDefault();
-    }
   });
 }

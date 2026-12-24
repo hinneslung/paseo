@@ -1,8 +1,11 @@
+import { revealWorkspaceTab } from "@/workspace-tabs/navigation";
+import { usePanelStore } from "@/stores/panel-store";
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import { router, useLocalSearchParams, usePathname, type Href } from "expo-router";
+import { useLocalSearchParams, usePathname } from "expo-router";
 import { useEffect, useSyncExternalStore } from "react";
 import {
   createLastWorkspaceSelectionStore,
+  LAST_WORKSPACE_SELECTION_STORAGE_KEY,
   type ActiveWorkspaceSelection,
   type LastWorkspaceSelectionStorage,
 } from "@/stores/last-workspace-selection";
@@ -11,37 +14,71 @@ import {
   navigateToWorkspace as navigateToWorkspacePure,
   parseActiveWorkspaceSelection,
   type NavigateToWorkspaceDeps,
+  type NavigateToWorkspaceInput,
 } from "./navigation";
 import { useSessionStore } from "@/stores/session-store";
 import { useWorkspaceLayoutStore } from "@/stores/workspace-layout-store";
+import { stripHostWorkspaceRouteEchoSearchFromBrowserUrlAfterCommit } from "@/utils/host-route-browser";
+import { navigateToHostWorkspaceRoute } from "@/navigation/workspace-route-navigation";
+import { clearSettingsSidebarVisit } from "@/navigation/settings-presentation/session";
+import { recordWorkspaceVisit } from "@/workspace-switcher/mru";
+import { parseWorkspaceRef, type WorkspaceRef } from "@/workspace/ref";
 
 export type { ActiveWorkspaceSelection } from "@/stores/last-workspace-selection";
-
-interface NavigateToWorkspaceOptions {
-  currentPathname?: string | null;
-}
-
-const LAST_WORKSPACE_SELECTION_STORAGE_KEY = "paseo:last-workspace-route-selection";
+export type { NavigateToWorkspaceInput } from "./navigation";
 
 const lastWorkspaceSelectionStorage: LastWorkspaceSelectionStorage = {
   read: () => AsyncStorage.getItem(LAST_WORKSPACE_SELECTION_STORAGE_KEY),
   write: (value) => AsyncStorage.setItem(LAST_WORKSPACE_SELECTION_STORAGE_KEY, value),
+  clear: () => AsyncStorage.removeItem(LAST_WORKSPACE_SELECTION_STORAGE_KEY),
 };
 
 const lastWorkspaceSelectionStore = createLastWorkspaceSelectionStore(
   lastWorkspaceSelectionStorage,
 );
 
+const beforeNavigateListeners = new Set<() => void>();
+
+/**
+ * Runs synchronously at the entry of `navigateToWorkspace`, before layout, focus, or route state
+ * is touched, so a pending sidebar workspace switch can cancel if an external navigation wins.
+ */
+export function registerBeforeNavigateToWorkspaceListener(listener: () => void): () => void {
+  beforeNavigateListeners.add(listener);
+  return () => {
+    beforeNavigateListeners.delete(listener);
+  };
+}
+
+function notifyBeforeNavigateToWorkspace(): void {
+  for (const listener of beforeNavigateListeners) {
+    listener();
+  }
+}
+
 function navigateDeps(): NavigateToWorkspaceDeps {
   return {
-    getSessionWorkspaces: (serverId) => useSessionStore.getState().sessions[serverId]?.workspaces,
-    getSessionAgents: (serverId) =>
-      useSessionStore.getState().sessions[serverId]?.agents.values() ?? [],
-    openWorkspaceAgentTab: (workspaceKey, agentId) => {
-      useWorkspaceLayoutStore.getState().openTabFocused(workspaceKey, { kind: "agent", agentId });
+    beforeNavigate: notifyBeforeNavigateToWorkspace,
+    revealTab: revealWorkspaceTab,
+    clearSettingsSidebarReturn: clearSettingsSidebarVisit,
+    revealWorkspace: (workspaceKey, surface) => {
+      useWorkspaceLayoutStore.getState().focusWorkspace(workspaceKey);
+      const panels = usePanelStore.getState();
+      if (surface === "sidebar") panels.showMobileAgentList();
+      else panels.showMobileAgent();
     },
-    rememberLastWorkspace: (selection) => lastWorkspaceSelectionStore.remember(selection),
-    navigateToRoute: (route) => router.dismissTo(route as Href),
+    getSessionWorkspaces: (serverId) => useSessionStore.getState().sessions[serverId]?.workspaces,
+    isWorkspaceLayoutHydrated: () => useWorkspaceLayoutStore.persist.hasHydrated(),
+    deferOpenTab: (input) => useWorkspaceLayoutStore.getState().deferOpenTab(input),
+    openTab: (input) => useWorkspaceLayoutStore.getState().openTab(input),
+    rememberLastWorkspace: (selection) => {
+      lastWorkspaceSelectionStore.remember(selection);
+      recordWorkspaceVisit(selection);
+    },
+    navigateToRoute: (route) => {
+      navigateToHostWorkspaceRoute(route);
+      stripHostWorkspaceRouteEchoSearchFromBrowserUrlAfterCommit();
+    },
   };
 }
 
@@ -57,12 +94,8 @@ export function getIsLastWorkspaceSelectionHydrated(): boolean {
   return lastWorkspaceSelectionStore.isHydrated();
 }
 
-export function navigateToWorkspace(
-  serverId: string,
-  workspaceId: string,
-  _options: NavigateToWorkspaceOptions = {},
-) {
-  navigateToWorkspacePure(serverId, workspaceId, navigateDeps());
+export function navigateToWorkspace(input: NavigateToWorkspaceInput): string {
+  return navigateToWorkspacePure(input, navigateDeps());
 }
 
 export function navigateToLastWorkspace(): boolean {
@@ -85,8 +118,14 @@ export function useActiveWorkspaceSelection(): ActiveWorkspaceSelection | null {
       return;
     }
     lastWorkspaceSelectionStore.remember({ serverId, workspaceId });
+    recordWorkspaceVisit({ serverId, workspaceId });
   }, [serverId, workspaceId]);
   return selection;
+}
+
+export function useActiveWorkspaceRef(): WorkspaceRef | null {
+  const selection = useActiveWorkspaceSelection();
+  return selection ? parseWorkspaceRef(selection) : null;
 }
 
 export function useLastWorkspaceSelection(): ActiveWorkspaceSelection | null {
@@ -104,5 +143,3 @@ export function useIsLastWorkspaceSelectionHydrated(): boolean {
     getIsLastWorkspaceSelectionHydrated,
   );
 }
-
-void hydrateLastWorkspaceSelection();

@@ -14,6 +14,9 @@ import {
 } from "@/stores/navigation-active-workspace-store";
 import { shouldUseDesktopDaemon } from "@/desktop/daemon/desktop-daemon";
 
+import { getVscodeRuntimeConfig } from "@/desktop/vscode/host";
+import { resolvePinnedBridgeServerId } from "@/desktop/vscode/initial-target";
+
 const isDesktop = shouldUseDesktopDaemon();
 
 export default function Index() {
@@ -38,18 +41,27 @@ export default function Index() {
     hostRegistryStatus,
     hosts,
     anyOnlineHostServerId,
+    pinnedServerId: resolvePinnedBridgeServerId(hosts, getVscodeRuntimeConfig()?.endpoint),
     workspaceSelection,
     workspaceSelectionStatus: resolveWorkspaceSelectionStatus({
       hasHydratedWorkspaces: hasHydratedWorkspaceSelectionHost,
       workspaceExists: workspaceSelectionExists,
     }),
     isWorkspaceSelectionLoaded,
-    hasGivenUpWaitingForHost: bootstrapState.hasGivenUpWaitingForHost,
+    isWaitingForHost: bootstrapState.isWaitingForHost,
+    isWaitingForSetup: bootstrapState.isWaitingForSetup,
   });
 
+  const splash = <StartupSplashScreen bootstrapState={isDesktop ? bootstrapState : undefined} />;
   if (startupRoute.kind === "redirect") {
-    return <Redirect href={startupRoute.href} />;
+    // The loading screen stays up until the target route paints; a redirect alone renders nothing.
+    return (
+      <>
+        {splash}
+        <Redirect href={startupRoute.href} />
+      </>
+    );
   }
 
-  return <StartupSplashScreen bootstrapState={isDesktop ? bootstrapState : undefined} />;
+  return splash;
 }

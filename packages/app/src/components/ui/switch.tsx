@@ -1,6 +1,7 @@
 import { useCallback, useMemo } from "react";
 import {
   Pressable,
+  View,
   type GestureResponderEvent,
   type StyleProp,
   type ViewStyle,
@@ -12,10 +13,18 @@ import Animated, {
   useDerivedValue,
   withTiming,
 } from "react-native-reanimated";
-import { StyleSheet, useUnistyles } from "react-native-unistyles";
+import { StyleSheet, withUnistyles } from "react-native-unistyles";
+import { switchGeometryForLayout, type SwitchGeometry } from "@/components/ui/control-geometry";
+import { useContainedControlSize } from "@/components/ui/control-size";
+import { useIsCompactFormFactor } from "@/constants/layout";
+import type { Theme } from "@/styles/theme";
 
 interface SwitchProps {
-  value: boolean;
+  /**
+   * `null` while the value is not known yet, such as while it loads from a host. The switch's space
+   * stays reserved and empty, so the switch takes it when the value arrives and nothing moves.
+   */
+  value: boolean | null;
   onValueChange?: (value: boolean) => void;
   disabled?: boolean;
   accessibilityLabel?: string;
@@ -23,10 +32,77 @@ interface SwitchProps {
   style?: StyleProp<ViewStyle>;
 }
 
-const TRACK = { width: 34, height: 20 };
-const THUMB = 16;
-
 const TIMING = { duration: 180, easing: Easing.inOut(Easing.ease) };
+const SWITCH_TRACK_DATASET = { switchTrack: "true" };
+
+interface SwitchTrackProps {
+  value: boolean;
+  geometry: SwitchGeometry;
+  trackOffColor: string;
+  trackOnColor: string;
+  thumbOffColor: string;
+  thumbOnColor: string;
+}
+
+function SwitchTrack({
+  value,
+  geometry,
+  trackOffColor,
+  trackOnColor,
+  thumbOffColor,
+  thumbOnColor,
+}: SwitchTrackProps) {
+  const progress = useDerivedValue(() => withTiming(value ? 1 : 0, TIMING));
+
+  const trackAnimatedStyle = useAnimatedStyle(() => ({
+    backgroundColor: interpolateColor(progress.value, [0, 1], [trackOffColor, trackOnColor]),
+  }));
+
+  const { thumbTravel } = geometry;
+  const thumbAnimatedStyle = useAnimatedStyle(() => ({
+    backgroundColor: interpolateColor(progress.value, [0, 1], [thumbOffColor, thumbOnColor]),
+    transform: [{ translateX: progress.value * thumbTravel }],
+  }));
+
+  const trackSize = useMemo(
+    () => ({
+      width: geometry.trackWidth,
+      height: geometry.trackHeight,
+      borderRadius: geometry.trackHeight / 2,
+      padding: (geometry.trackHeight - geometry.thumbSize) / 2,
+    }),
+    [geometry],
+  );
+  const thumbSize = useMemo(
+    () => ({
+      width: geometry.thumbSize,
+      height: geometry.thumbSize,
+      borderRadius: geometry.thumbSize / 2,
+    }),
+    [geometry],
+  );
+  const trackStyle = useMemo(
+    () => [styles.switchTrack, trackSize, trackAnimatedStyle],
+    [trackSize, trackAnimatedStyle],
+  );
+  const thumbStyle = useMemo(
+    () => [thumbSize, styles.thumb, thumbAnimatedStyle],
+    [thumbSize, thumbAnimatedStyle],
+  );
+
+  return (
+    <Animated.View dataSet={SWITCH_TRACK_DATASET} style={trackStyle}>
+      <Animated.View style={thumbStyle} />
+    </Animated.View>
+  );
+}
+
+const ThemedSwitchTrack = withUnistyles(SwitchTrack, (theme: Theme) => ({
+  trackOffColor: theme.colors.surface3,
+  trackOnColor: theme.colors.accent,
+  thumbOffColor: theme.colors.palette.white,
+  thumbOnColor: theme.colors.accentForeground,
+}));
 
 export function Switch({
   value,
@@ -36,66 +112,43 @@ export function Switch({
   testID,
   style,
 }: SwitchProps) {
-  const { theme } = useUnistyles();
-  const track = TRACK;
-  const thumb = THUMB;
-  const padding = (track.height - thumb) / 2;
-  const thumbTravel = track.width - thumb - padding * 2;
-
-  const progress = useDerivedValue(() => withTiming(value ? 1 : 0, TIMING));
-
-  const trackAnimatedStyle = useAnimatedStyle(() => ({
-    backgroundColor: interpolateColor(
-      progress.value,
-      [0, 1],
-      [theme.colors.surface3, theme.colors.accent],
-    ),
-  }));
-
-  const thumbAnimatedStyle = useAnimatedStyle(() => ({
-    backgroundColor: interpolateColor(
-      progress.value,
-      [0, 1],
-      [theme.colors.palette.white, theme.colors.accentForeground],
-    ),
-    transform: [{ translateX: progress.value * thumbTravel }],
-  }));
-
   const handlePress = useCallback(
     (event: GestureResponderEvent) => {
       event.stopPropagation();
-      if (disabled) return;
+      if (disabled || value === null) return;
       onValueChange?.(!value);
     },
     [disabled, onValueChange, value],
   );
 
-  const accessibilityState = useMemo(() => ({ checked: value, disabled }), [value, disabled]);
+  const size = useContainedControlSize() ?? "md";
+  const isCompact = useIsCompactFormFactor();
+  const geometry = useMemo(() => switchGeometryForLayout(size, isCompact), [size, isCompact]);
+
+  const accessibilityState = useMemo(
+    () => ({ checked: value === true, disabled }),
+    [value, disabled],
+  );
   const pressableStyle = useMemo(
-    () => [disabled ? styles.disabled : null, style],
-    [disabled, style],
-  );
-  const trackStyle = useMemo(
     () => [
-      styles.track,
+      styles.switchControl,
+      // The press area is a full control tall and grows out of the track; the layout only sees
+      // the track.
       {
-        width: track.width,
-        height: track.height,
-        borderRadius: track.height / 2,
-        padding,
+        minHeight: geometry.hitHeight,
+        marginVertical: (geometry.trackHeight - geometry.hitHeight) / 2,
       },
-      trackAnimatedStyle,
+      disabled ? styles.disabled : null,
+      style,
     ],
-    [track.width, track.height, padding, trackAnimatedStyle],
+    [disabled, geometry.hitHeight, geometry.trackHeight, style],
   );
-  const thumbStyle = useMemo(
-    () => [
-      styles.thumb,
-      { width: thumb, height: thumb, borderRadius: thumb / 2 },
-      thumbAnimatedStyle,
-    ],
-    [thumb, thumbAnimatedStyle],
+  const unknownStyle = useMemo(
+    () => [{ width: geometry.trackWidth, minHeight: geometry.trackHeight }, style],
+    [geometry.trackWidth, geometry.trackHeight, style],
   );
+
+  if (value === null) return <View style={unknownStyle} testID={testID} />;
 
   return (
     <Pressable
@@ -109,25 +162,30 @@ export function Switch({
       testID={testID}
       style={pressableStyle}
     >
-      <Animated.View style={trackStyle}>
-        <Animated.View style={thumbStyle} />
-      </Animated.View>
+      <ThemedSwitchTrack value={value} geometry={geometry} />
     </Pressable>
   );
 }
 
-const styles = StyleSheet.create((theme) => ({
-  track: {
-    justifyContent: "center",
-  },
-  thumb: {
-    shadowColor: "rgba(0, 0, 0, 0.25)",
-    shadowOffset: { width: 0, height: 1 },
-    shadowRadius: 2,
-    shadowOpacity: 1,
-    elevation: 2,
-  },
-  disabled: {
-    opacity: theme.opacity[50],
-  },
-}));
+const styles = StyleSheet.create((theme) => {
+  return {
+    switchControl: {
+      justifyContent: "center",
+      outlineWidth: 0,
+      outlineColor: "transparent",
+    },
+    switchTrack: {
+      justifyContent: "center",
+    },
+    thumb: {
+      shadowColor: "rgba(0, 0, 0, 0.25)",
+      shadowOffset: { width: 0, height: 1 },
+      shadowRadius: 2,
+      shadowOpacity: 1,
+      elevation: 2,
+    },
+    disabled: {
+      opacity: theme.opacity[50],
+    },
+  };
+});

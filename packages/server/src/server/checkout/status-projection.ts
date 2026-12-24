@@ -3,13 +3,20 @@ import type {
   CheckoutStatusResponse,
   SessionOutboundMessage,
 } from "@getpaseo/protocol/messages";
-import type { WorkspaceGitRuntimeSnapshot } from "../workspace-git-service.js";
+import { isGitHubPullRequestStatusFacts } from "../../services/github-facts.js";
+import type {
+  WorkspaceGitLocalSnapshot,
+  WorkspaceGitRuntimeSnapshot,
+} from "../workspace-git-service.js";
 
 type CheckoutPrStatusPayload = Extract<
   SessionOutboundMessage,
   { type: "checkout_pr_status_response" }
 >["payload"];
 type CheckoutPrStatusPayloadStatus = NonNullable<CheckoutPrStatusPayload["status"]>;
+type CheckoutPrStatusWireStatus = Omit<CheckoutPrStatusPayloadStatus, "forge"> & {
+  forge?: string;
+};
 
 export function buildCheckoutStatusPayloadFromSnapshot({
   cwd,
@@ -18,17 +25,19 @@ export function buildCheckoutStatusPayloadFromSnapshot({
 }: {
   cwd: string;
   requestId: string;
-  snapshot: WorkspaceGitRuntimeSnapshot;
+  snapshot: WorkspaceGitLocalSnapshot;
 }): CheckoutStatusResponse["payload"] {
   if (!snapshot.git.isGit) {
     return {
       cwd,
       isGit: false,
       repoRoot: null,
+      worktreeRelativeCwd: null,
       currentBranch: null,
       isDirty: null,
       baseRef: null,
       aheadBehind: null,
+      upstreamRef: null,
       aheadOfOrigin: null,
       behindOfOrigin: null,
       hasRemote: false,
@@ -53,14 +62,25 @@ export function buildCheckoutStatusPayloadFromSnapshot({
       isGit: true,
       repoRoot: snapshot.git.repoRoot,
       mainRepoRoot: snapshot.git.mainRepoRoot,
+      worktreeRelativeCwd: snapshot.git.worktreeRelativeCwd,
       currentBranch: snapshot.git.currentBranch ?? null,
       isDirty: snapshot.git.isDirty,
       baseRef: snapshot.git.baseRef,
+      baseRefExact: snapshot.git.baseRefExact,
+      comparisonBaseRef: snapshot.git.comparisonBaseRef,
+      defaultBaseRef: snapshot.git.defaultBaseRef,
+      baseRefBranch: snapshot.git.baseRefBranch,
       aheadBehind: snapshot.git.aheadBehind ?? null,
+      upstreamRef: snapshot.git.upstreamRef ?? null,
       aheadOfOrigin: snapshot.git.aheadOfOrigin ?? null,
       behindOfOrigin: snapshot.git.behindOfOrigin ?? null,
+      upstreamState: snapshot.git.upstreamState,
       hasRemote: snapshot.git.hasRemote,
+      pullRemote: snapshot.git.pullRemote,
+      pushRemote: snapshot.git.pushRemote,
+      firstPushRemote: snapshot.git.firstPushRemote,
       remoteUrl: snapshot.git.remoteUrl,
+      ...(snapshot.forgeWeb ? { forgeWeb: snapshot.forgeWeb } : {}),
       isPaseoOwnedWorktree: true,
       error: null,
       requestId,
@@ -72,14 +92,25 @@ export function buildCheckoutStatusPayloadFromSnapshot({
     isGit: true,
     repoRoot: snapshot.git.repoRoot,
     mainRepoRoot: snapshot.git.mainRepoRoot,
+    worktreeRelativeCwd: snapshot.git.worktreeRelativeCwd,
     currentBranch: snapshot.git.currentBranch ?? null,
     isDirty: snapshot.git.isDirty,
     baseRef: snapshot.git.baseRef ?? null,
+    baseRefExact: snapshot.git.baseRefExact,
+    comparisonBaseRef: snapshot.git.comparisonBaseRef,
+    defaultBaseRef: snapshot.git.defaultBaseRef,
+    baseRefBranch: snapshot.git.baseRefBranch,
     aheadBehind: snapshot.git.aheadBehind ?? null,
+    upstreamRef: snapshot.git.upstreamRef ?? null,
     aheadOfOrigin: snapshot.git.aheadOfOrigin ?? null,
     behindOfOrigin: snapshot.git.behindOfOrigin ?? null,
+    upstreamState: snapshot.git.upstreamState,
     hasRemote: snapshot.git.hasRemote,
+    pullRemote: snapshot.git.pullRemote,
+    pushRemote: snapshot.git.pushRemote,
+    firstPushRemote: snapshot.git.firstPushRemote,
     remoteUrl: snapshot.git.remoteUrl,
+    ...(snapshot.forgeWeb ? { forgeWeb: snapshot.forgeWeb } : {}),
     isPaseoOwnedWorktree: false,
     error: null,
     requestId,
@@ -95,27 +126,35 @@ export function buildCheckoutPrStatusPayloadFromSnapshot({
   requestId: string;
   snapshot: WorkspaceGitRuntimeSnapshot;
 }): CheckoutPrStatusResponse["payload"] {
+  // Prefer the forge resolved during snapshot refresh (probe-aware, so
+  // self-managed GitLab hosts are correct). forgeSpecific.forge is only a facts
+  // family tag, not a brand id, so unresolved snapshots stay unlabeled.
+  const forge = snapshot.forge.forge;
   return {
     cwd,
-    status: normalizeCheckoutPrStatusPayload(snapshot.github.pullRequest),
-    githubFeaturesEnabled: snapshot.github.featuresEnabled,
-    error: snapshot.github.error
+    status: normalizeCheckoutPrStatusPayload(snapshot.forge.pullRequest, forge),
+    githubFeaturesEnabled: snapshot.forge.featuresEnabled,
+    authState: snapshot.forge.authState,
+    ...(forge ? { forge } : {}),
+    error: snapshot.forge.error
       ? {
           code: "UNKNOWN",
-          message: snapshot.github.error.message,
+          message: snapshot.forge.error.message,
         }
       : null,
     requestId,
-  };
+  } as CheckoutPrStatusResponse["payload"];
 }
 
 export function normalizeCheckoutPrStatusPayload(
-  status: WorkspaceGitRuntimeSnapshot["github"]["pullRequest"],
+  status: WorkspaceGitRuntimeSnapshot["forge"]["pullRequest"],
+  forge?: string,
 ): CheckoutPrStatusPayloadStatus | null {
   if (!status) {
     return null;
   }
-  const payload: CheckoutPrStatusPayloadStatus = {
+  const payload: CheckoutPrStatusWireStatus = {
+    ...(forge ? { forge } : {}),
     number: status.number,
     url: status.url,
     title: status.title,
@@ -131,8 +170,21 @@ export function normalizeCheckoutPrStatusPayload(
     checksStatus: status.checksStatus,
     reviewDecision: status.reviewDecision,
   };
-  if (status.github) {
-    payload.github = status.github;
+  if (status.projectPath) {
+    payload.projectPath = status.projectPath;
+  } else if (status.repoOwner && status.repoName) {
+    payload.projectPath = `${status.repoOwner}/${status.repoName}`;
   }
-  return payload;
+  if (status.forgeSpecific) {
+    payload.forgeSpecific = status.forgeSpecific;
+    // COMPAT(forgeSpecific): forgeSpecific shipped in v0.2.0-beta.1. Keep
+    // mirroring GitHub facts onto `github` for clients that predate it. Stop
+    // emitting the mirror after 2027-01-17 once the supported client floor
+    // is >= v0.2.0.
+    if (isGitHubPullRequestStatusFacts(status.forgeSpecific)) {
+      const { forge: _forge, ...githubFacts } = status.forgeSpecific;
+      payload.github = githubFacts;
+    }
+  }
+  return payload as CheckoutPrStatusPayloadStatus;
 }

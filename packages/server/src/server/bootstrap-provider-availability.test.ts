@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -18,27 +19,29 @@ describe("bootstrap provider availability", () => {
     process.env.PATH = originalEnv.PATH;
     process.env.PATHEXT = originalEnv.PATHEXT;
     await Promise.all(
-      tempRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })),
+      tempRoots
+        .splice(0)
+        .map((root) => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })),
     );
   });
 
   test("loads a persisted Codex record without spawning a missing Codex binary", async () => {
     const { createPaseoDaemon } = await import("./bootstrap.js");
+    const { BuiltinPluginLoader } = await import("./plugins/builtin/index.js");
     const root = await mkdtemp(path.join(os.tmpdir(), "paseo-bootstrap-provider-"));
     tempRoots.push(root);
-    const binDir = await mkdtemp(path.join(os.tmpdir(), "paseo-bootstrap-provider-bin-"));
-    tempRoots.push(binDir);
-    process.env.PATH = binDir;
-    if (process.platform === "win32") {
-      process.env.PATHEXT = ".CMD";
-    }
+    const gitPath = execFileSync(process.platform === "win32" ? "where" : "which", ["git"], {
+      encoding: "utf8",
+    })
+      .split(/\r?\n/)[0]
+      .trim();
+    process.env.PATH = path.dirname(gitPath);
+    expect(execFileSync("git", ["--version"], { encoding: "utf8" })).toMatch(/git version/i);
     const paseoHome = path.join(root, ".paseo");
-    const staticDir = path.join(root, "static");
     const agentStoragePath = path.join(paseoHome, "agents");
     const now = new Date("2026-04-16T00:00:00.000Z").toISOString();
     const agentId = "11111111-1111-4111-8111-111111111111";
     await mkdir(agentStoragePath, { recursive: true });
-    await mkdir(staticDir, { recursive: true });
     await writeFile(
       path.join(agentStoragePath, `${agentId}.json`),
       JSON.stringify({
@@ -70,7 +73,6 @@ describe("bootstrap provider availability", () => {
       corsAllowedOrigins: [],
       hostnames: true,
       mcpEnabled: false,
-      staticDir,
       mcpDebug: false,
       agentClients: {},
       agentStoragePath,
@@ -89,9 +91,12 @@ describe("bootstrap provider availability", () => {
     process.on("unhandledRejection", onUnhandledRejection);
     process.on("uncaughtException", onUncaughtException);
 
-    const daemon = await createPaseoDaemon(config, pino({ level: "silent" }));
+    const daemon = await createPaseoDaemon(config, pino({ level: "silent" }), {
+      builtinPlugins: new BuiltinPluginLoader(undefined, []),
+      lazyTerminalWorker: true,
+    });
     try {
-      await expect(daemon.agentStorage.list()).resolves.toHaveLength(1);
+      await expect(daemon.agentStorage.listAll()).resolves.toHaveLength(1);
       await expect(daemon.agentManager.listProviderAvailability()).resolves.toContainEqual({
         provider: "codex",
         available: false,

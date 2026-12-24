@@ -1,6 +1,8 @@
 import { z } from "zod";
 
-import type { ToolCallDetail } from "../../agent-sdk-types.js";
+import type { McpToolIdentity, ToolCallDetail } from "../../agent-sdk-types.js";
+import type { ProviderImageOutput } from "../provider-image-output.js";
+import { omitNullArgs } from "../tool-call-args.js";
 
 interface BashToolInput {
   command: string;
@@ -52,6 +54,7 @@ interface PiToolResultObject {
   stdout?: string;
   text?: string;
   content?: PiToolResultContent[];
+  structuredContent?: unknown;
   exitCode?: number;
   code?: number;
   details?: PiToolResultDetails;
@@ -59,16 +62,19 @@ interface PiToolResultObject {
 
 interface PiToolResultDetails {
   diff?: string;
-  mode?: string;
-  server?: string;
-  tool?: string;
-  mcpResult?: unknown;
+  [key: string]: unknown;
 }
 
 interface PiToolResultTextContent {
   type: "text";
   text: string;
 }
+
+const PiToolResultImageContentSchema = z.object({
+  type: z.literal("image"),
+  data: z.string().min(1),
+  mimeType: z.string().optional(),
+});
 
 interface PiToolResultUnknownContent {
   type: string;
@@ -176,14 +182,6 @@ const PiToolResultObjectSchema = z
 
 const PiToolResultSchema = z.union([z.string(), PiToolResultObjectSchema, z.null()]);
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function readNonEmptyString(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
-}
-
 const BashToolInputSchema: z.ZodType<BashToolInput> = z.object({
   command: z.string(),
   timeout: z.number().optional(),
@@ -247,6 +245,90 @@ export function parseToolResult(rawResult: unknown): PiToolResult {
   return null;
 }
 
+// Pi returns images inside tool-result content as base64 blocks. Left in place they reach the
+// tool-output stringifier, which dumps base64 into the tool output. We pull those blocks out to
+// render them as image markdown and leave a "[image]" placeholder so image-only results still
+// produce non-empty output (mirroring splitClaudeToolResultImages).
+export function splitPiToolResultImages(result: PiToolResult): {
+  images: ProviderImageOutput[];
+  result: PiToolResult;
+} {
+  if (!result || typeof result === "string" || !result.content) {
+    return { images: [], result };
+  }
+  const images: ProviderImageOutput[] = [];
+  let replaced = false;
+  const content = result.content.map((block) => {
+    const image = toPiImageOutput(block);
+    if (image) {
+      images.push(image);
+      replaced = true;
+      return { type: "text", text: "[image]" } satisfies PiToolResultTextContent;
+    }
+    return block;
+  });
+  if (!replaced) {
+    return { images: [], result };
+  }
+  return {
+    images,
+    result: {
+      ...result,
+      content,
+      ...(result.structuredContent === undefined
+        ? {}
+        : { structuredContent: withoutImageData(result.structuredContent) }),
+    },
+  };
+}
+
+function withoutImageData(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(withoutImageData);
+  if (value === null || typeof value !== "object") return value;
+  const image = toPiImageOutput(value);
+  return Object.fromEntries(
+    Object.entries(value).map(([key, child]) => [
+      key,
+      image && key === "data" ? "[image]" : withoutImageData(child),
+    ]),
+  );
+}
+
+function toPiImageOutput(block: unknown): ProviderImageOutput | null {
+  const parsed = PiToolResultImageContentSchema.safeParse(block);
+  if (!parsed.success) return null;
+  return { data: parsed.data.data, mimeType: parsed.data.mimeType ?? null };
+}
+
+export interface ResolvePiToolMcpIdentityInput {
+  toolName: string;
+  result?: PiToolResult;
+  extensionMcp?: McpToolIdentity;
+  paseoToolNames?: ReadonlySet<string>;
+}
+
+export function resolvePiToolMcpIdentity(
+  input: ResolvePiToolMcpIdentityInput,
+): McpToolIdentity | undefined {
+  if (input.extensionMcp) {
+    return input.extensionMcp;
+  }
+  const { toolName, result, paseoToolNames } = input;
+  if (result !== undefined && result !== null && typeof result !== "string" && result.details) {
+    if (result.details.server === "paseo" && result.details.tool === toolName) {
+      return { server: "paseo", tool: toolName };
+    }
+    // Reject calls whose result explicitly names another server or tool.
+    if (typeof result.details.server === "string") {
+      return undefined;
+    }
+  }
+  if (paseoToolNames?.has(toolName)) {
+    return { server: "paseo", tool: toolName };
+  }
+  return undefined;
+}
+
 export function extractTextFromToolResult(result: PiToolResult): string | undefined {
   if (typeof result === "string") {
     return result;
@@ -279,47 +361,12 @@ export function parseToolArgs(toolName: string, rawArgs: unknown): PiTrackedTool
   }
   const schema = SIMPLE_TOOL_SCHEMAS[toolName as SimpleToolKind];
   if (schema) {
-    const parsed = schema.safeParse(rawArgs);
+    const parsed = schema.safeParse(omitNullArgs(rawArgs));
     if (parsed.success) {
       return { kind: toolName as SimpleToolKind, toolName, args: parsed.data } as PiTrackedToolCall;
     }
   }
   return { kind: "unknown", toolName, args: rawArgs ?? null };
-}
-
-function stripMcpProxyPrefix(toolName: string, serverName: string): string {
-  const prefix = `${serverName}_`;
-  return toolName.startsWith(prefix) ? toolName.slice(prefix.length) : toolName;
-}
-
-export function resolveToolCallName(toolCall: PiTrackedToolCall, result?: PiToolResult): string {
-  if (toolCall.toolName !== "mcp") {
-    return toolCall.toolName;
-  }
-
-  if (result && typeof result !== "string") {
-    const serverName = readNonEmptyString(result.details?.server);
-    const toolName = readNonEmptyString(result.details?.tool);
-    if (serverName && toolName) {
-      return `${serverName}.${toolName}`;
-    }
-  }
-
-  if (isRecord(toolCall.args)) {
-    const requestedTool = readNonEmptyString(toolCall.args.tool);
-    const requestedServer = readNonEmptyString(toolCall.args.server);
-    if (requestedTool && requestedServer) {
-      return `${requestedServer}.${stripMcpProxyPrefix(requestedTool, requestedServer)}`;
-    }
-    if (requestedTool) {
-      const [serverName, ...toolParts] = requestedTool.split("_");
-      if (serverName && toolParts.length > 0) {
-        return `${serverName}.${toolParts.join("_")}`;
-      }
-    }
-  }
-
-  return toolCall.toolName;
 }
 
 export function mapToolDetail(toolCall: PiTrackedToolCall, result?: PiToolResult): ToolCallDetail {
@@ -357,11 +404,7 @@ export function mapToolDetail(toolCall: PiTrackedToolCall, result?: PiToolResult
       };
     }
     case "write":
-      return {
-        type: "write",
-        filePath: toolCall.args.path,
-        content: toolCall.args.content,
-      };
+      return { type: "write", filePath: toolCall.args.path, content: toolCall.args.content };
     case "find":
       return mapFindToolDetail(toolCall.args, parsedResult);
     case "grep":
@@ -447,7 +490,7 @@ function mapFindToolDetail(args: FindToolInput, result: PiToolResult): ToolCallD
     type: "search",
     query: args.pattern,
     toolName: "search",
-    content: typeof result === "string" ? result : undefined,
+    content: extractTextFromToolResult(result),
   };
 }
 
@@ -456,7 +499,7 @@ function mapGrepToolDetail(args: GrepToolInput, result: PiToolResult): ToolCallD
     type: "search",
     query: args.pattern,
     toolName: "grep",
-    content: typeof result === "string" ? result : undefined,
+    content: extractTextFromToolResult(result),
   };
 }
 
@@ -464,6 +507,6 @@ function mapLsToolDetail(args: LsToolInput, result: PiToolResult): ToolCallDetai
   return {
     type: "search",
     query: args.path ?? "ls",
-    content: typeof result === "string" ? result : undefined,
+    content: extractTextFromToolResult(result),
   };
 }

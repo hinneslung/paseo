@@ -1,3 +1,5 @@
+import { parseSafeInteger } from "../../utils/integer.js";
+import type { DaemonTarget } from "../../utils/daemon-target.js";
 import { connectToDaemon, getDaemonHost } from "../../utils/client.js";
 import type { CommandError, CommandOptions } from "../../output/index.js";
 import type {
@@ -11,22 +13,25 @@ import type {
   UpdateScheduleNewAgentConfig,
 } from "./types.js";
 import { parseDuration } from "../../utils/duration.js";
-import { resolveProviderAndModel } from "../../utils/provider-model.js";
+import { resolveCallerPath } from "../../utils/paths.js";
+import { parseModelOption, resolveProviderAndModel } from "../../utils/provider-model.js";
+import { everyMsToFiveFieldCron } from "@getpaseo/protocol/schedule/cadence";
 
 export interface ScheduleCommandOptions extends CommandOptions {
   host?: string;
 }
 
 export async function connectScheduleClient(
-  host: string | undefined,
+  target: DaemonTarget,
 ): Promise<{ client: ScheduleDaemonClient; host: string }> {
-  const resolvedHost = getDaemonHost({ host });
+  const resolvedHost = getDaemonHost({ target });
   try {
     const client = (await connectToDaemon({
-      host,
+      target,
     })) as unknown as ScheduleDaemonClient;
     return { client, host: resolvedHost };
   } catch (error) {
+    if (error && typeof error === "object" && "code" in error) throw error;
     const message = error instanceof Error ? error.message : String(error);
     throw {
       code: "DAEMON_NOT_RUNNING",
@@ -45,6 +50,16 @@ export function toScheduleCommandError(code: string, action: string, error: unkn
     code,
     message: `Failed to ${action}: ${message}`,
   };
+}
+
+export async function requireNewAgentSchedule(
+  client: ScheduleDaemonClient,
+  id: string,
+): Promise<void> {
+  const payload = await client.scheduleInspect({ id });
+  if (payload.error || !payload.schedule || payload.schedule.target.type !== "new-agent") {
+    throw new Error(payload.error ?? `Schedule not found: ${id}`);
+  }
 }
 
 export function formatCadence(cadence: ScheduleCadence): string {
@@ -92,12 +107,7 @@ function resolveScheduleTarget(args: {
   createNewAgentTarget: () => ScheduleTarget;
 }): ScheduleTarget {
   const { targetValue, hasExplicitNewAgentOption, createNewAgentTarget } = args;
-  const currentAgentId = process.env.PASEO_AGENT_ID?.trim();
-
   if (!targetValue) {
-    if (currentAgentId && !hasExplicitNewAgentOption) {
-      return { type: "self", agentId: currentAgentId };
-    }
     return createNewAgentTarget();
   }
 
@@ -108,12 +118,16 @@ function resolveScheduleTarget(args: {
   if (hasExplicitNewAgentOption) {
     throw {
       code: "INVALID_TARGET",
-      message: "--provider/--mode can only be used with a new-agent target",
+      message:
+        "--provider/--mode/--thinking/--archive-on-finish can only be used with a new-agent target",
       details: "Use --target new-agent or omit --target to create a new agent schedule",
     } satisfies CommandError;
   }
 
   if (targetValue === "self") {
+    // COMPAT(scheduleSelfTarget): heartbeat creation moved to `paseo heartbeat create`.
+    // Added in v0.2.0; remove after 2027-01-17.
+    const currentAgentId = process.env.PASEO_AGENT_ID?.trim();
     if (!currentAgentId) {
       throw {
         code: "INVALID_TARGET",
@@ -135,8 +149,11 @@ export function parseScheduleCreateInput(options: {
   target?: string;
   provider?: string;
   mode?: string;
+  thinking?: string;
   cwd?: string;
+  archiveOnFinish?: boolean;
   host?: string;
+  daemonTarget: import("../../utils/daemon-target.js").DaemonTarget;
   maxRuns?: string;
   expiresIn?: string;
   runNow?: boolean;
@@ -158,7 +175,7 @@ export function parseScheduleCreateInput(options: {
   }
 
   const cwdInput = options.cwd?.trim();
-  if (options.host !== undefined && !cwdInput) {
+  if (options.daemonTarget.kind === "endpoint" && !cwdInput) {
     throw {
       code: "MISSING_CWD",
       message:
@@ -170,18 +187,34 @@ export function parseScheduleCreateInput(options: {
 
   const targetValue = options.target?.trim();
   const modeId = options.mode?.trim();
-  const hasExplicitNewAgentOption = options.provider !== undefined || options.mode !== undefined;
+  const thinkingOptionId = options.thinking?.trim();
+  if (options.thinking !== undefined && !thinkingOptionId) {
+    throw {
+      code: "INVALID_THINKING_OPTION",
+      message: "--thinking cannot be empty",
+    } satisfies CommandError;
+  }
+  const hasExplicitNewAgentOption =
+    options.provider !== undefined ||
+    options.mode !== undefined ||
+    options.thinking !== undefined ||
+    options.archiveOnFinish !== undefined;
   const createNewAgentTarget = (): ScheduleTarget => {
     const resolvedProviderModel = resolveProviderAndModel({
       provider: options.provider,
     });
+    const cwd = cwdInput && resolveCallerPath(cwdInput, options.daemonTarget);
     return {
       type: "new-agent",
       config: {
         provider: resolvedProviderModel.provider,
-        cwd: cwdInput ?? process.cwd(),
+        cwd: cwd ?? process.cwd(),
         ...(resolvedProviderModel.model ? { model: resolvedProviderModel.model } : {}),
         ...(modeId ? { modeId } : {}),
+        ...(thinkingOptionId ? { thinkingOptionId } : {}),
+        ...(options.archiveOnFinish !== undefined
+          ? { archiveOnFinish: options.archiveOnFinish }
+          : {}),
       },
     };
   };
@@ -211,26 +244,13 @@ export function parseScheduleCreateInput(options: {
 
 function resolveRunOnCreate(
   runNow: boolean | undefined,
-  cadenceType: ScheduleCadence["type"],
+  _cadenceType: ScheduleCadence["type"],
 ): boolean {
-  if (runNow === true && cadenceType === "every") {
-    throw {
-      code: "REDUNDANT_RUN_NOW",
-      message: "--run-now is redundant with --every (interval schedules already fire on creation)",
-      details: "Drop --run-now, or use --no-run-now to wait the full interval before the first run",
-    } satisfies CommandError;
-  }
-  if (runNow === false && cadenceType === "cron") {
-    throw {
-      code: "REDUNDANT_NO_RUN_NOW",
-      message: "--no-run-now is redundant with --cron (cron schedules never fire on creation)",
-      details: "Drop --no-run-now, or use --run-now to fire one immediate run on creation",
-    } satisfies CommandError;
-  }
-  return runNow ?? cadenceType === "every";
+  return runNow ?? false;
 }
 
 export interface ScheduleUpdateOptionsInput {
+  daemonTarget: import("../../utils/daemon-target.js").DaemonTarget;
   id: string;
   every?: string;
   cron?: string;
@@ -241,6 +261,7 @@ export interface ScheduleUpdateOptionsInput {
   model?: string;
   mode?: string;
   cwd?: string;
+  archiveOnFinish?: boolean;
   maxRuns?: string;
   expiresIn?: string;
   clearMaxRuns?: boolean;
@@ -307,7 +328,7 @@ function parseCadenceFromFlags(
     } satisfies CommandError;
   }
   if (every !== undefined) {
-    return { type: "every", everyMs: parseDuration(every) };
+    return { type: "cron", expression: compileEveryPresetToCron(every) };
   }
   if (cron !== undefined) {
     return {
@@ -317,6 +338,20 @@ function parseCadenceFromFlags(
     };
   }
   return undefined;
+}
+
+export function compileEveryPresetToCron(value: string): string {
+  const durationMs = parseDuration(value);
+  const cron = everyMsToFiveFieldCron(durationMs);
+  if (cron) {
+    return cron;
+  }
+
+  throw {
+    code: "UNREPRESENTABLE_CADENCE",
+    message: `${value} cannot be represented faithfully by five-field cron`,
+    details: "Use --cron for calendar schedules",
+  } satisfies CommandError;
 }
 
 function parseTimeZoneFlag(timeZone: string | undefined): string | undefined {
@@ -391,7 +426,7 @@ function buildNewAgentConfigPatch(
   options: ScheduleUpdateOptionsInput,
 ): UpdateScheduleNewAgentConfig | undefined {
   const patch: UpdateScheduleNewAgentConfig = {};
-  if (options.provider !== undefined || options.model !== undefined) {
+  if (options.provider !== undefined) {
     const resolved = resolveProviderAndModel({
       provider: options.provider,
       model: options.model,
@@ -400,6 +435,8 @@ function buildNewAgentConfigPatch(
     if (resolved.model !== undefined) {
       patch.model = resolved.model;
     }
+  } else if (options.model !== undefined) {
+    patch.model = parseModelOption(options.model);
   }
   if (options.mode !== undefined) {
     const trimmed = options.mode.trim();
@@ -413,14 +450,17 @@ function buildNewAgentConfigPatch(
         message: "--cwd cannot be empty",
       } satisfies CommandError;
     }
-    patch.cwd = trimmed;
+    patch.cwd = resolveCallerPath(trimmed, options.daemonTarget);
+  }
+  if (options.archiveOnFinish !== undefined) {
+    patch.archiveOnFinish = options.archiveOnFinish;
   }
   return Object.keys(patch).length > 0 ? patch : undefined;
 }
 
 function parsePositiveInt(value: string, flag: string): number {
-  const parsed = Number.parseInt(value, 10);
-  if (!Number.isInteger(parsed) || parsed <= 0) {
+  const parsed = parseSafeInteger(value);
+  if (parsed === undefined || parsed <= 0) {
     throw {
       code: "INVALID_INTEGER",
       message: `${flag} must be a positive integer`,

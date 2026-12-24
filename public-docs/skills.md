@@ -1,74 +1,59 @@
 ---
-title: Orchestration skills
-description: "Paseo orchestration skills: teach coding agents to spawn, coordinate, and manage other agents using slash commands."
-nav: Skills
+title: Agent skills
+description: Install and use Paseo's built-in orchestration skills for delegation, task handoffs, committee planning, and second opinions.
+nav: Agent skills
 order: 32
-category: Automation
+category: Automate
 ---
 
-# Orchestration skills
+# Agent skills
 
-Paseo ships orchestration skills that teach coding agents (Claude Code, Codex) how to use the Paseo CLI to spawn, coordinate, and manage other agents. Skills are slash commands your agent can invoke, they provide the prompts, context, and workflows so agents know how to orchestrate without you writing boilerplate. Install them from the desktop app's Integrations settings or via the CLI.
+Agent skills give your coding agents reusable instructions for delegation, task handoffs, and independent reviews. You can also ask for these [orchestration workflows](/docs/orchestration) directly in plain language without installing skills.
+
+| Skill              | Use it to                                                            |
+| ------------------ | -------------------------------------------------------------------- |
+| `/paseo`           | Look up how to manage agents, workspaces, schedules, and heartbeats. |
+| `/paseo-handoff`   | Transfer a task and its context to another agent.                    |
+| `/paseo-committee` | Get two independent analyses of a difficult problem.                 |
+| `/paseo-advisor`   | Get a second opinion on your current work.                           |
+
+Built-in skills pair with Paseo's [built-in tools](/docs/mcp#built-in-paseo-tools) and [agent profiles](/docs/agent-profiles#guide-delegation-with-notes).
 
 ## Installation
 
-Two ways to install:
+Install skills on the host where your agents run using either method:
 
-- **Desktop app:** Settings → Integrations → Install
-- **Manual:** `npx skills add getpaseo/paseo`, this installs to `~/.agents/skills/` and sets up symlinks for each agent.
+- **In Paseo:** open **Settings → Host → Tools & prompts → Paseo skills** and choose which skills to install on that host.
+- **From the terminal:** run `npx skills add getpaseo/paseo` on the machine where your agents run.
 
-When the desktop app finds installed Paseo skills, it keeps the bundled skills up to date on startup. If automatic update fails, use Settings → Integrations → Update or the manual command above.
+Use the same **Paseo skills** settings card to update or uninstall skills. The host automatically refreshes selected installed Paseo skills each time the daemon starts.
 
 ## `/paseo`, Paseo Reference
 
-The foundational skill. Paseo reference for managing agents and worktrees. Load it when an agent needs to create agents, send them prompts, or manage worktrees.
+The foundational reference used by the other skills. It instructs agents to check your [agent profiles and their notes](/docs/agent-profiles#guide-delegation-with-notes) before delegating, then apply the selected launch settings through [built-in Paseo tools](/docs/mcp). If no profile fits, it directs the agent to inspect available providers and models and tell you which fallback it chose.
 
-Not typically invoked directly by users, it's a reference that other skills depend on.
-
-```
-/paseo show me the Paseo CLI surface for creating an agent in a worktree
-```
+> /paseo show me how to create an agent in a workspace with worktree isolation
 
 ## `/paseo-handoff`, Task Handoff
 
-Hands off the current task to another agent with full context. Use it when you say "handoff", "hand off", "hand this to", or want to pass work to another agent.
+Transfer the current task with a structured briefing that includes relevant files, progress, decisions, constraints, and acceptance criteria. The skill checks your agent profiles before selecting the receiving agent, or uses the profile you name.
 
-The receiving agent gets a self-contained briefing with the task, context, relevant files, current state, what's been tried, decisions, acceptance criteria, and constraints. Provider comes from orchestration preferences unless you name one. Supports worktrees when you ask for one.
+> /paseo-handoff hand off the auth fix to an implementation agent in its own worktree
 
-```
-/paseo-handoff hand off the auth fix to codex in a worktree
-/paseo-handoff hand this to claude opus for review
-```
-
-## `/paseo-loop`, Iterative Loops
-
-Runs an agent loop until an exit condition is met. Use it when you say "loop", "babysit", "keep trying until", "check every X", "watch", or want iterative autonomous execution.
-
-A loop is a worker/verifier cycle: launch a worker, check verification, repeat until done or limits hit. It can use a shell check, a verifier prompt, or both. Set a sensible `--max-iterations` or `--max-time`.
-
-```
-/paseo-loop keep trying until the changed test file passes, max 5 iterations
-/paseo-loop babysit PR 123 until checks are green, check every 2m, max-time 1h
-```
+The receiving agent receives the context required to continue. Ask for a separate worktree when the receiving agent should edit files independently.
 
 ## `/paseo-committee`, Committee Planning
 
-Forms a committee of two high-reasoning agents to step back, do root cause analysis, and produce a plan. Use it when stuck, looping, tunnel-visioning, or facing a hard planning problem.
+Ask two agents to analyze a difficult problem independently. The skill checks your profile notes for planning and analysis and prefers different provider families when available.
 
-Committee members do analysis only. They do not edit, create, or delete files. The orchestrating agent synthesizes their plans, implements, then sends the diff back for review.
+> /paseo-committee why are the websocket connections dropping under load?
 
-```
-/paseo-committee why are the websocket connections dropping under load?
-/paseo-committee plan the auth system migration
-```
+Committee members return analyses without editing files. Your main agent synthesizes their plans, implements the fix, and sends the diff back for review.
 
 ## `/paseo-advisor`, Advisor
 
-Spins up a single agent as an advisor, a second opinion on the current task. Use it when you say "advisor", "second opinion", "what does X think", or want an outside take without delegating the work itself.
+Get another agent's judgment on a design, diff, or question. The skill picks a profile whose notes fit the task, or uses the profile you name.
 
-The advisor gives a judgment. You decide what to do. The advisor prompt is analysis-only and ends with a no-edits instruction.
+> /paseo-advisor did I miss anything in this migration plan?
 
-```
-/paseo-advisor did I miss anything in this migration plan?
-/paseo-advisor --provider claude/opus what is the UX risk in this flow?
-```
+The advisor returns a second opinion without editing files.

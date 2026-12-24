@@ -1,22 +1,27 @@
+import type { TFunction } from "i18next";
+import { STATUS_BUCKET_ORDER } from "@/utils/sidebar-agent-state";
 import type { SidebarWorkspaceEntry } from "@/hooks/sidebar-workspaces-view-model";
 
+/** A group in status grouping. A row is in the group named by its own status, and no other. */
 export type StatusBucket = SidebarWorkspaceEntry["statusBucket"];
 
-export const STATUS_BUCKET_ORDER: readonly StatusBucket[] = [
-  "needs_input",
-  "failed",
-  "attention",
-  "running",
-  "done",
-] as const;
+export { STATUS_BUCKET_ORDER };
 
-export const STATUS_BUCKET_LABELS: Record<StatusBucket, string> = {
-  needs_input: "Needs input",
-  failed: "Failed",
-  attention: "Ready to review",
-  running: "Working",
-  done: "Done",
-};
+const STATUS_BUCKET_LABEL_KEYS = {
+  needs_input: "sidebar.statusBucket.needsInput",
+  failed: "sidebar.statusBucket.failed",
+  attention: "sidebar.statusBucket.readyToReview",
+  running: "sidebar.statusBucket.working",
+  waiting: "sidebar.statusBucket.waiting",
+  done: "sidebar.statusBucket.done",
+} as const satisfies Record<SidebarWorkspaceEntry["statusBucket"], string>;
+
+export function getStatusBucketLabel(
+  bucket: SidebarWorkspaceEntry["statusBucket"],
+  t: TFunction,
+): string {
+  return t(STATUS_BUCKET_LABEL_KEYS[bucket]);
+}
 
 export interface StatusGroup {
   bucket: StatusBucket;
@@ -26,12 +31,13 @@ export interface StatusGroup {
 
 export function buildStatusGroups(
   workspaces: SidebarWorkspaceEntry[],
-  projectNamesByKey: Map<string, string>,
+  projectNamesByViewKey: Map<string, string>,
+  t: TFunction,
 ): StatusGroup[] {
   const bucketRows = new Map<StatusBucket, SidebarWorkspaceEntry[]>();
 
   for (const ws of workspaces) {
-    const bucket: StatusBucket = ws.statusBucket;
+    const bucket = ws.statusBucket;
     let rows = bucketRows.get(bucket);
     if (!rows) {
       rows = [];
@@ -46,17 +52,37 @@ export function buildStatusGroups(
     const rows = bucketRows.get(bucket);
     if (!rows || rows.length === 0) continue;
 
-    rows.sort((a, b) => compareStatusRows(a, b, projectNamesByKey));
-    groups.push({ bucket, label: STATUS_BUCKET_LABELS[bucket], rows });
+    rows.sort((a, b) => compareStatusRows(a, b, projectNamesByViewKey));
+    groups.push({ bucket, label: getStatusBucketLabel(bucket, t), rows });
   }
 
   return groups;
 }
 
-function compareStatusRows(
+const STATUS_BUCKET_RANK = new Map<StatusBucket, number>(
+  STATUS_BUCKET_ORDER.map((bucket, index) => [bucket, index]),
+);
+
+/**
+ * Single ordering owner shared by Status grouping and flat Status sort: status bucket order
+ * first (`STATUS_BUCKET_ORDER`), then `compareStatusRows` (`statusEnteredAt` descending).
+ */
+export function compareWorkspacesByStatus(
   a: SidebarWorkspaceEntry,
   b: SidebarWorkspaceEntry,
-  projectNamesByKey: Map<string, string>,
+  projectNamesByViewKey: Map<string, string>,
+): number {
+  const rankDiff =
+    (STATUS_BUCKET_RANK.get(a.statusBucket) ?? STATUS_BUCKET_ORDER.length) -
+    (STATUS_BUCKET_RANK.get(b.statusBucket) ?? STATUS_BUCKET_ORDER.length);
+  if (rankDiff !== 0) return rankDiff;
+  return compareStatusRows(a, b, projectNamesByViewKey);
+}
+
+export function compareStatusRows(
+  a: SidebarWorkspaceEntry,
+  b: SidebarWorkspaceEntry,
+  projectNamesByViewKey: Map<string, string>,
 ): number {
   const aTime = a.statusEnteredAt?.getTime() ?? null;
   const bTime = b.statusEnteredAt?.getTime() ?? null;
@@ -69,8 +95,10 @@ function compareStatusRows(
     return 1;
   }
 
-  const aProject = projectNamesByKey.get(a.projectKey) ?? "";
-  const bProject = projectNamesByKey.get(b.projectKey) ?? "";
+  const aProject =
+    a.projectViewKey === null ? "" : (projectNamesByViewKey.get(a.projectViewKey) ?? "");
+  const bProject =
+    b.projectViewKey === null ? "" : (projectNamesByViewKey.get(b.projectViewKey) ?? "");
   const projectCmp = aProject.localeCompare(bProject);
   if (projectCmp !== 0) return projectCmp;
 

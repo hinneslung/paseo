@@ -17,9 +17,11 @@ function workspace(projectKey: string, workspaceId: string): SidebarWorkspaceEnt
     workspaceKey: `srv:${workspaceId}`,
     serverId: "srv",
     workspaceId,
-    projectKey,
+    projectViewKey: projectKey,
+    projectName: projectKey,
     projectRootPath: `/repo/${projectKey}`,
     workspaceDirectory: `/repo/${projectKey}/${workspaceId}`,
+    workspaceDirectoryLabel: `/repo/${projectKey}/${workspaceId}`,
     projectKind: "git",
     workspaceKind: "worktree",
     name: workspaceId,
@@ -27,6 +29,10 @@ function workspace(projectKey: string, workspaceId: string): SidebarWorkspaceEnt
     currentBranch: null,
     statusBucket: "done",
     statusEnteredAt: null,
+    waitingOn: 0,
+    heartbeatCount: 0,
+    createdAt: null,
+    lastUserMessageAt: null,
     archivingAt: null,
     diffStat: null,
     prHint: null,
@@ -39,11 +45,11 @@ function workspace(projectKey: string, workspaceId: string): SidebarWorkspaceEnt
 
 function project(projectKey: string): SidebarProjectEntry {
   return {
-    projectKey,
+    viewKey: projectKey,
     projectName: projectKey,
     projectKind: "git",
     iconWorkingDir: `/repo/${projectKey}`,
-    canCreateWorktree: true,
+    hosts: [],
     workspaces: [workspace(projectKey, `${projectKey}-main`)],
   };
 }
@@ -67,7 +73,7 @@ describe("useSidebarShortcutModel", () => {
     root = createRoot(container);
     useSidebarCollapsedSectionsStore.setState({
       collapsedProjectKeys: new Set(),
-      collapsedStatusGroupKeys: new Set(),
+      collapsedWorkspaceGroupKeys: new Set(),
     });
   });
 

@@ -1,6 +1,7 @@
 import { v4 as uuidv4 } from "uuid";
 import { z } from "zod";
 import type pino from "pino";
+import type { ToolPolicy } from "@getpaseo/protocol/agent-types";
 import { getErrorMessage } from "@getpaseo/protocol/error-utils";
 import type { SessionInboundMessage, SessionOutboundMessage } from "../../messages.js";
 import { TTSManager } from "../../agent/tts-manager.js";
@@ -14,7 +15,12 @@ import {
   type DictationStreamOutboundMessage,
 } from "../../dictation/dictation-stream-manager.js";
 import { createVoiceTurnController, type VoiceTurnController } from "./voice-turn-controller.js";
-import { buildVoiceModeSystemPrompt, stripVoiceModeSystemPrompt } from "../../voice-config.js";
+import {
+  buildVoiceModeSystemPrompt,
+  buildVoiceModeToolPolicy,
+  stripVoiceModeSystemPrompt,
+  stripVoiceModeToolPolicy,
+} from "../../voice-config.js";
 import type { VoiceCallerContext, VoiceSpeakHandler } from "../../voice-types.js";
 import type { ManagedAgent } from "../../agent/agent-manager.js";
 import type { AgentSessionConfig } from "../../agent/agent-sdk-types.js";
@@ -36,6 +42,7 @@ type ProcessingPhase = "idle" | "transcribing";
 
 interface VoiceModeBaseConfig {
   systemPrompt?: string;
+  toolPolicy?: ToolPolicy;
 }
 
 interface AudioBufferState {
@@ -125,7 +132,12 @@ export interface VoiceSessionHost {
   reloadAgentSession(
     agentId: string,
     overrides: Partial<AgentSessionConfig>,
+    options?: { requireVoiceSpeak?: boolean },
   ): Promise<ManagedAgent>;
+  rewriteClosedAgentConfig(options: {
+    agentId: string;
+    config: Pick<AgentSessionConfig, "systemPrompt" | "toolPolicy">;
+  }): Promise<void>;
   sendSpokenInput(agentId: string, text: string): Promise<void>;
   interruptAgentIfRunning(agentId: string): Promise<void>;
   hasActiveAgentRun(agentId: string | null): boolean;
@@ -135,6 +147,7 @@ export interface VoiceSessionOptions {
   host: VoiceSessionHost;
   logger: pino.Logger;
   sessionId: string;
+  onIdle?: () => void;
   sttLanguage?: string;
   tts: Resolvable<TextToSpeechProvider | null>;
   stt: Resolvable<SpeechToTextProvider | null>;
@@ -169,10 +182,14 @@ export class VoiceSession {
   private readonly sttLanguage: string;
 
   private abortController: AbortController;
+  private closed = false;
+  private readonly onIdle: (() => void) | undefined;
   private processingPhase: ProcessingPhase = "idle";
 
   private isVoiceMode = false;
-  private speechInProgress = false;
+  /** Set from the moment the detector hears the user until their turn ends. */
+  private userTurn: { ended: Promise<boolean>; end: (playHeldSpeech: boolean) => void } | null =
+    null;
 
   private readonly dictationStreamManager: DictationStreamManager;
   private readonly resolveVoiceTurnDetection: () => TurnDetectionProvider | null;
@@ -211,6 +228,7 @@ export class VoiceSession {
     const { host, logger, sessionId, sttLanguage, tts, stt, voice, voiceBridge, dictation } =
       options;
     this.host = host;
+    this.onIdle = options.onIdle;
     this.sessionLogger = logger;
     this.sessionId = sessionId;
     this.sttLanguage = sttLanguage ?? "en";
@@ -234,7 +252,18 @@ export class VoiceSession {
       stt: dictation?.stt ?? null,
       language: dictation?.sttLanguage,
       finalTimeoutMs: dictation?.finalTimeoutMs,
+      onIdle: this.onIdle,
     });
+  }
+
+  get hasDemand(): boolean {
+    return (
+      this.isVoiceMode ||
+      this.dictationStreamManager.hasDemand ||
+      this.processingPhase !== "idle" ||
+      this.audioBuffer !== null ||
+      this.pendingAudioSegments.length > 0
+    );
   }
 
   isActiveForAgent(agentId: string): boolean {
@@ -374,6 +403,10 @@ export class VoiceSession {
           );
           const refreshedAgentId = await this.enableVoiceModeForAgent(normalizedAgentId);
           this.voiceModeAgentId = refreshedAgentId;
+          if (this.closed) {
+            await this.disableVoiceModeForActiveAgent(true);
+            return;
+          }
           this.sessionLogger.info(
             { agentId: refreshedAgentId, elapsedMs: Date.now() - startedAt },
             "set_voice_mode agent enable complete",
@@ -389,7 +422,7 @@ export class VoiceSession {
           { agentId: this.voiceModeAgentId, elapsedMs: Date.now() - startedAt },
           "set_voice_mode voice turn controller started",
         );
-        this.isVoiceMode = true;
+        this.isVoiceMode = !this.closed;
         this.sessionLogger.info(
           {
             agentId: this.voiceModeAgentId,
@@ -473,6 +506,7 @@ export class VoiceSession {
     const startedAt = Date.now();
     this.sessionLogger.info({ agentId }, "enableVoiceModeForAgent.ensureAgentLoaded.start");
     const existing = await this.host.loadAgent(agentId);
+    if (this.closed) throw new Error("Voice source is closed");
     this.sessionLogger.info(
       { agentId, elapsedMs: Date.now() - startedAt },
       "enableVoiceModeForAgent.ensureAgentLoaded.done",
@@ -482,10 +516,12 @@ export class VoiceSession {
 
     const baseConfig: VoiceModeBaseConfig = {
       systemPrompt: stripVoiceModeSystemPrompt(existing.config.systemPrompt),
+      toolPolicy: stripVoiceModeToolPolicy(existing.config.toolPolicy),
     };
     this.voiceModeBaseConfig = baseConfig;
     const refreshOverrides: Partial<AgentSessionConfig> = {
       systemPrompt: buildVoiceModeSystemPrompt(baseConfig.systemPrompt, true),
+      toolPolicy: buildVoiceModeToolPolicy(baseConfig.toolPolicy),
     };
 
     try {
@@ -493,7 +529,9 @@ export class VoiceSession {
         { agentId, elapsedMs: Date.now() - startedAt },
         "enableVoiceModeForAgent.reloadAgentSession.start",
       );
-      const refreshed = await this.host.reloadAgentSession(agentId, refreshOverrides);
+      const refreshed = await this.host.reloadAgentSession(agentId, refreshOverrides, {
+        requireVoiceSpeak: true,
+      });
       this.sessionLogger.info(
         { agentId, refreshedAgentId: refreshed.id, elapsedMs: Date.now() - startedAt },
         "enableVoiceModeForAgent.reloadAgentSession.done",
@@ -521,15 +559,25 @@ export class VoiceSession {
 
     if (restoreAgentConfig && this.voiceModeBaseConfig) {
       const baseConfig = this.voiceModeBaseConfig;
+      const restoredConfig = {
+        systemPrompt: buildVoiceModeSystemPrompt(baseConfig.systemPrompt, false),
+        toolPolicy: baseConfig.toolPolicy,
+      };
       try {
-        await this.host.reloadAgentSession(agentId, {
-          systemPrompt: buildVoiceModeSystemPrompt(baseConfig.systemPrompt, false),
-        });
+        await this.host.reloadAgentSession(agentId, restoredConfig);
       } catch (error) {
         this.sessionLogger.warn(
           { err: error, agentId },
-          "Failed to restore agent config while disabling voice mode",
+          "Failed to reload agent while disabling voice mode, restoring its stored config instead",
         );
+        try {
+          await this.host.rewriteClosedAgentConfig({ agentId, config: restoredConfig });
+        } catch (rewriteError) {
+          this.sessionLogger.error(
+            { err: rewriteError, agentId },
+            "Failed to restore agent config while disabling voice mode",
+          );
+        }
       }
     }
 
@@ -568,13 +616,9 @@ export class VoiceSession {
       sttLanguage: this.sttLanguage,
       callbacks: {
         onSpeechStarted: async () => {
+          // Voice STT providers return final transcripts only. Use the detector's
+          // confirmed speech event so interruption does not wait for transcription.
           this.sessionLogger.debug("Voice VAD speech_started");
-        },
-        onPartialTranscript: async ({ segmentId, transcript }) => {
-          this.sessionLogger.info(
-            { segmentId, transcriptLength: transcript.trim().length },
-            "voice_input_state emitting isSpeaking=true",
-          );
           this.emit({
             type: "voice_input_state",
             payload: {
@@ -582,6 +626,12 @@ export class VoiceSession {
             },
           });
           await this.handleVoiceSpeechStart();
+        },
+        onPartialTranscript: async ({ segmentId, transcript }) => {
+          this.sessionLogger.debug(
+            { segmentId, transcriptLength: transcript.trim().length },
+            "Voice partial transcript",
+          );
         },
         onSpeechStopped: async () => {
           this.handleVoiceSpeechStopped();
@@ -636,8 +686,9 @@ export class VoiceSession {
     });
 
     this.sessionLogger.info("startVoiceTurnController connecting controller");
-    await controller.start();
     this.voiceTurnController = controller;
+    await controller.start();
+    if (this.closed) await controller.stop();
     this.sessionLogger.info("startVoiceTurnController connected");
   }
 
@@ -649,6 +700,7 @@ export class VoiceSession {
     const controller = this.voiceTurnController;
     this.voiceTurnController = null;
     await controller.stop();
+    this.clearSpeechInProgress("voice turn controller stopped", false);
   }
 
   private handleVoiceSpeechStopped(): void {
@@ -1038,7 +1090,13 @@ export class VoiceSession {
         },
         "Voice speak tool call received by session handler",
       );
-      const abortSignal = signal ?? this.abortController.signal;
+      // The user is talking: play once their turn ends, not over them and not never.
+      while (this.userTurn) {
+        if (!(await this.waitForUserTurnEnd(signal))) return;
+      }
+      const abortSignal = signal
+        ? AbortSignal.any([signal, this.abortController.signal])
+        : this.abortController.signal;
       await this.ttsManager.generateAndWaitForPlayback(
         text,
         (msg) => this.emit(msg),
@@ -1076,7 +1134,8 @@ export class VoiceSession {
       `Abort request, phase: ${this.processingPhase}`,
     );
 
-    this.abortController.abort();
+    // Later speak calls get a fresh controller, so only playback in flight now is cancelled.
+    this.createAbortController();
     this.ttsManager.cancelPendingPlaybacks("abort request");
 
     // Voice abort should always interrupt active agent output immediately.
@@ -1084,10 +1143,18 @@ export class VoiceSession {
       try {
         await this.host.interruptAgentIfRunning(this.voiceModeAgentId);
       } catch (error) {
-        this.sessionLogger.warn(
-          { err: error, agentId: this.voiceModeAgentId },
-          "Failed to interrupt active voice-mode agent on abort",
-        );
+        const message = `Voice interruption failed: ${getErrorMessage(error)}`;
+        this.emit({
+          type: "activity_log",
+          payload: {
+            id: uuidv4(),
+            timestamp: new Date(),
+            type: "error",
+            content: message,
+            metadata: { voiceAbortFailed: true },
+          },
+        });
+        throw error;
       }
     }
 
@@ -1115,7 +1182,7 @@ export class VoiceSession {
    * Mark speech detection start and abort any active playback/agent run.
    */
   private async handleVoiceSpeechStart(): Promise<void> {
-    if (this.speechInProgress) {
+    if (this.userTurn) {
       return;
     }
 
@@ -1123,7 +1190,11 @@ export class VoiceSession {
     const phaseBeforeAbort = this.processingPhase;
     const hadActiveStream = this.host.hasActiveAgentRun(this.voiceModeAgentId);
 
-    this.speechInProgress = true;
+    let end!: (playHeldSpeech: boolean) => void;
+    const ended = new Promise<boolean>((resolve) => {
+      end = resolve;
+    });
+    this.userTurn = { ended, end };
     this.sessionLogger.debug("Voice speech detected – aborting playback and active agent run");
 
     if (this.pendingAudioSegments.length > 0) {
@@ -1146,7 +1217,6 @@ export class VoiceSession {
 
     this.clearBufferTimeout();
 
-    this.abortController.abort();
     await this.handleAbort();
 
     const latencyMs = Date.now() - chunkReceivedAt;
@@ -1156,15 +1226,33 @@ export class VoiceSession {
     );
   }
 
+  /** Resolves true when held speech may play; false when it was cancelled or voice stopped. */
+  private async waitForUserTurnEnd(signal?: AbortSignal): Promise<boolean> {
+    if (!this.userTurn) return true;
+    if (!signal) return this.userTurn.ended;
+    if (signal.aborted) return false;
+    let onAbort: (() => void) | undefined;
+    const cancelled = new Promise<boolean>((resolve) => {
+      onAbort = () => resolve(false);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      return await Promise.race([this.userTurn.ended, cancelled]);
+    } finally {
+      if (onAbort) signal.removeEventListener("abort", onAbort);
+    }
+  }
+
   /**
    * Clear speech-in-progress flag once the user turn has completed
    */
-  private clearSpeechInProgress(reason: string): void {
-    if (!this.speechInProgress) {
+  private clearSpeechInProgress(reason: string, playHeldSpeech = true): void {
+    if (!this.userTurn) {
       return;
     }
 
-    this.speechInProgress = false;
+    this.userTurn.end(playHeldSpeech);
+    this.userTurn = null;
     this.sessionLogger.debug({ reason }, `Speech turn complete (${reason}) – resuming TTS`);
   }
 
@@ -1183,6 +1271,7 @@ export class VoiceSession {
    */
   private setPhase(phase: ProcessingPhase): void {
     this.processingPhase = phase;
+    if (phase === "idle") this.onIdle?.();
     this.sessionLogger.debug({ phase }, `Phase: ${phase}`);
   }
 
@@ -1230,6 +1319,7 @@ export class VoiceSession {
    * debug persistence before forwarding to the session emitter.
    */
   private emit(msg: SessionOutboundMessage): void {
+    if (this.closed) return;
     if (
       msg.type === "audio_output" &&
       (process.env.TTS_DEBUG_AUDIO_DIR || isPaseoDictationDebugEnabled()) &&
@@ -1281,21 +1371,41 @@ export class VoiceSession {
     this.host.emit(msg);
   }
 
-  /**
-   * Tear down all voice resources.
-   */
-  async cleanup(): Promise<void> {
+  /** Stop input synchronously, including a source disconnected during bootstrap. */
+  cancel(): void {
+    if (this.closed) return;
+    this.closed = true;
     this.abortController.abort();
+    this.clearSpeechInProgress("session closed", false);
     this.clearBufferTimeout();
     this.pendingAudioSegments = [];
     this.audioBuffer = null;
-    await this.stopVoiceTurnController();
+    const failures: unknown[] = [];
+    for (const cleanup of [
+      () => this.ttsManager.cleanup(),
+      () => this.sttManager.cleanup(),
+      () => this.dictationStreamManager.cleanupAll(),
+    ]) {
+      try {
+        cleanup();
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+    if (failures.length) throw new AggregateError(failures, "Voice input cleanup failed");
+  }
 
-    this.ttsManager.cleanup();
-    this.sttManager.cleanup();
-    this.dictationStreamManager.cleanupAll();
-
-    await this.disableVoiceModeForActiveAgent(true);
-    this.isVoiceMode = false;
+  /** Restore the agent only after the caller has drained its in-flight requests. */
+  async cleanup(): Promise<void> {
+    try {
+      this.cancel();
+    } finally {
+      try {
+        await this.stopVoiceTurnController();
+      } finally {
+        await this.disableVoiceModeForActiveAgent(true);
+        this.isVoiceMode = false;
+      }
+    }
   }
 }

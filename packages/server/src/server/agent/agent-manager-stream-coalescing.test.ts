@@ -3,10 +3,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
+import pino, { type Logger } from "pino";
+
 import { createTestLogger } from "../../test-utils/test-logger.js";
 import { AgentManager, type AgentManagerEvent } from "./agent-manager.js";
 import { AGENT_STREAM_COALESCE_DEFAULT_WINDOW_MS } from "./agent-stream-coalescer.js";
+import { limitAgentTimelineItemContent } from "./agent-timeline-content.js";
 import type { AgentTimelineRow } from "./agent-timeline-store-types.js";
+import { OmpAgentClient } from "./providers/omp/agent.js";
+import { FakeOmp } from "./providers/omp/test-utils/fake-omp.js";
+import { PiRpcAgentClient } from "./providers/pi/agent.js";
+import { FakePi } from "./providers/pi/test-utils/fake-pi.js";
+import { projectTimelineRows } from "./timeline-projection.js";
+import { AgentTimeline } from "./timeline/index.js";
+import { DeferredTimelineBackend } from "./timeline/testing.js";
 import type {
   AgentCapabilityFlags,
   AgentClient,
@@ -176,6 +186,7 @@ class TestAgentSession implements AgentSession {
 class TestAgentClient implements AgentClient {
   readonly capabilities = TEST_CAPABILITIES;
   private sessionCounter = 0;
+  private history: AgentStreamEvent[] = [];
   readonly sessions = new Map<string, TestAgentSession>();
 
   constructor(readonly provider: AgentProvider = "codex") {}
@@ -189,6 +200,7 @@ class TestAgentClient implements AgentClient {
       config,
       `${config.provider}-session-${++this.sessionCounter}`,
     );
+    session.setHistory(this.history);
     this.sessions.set(config.cwd, session);
     return session;
   }
@@ -224,6 +236,11 @@ class TestAgentClient implements AgentClient {
     return true;
   }
 
+  /** The provider history of the sessions created from now on. */
+  setHistory(events: AgentStreamEvent[]): void {
+    this.history = [...events];
+  }
+
   getSession(cwd: string): TestAgentSession {
     const session = this.sessions.get(cwd);
     if (!session) {
@@ -241,13 +258,18 @@ interface Harness {
   cleanup: () => void;
 }
 
-function createHarness(options?: { provider?: AgentProvider }): Harness {
+function createHarness(options?: {
+  provider?: AgentProvider;
+  timeline?: AgentTimeline;
+  logger?: Logger;
+}): Harness {
   const workdir = mkdtempSync(join(tmpdir(), "agent-manager-stream-coalescing-"));
   const client = new TestAgentClient(options?.provider ?? "codex");
   const manager = new AgentManager({
     clients: { [client.provider]: client },
     idFactory: createIdFactory(),
-    logger: createTestLogger(),
+    logger: options?.logger ?? createTestLogger(),
+    timeline: options?.timeline,
   });
   const events: AgentManagerEvent[] = [];
   manager.subscribe((event) => events.push(event), { replayState: false });
@@ -266,6 +288,20 @@ function createIdFactory(): () => string {
   return () => AGENT_IDS[index++] ?? `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`;
 }
 
+/** Resumes an agent whose history Paseo does not hold, so it imports the provider's. */
+async function resumeWithProviderHistory(
+  harness: Harness,
+  history: AgentStreamEvent[],
+): Promise<{ agentId: string }> {
+  harness.client.setHistory(history);
+  const agent = await harness.manager.resumeAgentFromPersistence(
+    { provider: harness.client.provider, sessionId: "provider-history" },
+    { cwd: harness.workdir },
+    AGENT_IDS[0],
+  );
+  return { agentId: agent.id };
+}
+
 async function createManagedSession(
   harness: Harness,
   options?: { agentId?: string; provider?: AgentProvider; workdir?: string },
@@ -278,6 +314,7 @@ async function createManagedSession(
       cwd: workdir,
     },
     agentId,
+    { workspaceId: undefined },
   );
   return {
     agentId,
@@ -355,8 +392,24 @@ function getTimelineItems(rows: AgentTimelineRow[]): AgentTimelineItem[] {
   return rows.map((row) => row.item);
 }
 
+// The leading-edge flush emits the first chunk of a burst as its own row. Clients
+// read the projected timeline, where mergeAssistantChunks/mergeReasoningChunks
+// join those contiguous rows back together, so history reads the same either way.
+function getProjectedTimelineItems(rows: AgentTimelineRow[]): AgentTimelineItem[] {
+  return projectTimelineRows({ rows, mode: "projected" }).map((entry) => entry.item);
+}
+
 function expectContiguousRowSeqs(rows: AgentTimelineRow[], expected: number[]): void {
-  expect(rows.map((row) => row.seq)).toEqual(expected);
+  const projected = projectTimelineRows({ rows, mode: "projected" });
+  const covered = projected.flatMap((row) =>
+    row.sourceSeqRanges.flatMap((range) =>
+      Array.from(
+        { length: range.endSeq - range.startSeq + 1 },
+        (_, index) => range.startSeq + index,
+      ),
+    ),
+  );
+  expect([...new Set(covered)].sort((a, b) => a - b)).toEqual(expected);
 }
 
 function expectContiguousLiveSeqs(events: AgentManagerEvent[], expected: number[]): void {
@@ -375,7 +428,339 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+describe("live notification turns", () => {
+  test.each([
+    { sequence: "while idle", agentStarted: false, emptyCycle: false },
+    { sequence: "between agent_start and turn_start", agentStarted: true, emptyCycle: false },
+    { sequence: "after an empty cycle", agentStarted: true, emptyCycle: true },
+  ])(
+    "keeps OMP replies in separate turns with a notice $sequence",
+    async ({ agentStarted, emptyCycle }) => {
+      const runtime = new FakeOmp();
+      const provider = "omp";
+      const logger = createTestLogger();
+      const manager = new AgentManager({
+        clients: {
+          omp: new OmpAgentClient({
+            runtime,
+            logger,
+            runtimeSettings: { command: { mode: "replace", argv: [process.execPath] } },
+          }),
+        },
+        logger,
+      });
+      const workdir = mkdtempSync(join(tmpdir(), "omp-live-turns-"));
+      const events: AgentManagerEvent[] = [];
+      manager.subscribe((event) => events.push(event), { replayState: false });
+      const { id } = await manager.createAgent({ provider, cwd: workdir }, undefined, {
+        workspaceId: undefined,
+      });
+      try {
+        const session = runtime.latestSession();
+        const finishReply = async (text: string) => {
+          const completed = () =>
+            getStreamEvents(events, id).filter(
+              (event) => event.type === "agent_stream" && event.event.type === "turn_completed",
+            ).length;
+          const before = completed();
+          session.streamAssistantText(text, text);
+          session.finishTurn({ role: "assistant", content: [] });
+          await vi.waitFor(() => {
+            expect(completed()).toBe(before + 1);
+          });
+        };
+        const notice = (message: string) => {
+          session.emit({ type: "extension_ui_request", id: message, method: "notify", message });
+        };
+        session.beginTurn();
+        await finishReply("First reply");
+
+        if (agentStarted) session.emit({ type: "agent_start" });
+        if (emptyCycle) session.emit({ type: "agent_end", messages: [] });
+        notice("Idle notice");
+        session.beginTurn();
+        session.acceptCustomMessage("<system-notice>Completion</system-notice>");
+        notice("Running notice");
+        await finishReply("Second reply");
+
+        const page = await manager.fetchTimeline(id, { wholeTurns: true, limit: 0 });
+        const ids = page.rows.map((row) => row.turnId);
+        expect(
+          page.rows.map(({ item }) => {
+            if (item.type === "assistant_message") return item.text;
+            if (item.type === "notification") return item.message;
+            return item.type;
+          }),
+        ).toEqual(["First reply", "Idle notice", "Completion", "Running notice", "Second reply"]);
+        const [first, idle, wake] = ids;
+        expect(ids).toEqual([
+          expect.any(String),
+          expect.any(String),
+          expect.any(String),
+          wake,
+          wake,
+        ]);
+        expect(new Set([first, idle, wake]).size).toBe(3);
+        expect(
+          getTimelineStreamEvents(events, id).map((event) =>
+            event.type === "agent_stream" && event.event.type === "timeline"
+              ? event.event.turnId
+              : null,
+          ),
+        ).toEqual(ids);
+        expect(
+          (await manager.fetchTimeline(id, { wholeTurns: true, limit: 1 })).rows.map(
+            (row) => row.turnId,
+          ),
+        ).toEqual([wake, wake, wake]);
+      } finally {
+        await manager.closeAgent(id);
+        rmSync(workdir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test("keeps a Claude completion with the run it wakes after an independent notice", async () => {
+    const harness = createHarness({ provider: "claude" });
+    try {
+      const { agentId, session } = await createManagedSession(harness);
+      session.pushEvent(assistant("First reply", "claude", "first"));
+      session.pushEvent(
+        timelineEvent({ type: "notification", level: "info", message: "Idle" }, "claude"),
+      );
+      const completion = { ...toolCall({ status: "completed" }), name: "task_notification" };
+      session.pushEvent(
+        timelineEvent({ ...completion, callId: "stopped-task" }, "claude", "stopped"),
+      );
+      session.pushEvent(timelineEvent(completion, "claude", "wake"));
+      session.pushEvent({ type: "turn_started", provider: "claude", turnId: "wake" });
+      session.pushEvent(assistant("Second reply", "claude", "wake"));
+      session.pushEvent({ type: "turn_completed", provider: "claude", turnId: "wake" });
+      await vi.waitFor(() => {
+        expect(getStreamEvents(harness.events, agentId).at(-1)).toMatchObject({
+          event: { type: "turn_completed", turnId: "wake" },
+        });
+      });
+      const page = await harness.manager.fetchTimeline(agentId, { wholeTurns: true, limit: 0 });
+      expect(page.rows.map((row) => row.turnId)).toEqual([
+        "first",
+        expect.any(String),
+        "stopped",
+        "wake",
+        "wake",
+      ]);
+      expect(page.rows[1]?.turnId).not.toBe("first");
+      expect(page.rows[1]?.turnId).not.toBe("wake");
+      expect(
+        getStreamEvents(harness.events, agentId).filter(
+          (event) => event.type === "agent_stream" && event.event.type === "turn_started",
+        ),
+      ).toEqual([
+        expect.objectContaining({
+          event: { type: "turn_started", provider: "claude", turnId: "wake" },
+        }),
+      ]);
+      expect(
+        (await harness.manager.fetchTimeline(agentId, { wholeTurns: true, limit: 1 })).rows.map(
+          (row) => row.item,
+        ),
+      ).toEqual([completion, { type: "assistant_message", text: "Second reply" }]);
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  test("an OMP runtime notice during a foreground turn reaches the run caller", async () => {
+    const runtime = new FakeOmp();
+    const logger = createTestLogger();
+    const manager = new AgentManager({
+      clients: {
+        omp: new OmpAgentClient({
+          runtime,
+          logger,
+          runtimeSettings: { command: { mode: "replace", argv: [process.execPath] } },
+        }),
+      },
+      logger,
+    });
+    const workdir = mkdtempSync(join(tmpdir(), "omp-foreground-notice-"));
+    const agent = await manager.createAgent({ provider: "omp", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+    });
+    const session = runtime.latestSession();
+    try {
+      const result = manager.runAgent(agent.id, "Work");
+      await vi.waitFor(() => expect(session.prompts).toHaveLength(1));
+      session.beginTurn();
+      session.emit({
+        type: "notice",
+        level: "info",
+        message: "Working",
+      });
+      session.streamAssistantText("Done");
+      session.finishTurn({ role: "assistant", content: [] });
+      const item = { type: "notification", level: "info", message: "Working" };
+      expect((await result).timeline).toContainEqual(item);
+      const rows = (await manager.fetchTimeline(agent.id, { wholeTurns: true, limit: 0 })).rows;
+      expect(rows.find((row) => row.item.type === "notification")?.turnId).toEqual(
+        expect.any(String),
+      );
+      expect(rows.find((row) => row.item.type === "notification")?.turnId).toEqual(
+        rows.find((row) => row.item.type === "assistant_message")?.turnId,
+      );
+    } finally {
+      await manager.closeAgent(agent.id);
+      rmSync(workdir, { recursive: true, force: true });
+    }
+  });
+
+  test("an idle Pi UI notice gets its own turn without starting a run", async () => {
+    const runtime = new FakePi();
+    const logger = createTestLogger();
+    const manager = new AgentManager({
+      clients: {
+        pi: new PiRpcAgentClient({
+          runtime,
+          logger,
+          runtimeSettings: { command: { mode: "replace", argv: [process.execPath] } },
+        }),
+      },
+      logger,
+    });
+    const workdir = mkdtempSync(join(tmpdir(), "pi-idle-notice-"));
+    const events: AgentManagerEvent[] = [];
+    manager.subscribe((event) => events.push(event), { replayState: false });
+    const { id } = await manager.createAgent({ provider: "pi", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+    });
+    try {
+      runtime.latestSession().emit({
+        type: "extension_ui_request",
+        id: "notice",
+        method: "notify",
+        message: "Idle",
+      });
+      await vi.waitFor(() => expect(getTimelineStreamEvents(events, id)).toHaveLength(1));
+      const { rows } = await manager.fetchTimeline(id, { wholeTurns: true, limit: 1 });
+      const item = { type: "notification", level: "info", message: "Idle" };
+      expect(rows).toEqual([expect.objectContaining({ item, turnId: expect.any(String) })]);
+      expect(getStreamEvents(events, id)).toEqual([
+        expect.objectContaining({
+          event: { type: "timeline", provider: "pi", item, turnId: rows[0]?.turnId },
+        }),
+      ]);
+      expect(manager.getAgent(id)?.lifecycle).toBe("idle");
+    } finally {
+      await manager.closeAgent(id);
+      rmSync(workdir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("target coalesced behavior", () => {
+  test("bounds tool output before persisting and streaming it", async () => {
+    const harness = createHarness();
+    try {
+      const { agentId, session } = await createManagedSession(harness);
+      const output = `${"a".repeat(512 * 1024)}${"z".repeat(512 * 1024)}`;
+      const expectedItem = limitAgentTimelineItemContent(toolCall({ status: "completed", output }));
+
+      session.pushEvent(timelineEvent(toolCall({ status: "completed", output })));
+      await waitForSessionEventQueue();
+
+      const rows = await harness.manager.getTimelineRows(agentId);
+      const events = getTimelineStreamEvents(harness.events, agentId);
+
+      expect(getTimelineItems(rows)).toEqual([expectedItem]);
+      expect(
+        events.map((event) => (event.type === "agent_stream" ? event.event.item : null)),
+      ).toEqual([expectedItem]);
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  test("bounds appended tool output before persisting and streaming it", async () => {
+    const harness = createHarness();
+    try {
+      const { agentId } = await createManagedSession(harness);
+      const output = `${"a".repeat(512 * 1024)}${"z".repeat(512 * 1024)}`;
+      const expectedItem = limitAgentTimelineItemContent(toolCall({ status: "completed", output }));
+
+      await harness.manager.appendTimelineItem(agentId, toolCall({ status: "completed", output }));
+
+      const rows = await harness.manager.getTimelineRows(agentId);
+      const events = getTimelineStreamEvents(harness.events, agentId);
+
+      expect(getTimelineItems(rows)).toEqual([expectedItem]);
+      expect(
+        events.map((event) => (event.type === "agent_stream" ? event.event.item : null)),
+      ).toEqual([expectedItem]);
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  test("bounds tool output while importing provider history", async () => {
+    const harness = createHarness();
+    try {
+      const output = `${"a".repeat(512 * 1024)}${"z".repeat(512 * 1024)}`;
+      const expectedItem = limitAgentTimelineItemContent(toolCall({ status: "completed", output }));
+
+      const { agentId } = await resumeWithProviderHistory(harness, [
+        timelineEvent(toolCall({ status: "completed", output })),
+      ]);
+
+      expect(getTimelineItems(await harness.manager.getTimelineRows(agentId))).toEqual([
+        expectedItem,
+      ]);
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  test("bounds tool output emitted only to the live stream", async () => {
+    const harness = createHarness();
+    try {
+      const { agentId } = await createManagedSession(harness);
+      const output = `${"a".repeat(512 * 1024)}${"z".repeat(512 * 1024)}`;
+      const expectedItem = limitAgentTimelineItemContent(toolCall({ status: "completed", output }));
+
+      await harness.manager.emitLiveTimelineItem(
+        agentId,
+        toolCall({ status: "completed", output }),
+      );
+
+      const events = getTimelineStreamEvents(harness.events, agentId);
+      expect(await harness.manager.getTimelineRows(agentId)).toEqual([]);
+      expect(
+        events.map((event) => (event.type === "agent_stream" ? event.event.item : null)),
+      ).toEqual([expectedItem]);
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  test("bounds failed shell output carried in the error", async () => {
+    const harness = createHarness();
+    try {
+      const { agentId, session } = await createManagedSession(harness);
+      const content = `${"a".repeat(512 * 1024)}${"z".repeat(512 * 1024)}`;
+      const expectedItem = limitAgentTimelineItemContent(
+        toolCall({ status: "failed", error: { content } }),
+      );
+
+      session.pushEvent(timelineEvent(toolCall({ status: "failed", error: { content } })));
+      await waitForSessionEventQueue();
+
+      expect(getTimelineItems(await harness.manager.getTimelineRows(agentId))).toEqual([
+        expectedItem,
+      ]);
+    } finally {
+      harness.cleanup();
+    }
+  });
+
   test(`coalesces a same-tick assistant burst after the ${COALESCE_WINDOW_MS}ms window`, async () => {
     vi.useFakeTimers();
     const harness = createHarness();
@@ -387,29 +772,39 @@ describe("target coalesced behavior", () => {
       }
       await waitForSessionEventQueue();
 
+      // Leading edge: the first chunk is already out, the other 999 are buffered.
       await vi.advanceTimersByTimeAsync(BEFORE_COALESCE_WINDOW_MS);
-      expect(await harness.manager.getTimelineRows(agentId)).toHaveLength(0);
-      expect(getTimelineStreamEvents(harness.events, agentId)).toHaveLength(0);
+      expect(getTimelineItems(await harness.manager.getTimelineRows(agentId))).toEqual([
+        { type: "assistant_message", text: "x" },
+      ]);
+      expect(getTimelineStreamEvents(harness.events, agentId)).toHaveLength(1);
 
       await vi.advanceTimersByTimeAsync(1);
       const rows = await harness.manager.getTimelineRows(agentId);
       const events = getTimelineStreamEvents(harness.events, agentId);
 
       expect(rows).toHaveLength(1);
-      expect(events).toHaveLength(1);
-      expect(rows[0]?.item).toEqual({
-        type: "assistant_message",
-        text: "x".repeat(1000),
-      });
+      expect(events).toHaveLength(2);
+      expect(getTimelineItems(rows)).toEqual([
+        { type: "assistant_message", text: "x".repeat(1000) },
+      ]);
       expect(events.map((event) => (event.type === "agent_stream" ? event.event : null))).toEqual([
         {
           type: "timeline",
           provider: "codex",
-          item: { type: "assistant_message", text: "x".repeat(1000) },
+          item: { type: "assistant_message", text: "x" },
+        },
+        {
+          type: "timeline",
+          provider: "codex",
+          item: { type: "assistant_message", text: "x".repeat(999) },
         },
       ]);
-      expectContiguousRowSeqs(rows, [1]);
-      expectContiguousLiveSeqs(events, [1]);
+      expectContiguousRowSeqs(rows, [1, 2]);
+      expectContiguousLiveSeqs(events, [1, 2]);
+      expect(getProjectedTimelineItems(rows)).toEqual([
+        { type: "assistant_message", text: "x".repeat(1000) },
+      ]);
     } finally {
       harness.cleanup();
     }
@@ -431,9 +826,12 @@ describe("target coalesced behavior", () => {
       const events = getTimelineStreamEvents(harness.events, agentId);
 
       expect(getTimelineItems(rows)).toEqual([{ type: "reasoning", text: "r".repeat(100) }]);
-      expect(events).toHaveLength(1);
-      expectContiguousRowSeqs(rows, [1]);
-      expectContiguousLiveSeqs(events, [1]);
+      expect(events).toHaveLength(2);
+      expectContiguousRowSeqs(rows, [1, 2]);
+      expectContiguousLiveSeqs(events, [1, 2]);
+      expect(getProjectedTimelineItems(rows)).toEqual([
+        { type: "reasoning", text: "r".repeat(100) },
+      ]);
     } finally {
       harness.cleanup();
     }
@@ -452,20 +850,26 @@ describe("target coalesced behavior", () => {
       session.pushEvent(timelineEvent(runningToolCall));
       await waitForSessionEventQueue();
 
-      expect(await harness.manager.getTimelineRows(agentId)).toHaveLength(0);
-      expect(getTimelineStreamEvents(harness.events, agentId)).toHaveLength(0);
+      // Only the leading chunk is out; the running tool call stays buffered with
+      // the rest of the text rather than forcing an early flush.
+      expect(getTimelineItems(await harness.manager.getTimelineRows(agentId))).toEqual([
+        { type: "assistant_message", text: "a" },
+      ]);
+      expect(getTimelineStreamEvents(harness.events, agentId)).toHaveLength(1);
 
       await vi.advanceTimersByTimeAsync(COALESCE_WINDOW_MS);
       expect(getTimelineItems(await harness.manager.getTimelineRows(agentId))).toEqual([
         { type: "assistant_message", text: "a".repeat(500) },
         runningToolCall,
       ]);
-      expectContiguousLiveSeqs(getTimelineStreamEvents(harness.events, agentId), [1, 2]);
+      expectContiguousLiveSeqs(getTimelineStreamEvents(harness.events, agentId), [1, 2, 3]);
 
       for (let i = 0; i < 500; i++) {
         session.pushEvent(assistant("b"));
       }
       await waitForSessionEventQueue();
+      // The "b" burst arrives inside the window that just flushed, so it gets no
+      // leading flush of its own and coalesces whole.
       await vi.advanceTimersByTimeAsync(BEFORE_COALESCE_WINDOW_MS);
       expect(await harness.manager.getTimelineRows(agentId)).toHaveLength(2);
 
@@ -478,8 +882,13 @@ describe("target coalesced behavior", () => {
         runningToolCall,
         { type: "assistant_message", text: "b".repeat(500) },
       ]);
-      expectContiguousRowSeqs(rows, [1, 2, 3]);
-      expectContiguousLiveSeqs(events, [1, 2, 3]);
+      expectContiguousRowSeqs(rows, [1, 2, 3, 4]);
+      expectContiguousLiveSeqs(events, [1, 2, 3, 4]);
+      expect(getProjectedTimelineItems(rows)).toEqual([
+        { type: "assistant_message", text: "a".repeat(500) },
+        runningToolCall,
+        { type: "assistant_message", text: "b".repeat(500) },
+      ]);
     } finally {
       harness.cleanup();
     }
@@ -496,18 +905,24 @@ describe("target coalesced behavior", () => {
       }
       await waitForSessionEventQueue();
 
+      // The leading edge flushes the first snapshot; the remaining 199 collapse to
+      // the latest one. Both carry the same callId, so the projection folds them
+      // into a single tool call row.
       await vi.advanceTimersByTimeAsync(BEFORE_COALESCE_WINDOW_MS);
-      expect(await harness.manager.getTimelineRows(agentId)).toHaveLength(0);
-      expect(getTimelineStreamEvents(harness.events, agentId)).toHaveLength(0);
+      expect(getTimelineItems(await harness.manager.getTimelineRows(agentId))).toEqual([
+        toolCall({ output: "chunk-0" }),
+      ]);
+      expect(getTimelineStreamEvents(harness.events, agentId)).toHaveLength(1);
 
       await vi.advanceTimersByTimeAsync(1);
       const rows = await harness.manager.getTimelineRows(agentId);
       const events = getTimelineStreamEvents(harness.events, agentId);
 
       expect(getTimelineItems(rows)).toEqual([toolCall({ output: "chunk-199" })]);
-      expect(events).toHaveLength(1);
-      expectContiguousRowSeqs(rows, [1]);
-      expectContiguousLiveSeqs(events, [1]);
+      expect(events).toHaveLength(2);
+      expectContiguousRowSeqs(rows, [1, 2]);
+      expectContiguousLiveSeqs(events, [1, 2]);
+      expect(getProjectedTimelineItems(rows)).toEqual([toolCall({ output: "chunk-199" })]);
     } finally {
       harness.cleanup();
     }
@@ -533,9 +948,13 @@ describe("target coalesced behavior", () => {
         toolCall({ callId: "tool-1", output: "one-b" }),
         toolCall({ callId: "tool-2", output: "two-b" }),
       ]);
-      expect(events).toHaveLength(2);
-      expectContiguousRowSeqs(rows, [1, 2]);
-      expectContiguousLiveSeqs(events, [1, 2]);
+      expect(events).toHaveLength(3);
+      expectContiguousRowSeqs(rows, [1, 2, 3]);
+      expectContiguousLiveSeqs(events, [1, 2, 3]);
+      expect(getProjectedTimelineItems(rows)).toEqual([
+        toolCall({ callId: "tool-1", output: "one-b" }),
+        toolCall({ callId: "tool-2", output: "two-b" }),
+      ]);
     } finally {
       harness.cleanup();
     }
@@ -550,7 +969,10 @@ describe("target coalesced behavior", () => {
       session.pushEvent(assistant("before"));
       session.pushEvent(timelineEvent(toolCall({ output: "running" })));
       await waitForSessionEventQueue();
-      expect(await harness.manager.getTimelineRows(agentId)).toHaveLength(0);
+      // "before" led the burst; the running tool call is still buffered.
+      expect(getTimelineItems(await harness.manager.getTimelineRows(agentId))).toEqual([
+        { type: "assistant_message", text: "before" },
+      ]);
 
       session.pushEvent(timelineEvent(toolCall({ status: "completed", output: "done" })));
       await waitForSessionEventQueue();
@@ -705,12 +1127,18 @@ describe("target coalesced behavior", () => {
 
       expect(getTimelineItems(firstRows)).toEqual([{ type: "assistant_message", text: "aa" }]);
       expect(getTimelineItems(secondRows)).toEqual([{ type: "assistant_message", text: "bb" }]);
-      expect(firstEvents).toHaveLength(1);
-      expect(secondEvents).toHaveLength(1);
-      expectContiguousRowSeqs(firstRows, [1]);
-      expectContiguousRowSeqs(secondRows, [1]);
-      expectContiguousLiveSeqs(firstEvents, [1]);
-      expectContiguousLiveSeqs(secondEvents, [1]);
+      expect(firstEvents).toHaveLength(2);
+      expect(secondEvents).toHaveLength(2);
+      expectContiguousRowSeqs(firstRows, [1, 2]);
+      expectContiguousRowSeqs(secondRows, [1, 2]);
+      expectContiguousLiveSeqs(firstEvents, [1, 2]);
+      expectContiguousLiveSeqs(secondEvents, [1, 2]);
+      expect(getProjectedTimelineItems(firstRows)).toEqual([
+        { type: "assistant_message", text: "aa" },
+      ]);
+      expect(getProjectedTimelineItems(secondRows)).toEqual([
+        { type: "assistant_message", text: "bb" },
+      ]);
       rmSync(secondWorkdir, { recursive: true, force: true });
     } finally {
       harness.cleanup();
@@ -731,10 +1159,7 @@ describe("target coalesced behavior", () => {
       const rows = await harness.manager.getTimelineRows(agentId);
       const events = getTimelineStreamEvents(harness.events, agentId);
 
-      expect(getTimelineItems(rows)).toEqual([
-        { type: "assistant_message", text: "codex" },
-        { type: "assistant_message", text: "claude" },
-      ]);
+      expect(getTimelineItems(rows)).toEqual([{ type: "assistant_message", text: "codexclaude" }]);
       expect(events.map((event) => (event.type === "agent_stream" ? event.event : null))).toEqual([
         { type: "timeline", provider: "codex", item: { type: "assistant_message", text: "codex" } },
         {
@@ -805,10 +1230,14 @@ describe("target coalesced behavior", () => {
       const rows = await harness.manager.getTimelineRows(agentId);
       const events = getTimelineStreamEvents(harness.events, agentId);
 
+      // The empty chunk is dropped before the coalescer, so " " leads the burst.
       expect(getTimelineItems(rows)).toEqual([{ type: "assistant_message", text: " \n\tdone" }]);
-      expect(events).toHaveLength(1);
-      expectContiguousRowSeqs(rows, [1]);
-      expectContiguousLiveSeqs(events, [1]);
+      expect(events).toHaveLength(2);
+      expectContiguousRowSeqs(rows, [1, 2]);
+      expectContiguousLiveSeqs(events, [1, 2]);
+      expect(getProjectedTimelineItems(rows)).toEqual([
+        { type: "assistant_message", text: " \n\tdone" },
+      ]);
     } finally {
       harness.cleanup();
     }
@@ -868,6 +1297,81 @@ describe("target coalesced behavior", () => {
       } finally {
         harness.cleanup();
       }
+    }
+  });
+
+  test.each(["turn_completed", "turn_failed", "turn_canceled"] as const)(
+    "%s waits for the final chunk an asynchronous timeline is still committing",
+    async (terminalType) => {
+      const harness = createHarness({ timeline: new AgentTimeline(new DeferredTimelineBackend()) });
+      try {
+        const { agentId, session } = await createManagedSession(harness);
+
+        session.pushEvent(assistant("final chunk", "codex", "turn"));
+        session.pushEvent(terminalEvent(terminalType, "turn"));
+
+        const streamTypes = () =>
+          getStreamEvents(harness.events, agentId).map((event) =>
+            event.type === "agent_stream" ? event.event.type : event.type,
+          );
+        await expect.poll(streamTypes).toContain(terminalType);
+        const streamEvents = getStreamEvents(harness.events, agentId);
+        expect(streamEvents[0]).toMatchObject({
+          event: { type: "timeline", item: { type: "assistant_message", text: "final chunk" } },
+          seq: 1,
+        });
+        expect(streamTypes().indexOf(terminalType)).toBeGreaterThan(0);
+      } finally {
+        await harness.manager.flush();
+        harness.cleanup();
+      }
+    },
+  );
+
+  test("a final chunk the timeline fails to commit surfaces a history error after the turn", async () => {
+    const backend = new DeferredTimelineBackend();
+    const logs: Array<Record<string, unknown>> = [];
+    const harness = createHarness({
+      timeline: new AgentTimeline(backend),
+      logger: pino({ level: "error" }, { write: (line: string) => logs.push(JSON.parse(line)) }),
+    });
+    try {
+      const { agentId, session } = await createManagedSession(harness);
+      session.pushEvent(assistant("earlier chunk", "codex", "earlier"));
+      session.pushEvent(terminalEvent("turn_completed", "earlier"));
+      await expect.poll(() => getTimelineStreamEvents(harness.events, agentId)).toHaveLength(1);
+      await harness.manager.flush();
+      session.pushEvent({ type: "turn_started", provider: "codex", turnId: "turn" });
+      await expect.poll(() => harness.manager.getAgent(agentId)?.lifecycle).toBe("running");
+      backend.failNextAppend = true;
+      session.pushEvent(assistant("final chunk", "codex", "turn"));
+      session.pushEvent(terminalEvent("turn_completed", "turn"));
+
+      const completions = () =>
+        getStreamEvents(harness.events, agentId).filter(
+          (event) => event.type === "agent_stream" && event.event.type === "turn_completed",
+        );
+      await expect.poll(completions).toHaveLength(2);
+      await harness.manager.flush();
+      expect(harness.manager.getAgent(agentId)).toMatchObject({
+        lifecycle: "error",
+        lastError: "Conversation history could not be saved: disk full",
+        attention: { requiresAttention: true, attentionReason: "error" },
+      });
+      const earlier = { type: "assistant_message", text: "earlier chunk" };
+      expect(getTimelineStreamEvents(harness.events, agentId)).toEqual([
+        expect.objectContaining({ event: expect.objectContaining({ item: earlier }) }),
+      ]);
+      expect(getTimelineItems(await harness.manager.getTimelineRows(agentId))).toEqual([earlier]);
+      expect(logs).toContainEqual(
+        expect.objectContaining({
+          msg: "Failed to record timeline item",
+          agentId,
+          err: expect.objectContaining({ message: "disk full" }),
+        }),
+      );
+    } finally {
+      harness.cleanup();
     }
   });
 
@@ -999,11 +1503,14 @@ describe("target coalesced behavior", () => {
       expect(getTimelineItems(rows)).toEqual([
         { type: "assistant_message", text: "abc" },
         TOOL_CALL,
+      ]);
+      expect(timelineEvents).toHaveLength(4);
+      expectContiguousRowSeqs(rows, [1, 2, 3, 4]);
+      expectContiguousLiveSeqs(timelineEvents, [1, 2, 3, 4]);
+      expect(getProjectedTimelineItems(rows)).toEqual([
+        { type: "assistant_message", text: "abc" },
         TOOL_CALL,
       ]);
-      expect(timelineEvents).toHaveLength(3);
-      expectContiguousRowSeqs(rows, [1, 2, 3]);
-      expectContiguousLiveSeqs(timelineEvents, [1, 2, 3]);
     } finally {
       idempotencyHarness.cleanup();
     }
@@ -1032,9 +1539,8 @@ describe("target coalesced behavior", () => {
       session.pushEvent(assistant("A"));
       await waitForSessionEventQueue();
 
-      await vi.advanceTimersByTimeAsync(COALESCE_WINDOW_MS);
-      await waitForSessionEventQueue();
-
+      // "A" flushes on the leading edge; the chunk the subscriber pushes during
+      // that flush must land in the next window, not corrupt this one.
       const rowsAfterFirstFlush = await reentryHarness.manager.getTimelineRows(agentId);
       expect(getTimelineItems(rowsAfterFirstFlush)).toEqual([
         { type: "assistant_message", text: "A" },
@@ -1047,8 +1553,7 @@ describe("target coalesced behavior", () => {
       const rowsAfterSecondFlush = await reentryHarness.manager.getTimelineRows(agentId);
       const timelineEvents = getTimelineStreamEvents(reentryHarness.events, agentId);
       expect(getTimelineItems(rowsAfterSecondFlush)).toEqual([
-        { type: "assistant_message", text: "A" },
-        { type: "assistant_message", text: "B" },
+        { type: "assistant_message", text: "AB" },
       ]);
       expect(timelineEvents).toHaveLength(2);
       expectContiguousRowSeqs(rowsAfterSecondFlush, [1, 2]);
@@ -1066,49 +1571,53 @@ describe("target coalesced behavior", () => {
       const { agentId, session } = await createManagedSession(harness);
 
       session.pushEvent(assistant("flush"));
+      session.pushEvent(assistant("-pending"));
       await waitForSessionEventQueue();
 
-      expect(await harness.manager.getTimelineRows(agentId)).toHaveLength(0);
+      // "flush" left on the leading edge; "-pending" is what manager.flush() drains.
+      expect(getTimelineItems(await harness.manager.getTimelineRows(agentId))).toEqual([
+        { type: "assistant_message", text: "flush" },
+      ]);
       await harness.manager.flush();
 
       const rows = await harness.manager.getTimelineRows(agentId);
       const events = getTimelineStreamEvents(harness.events, agentId);
-      expect(getTimelineItems(rows)).toEqual([{ type: "assistant_message", text: "flush" }]);
-      expect(events).toHaveLength(1);
+      expect(getTimelineItems(rows)).toEqual([
+        { type: "assistant_message", text: "flush-pending" },
+      ]);
+      expect(events).toHaveLength(2);
 
       await vi.advanceTimersByTimeAsync(100);
       expect(await harness.manager.getTimelineRows(agentId)).toHaveLength(1);
-      expect(getTimelineStreamEvents(harness.events, agentId)).toHaveLength(1);
+      expect(getTimelineStreamEvents(harness.events, agentId)).toHaveLength(2);
     } finally {
       harness.cleanup();
     }
   });
 
-  test("history hydration is uncoalesced and immediate", async () => {
+  test("history import projects immediately without waiting for a streaming window", async () => {
     vi.useFakeTimers();
     const harness = createHarness();
     try {
-      const { agentId, session } = await createManagedSession(harness);
-      session.setHistory([assistant("a1"), assistant("a2"), reasoning("r1"), reasoning("r2")]);
-
-      await harness.manager.hydrateTimelineFromProvider(agentId);
+      const { agentId } = await resumeWithProviderHistory(harness, [
+        assistant("a1"),
+        assistant("a2"),
+        reasoning("r1"),
+        reasoning("r2"),
+      ]);
 
       const rows = await harness.manager.getTimelineRows(agentId);
       expect(getTimelineItems(rows)).toEqual([
-        { type: "assistant_message", text: "a1" },
-        { type: "assistant_message", text: "a2" },
-        { type: "reasoning", text: "r1" },
-        { type: "reasoning", text: "r2" },
+        { type: "assistant_message", text: "a1a2" },
+        { type: "reasoning", text: "r1r2" },
       ]);
       expectContiguousRowSeqs(rows, [1, 2, 3, 4]);
       expect(getTimelineStreamEvents(harness.events, agentId)).toHaveLength(0);
 
       await vi.advanceTimersByTimeAsync(100);
       expect(getTimelineItems(await harness.manager.getTimelineRows(agentId))).toEqual([
-        { type: "assistant_message", text: "a1" },
-        { type: "assistant_message", text: "a2" },
-        { type: "reasoning", text: "r1" },
-        { type: "reasoning", text: "r2" },
+        { type: "assistant_message", text: "a1a2" },
+        { type: "reasoning", text: "r1r2" },
       ]);
     } finally {
       harness.cleanup();
@@ -1131,11 +1640,24 @@ describe("target coalesced behavior", () => {
 
       await expect(firstEvent).resolves.toEqual({
         done: false,
+        value: { type: "turn_started", provider: "codex", turnId: "turn-1" },
+      });
+      await expect(stream.next()).resolves.toEqual({
+        done: false,
         value: {
           type: "timeline",
           provider: "codex",
           turnId: "turn-1",
-          item: { type: "assistant_message", text: "hello world" },
+          item: { type: "assistant_message", text: "hello " },
+        },
+      });
+      await expect(stream.next()).resolves.toEqual({
+        done: false,
+        value: {
+          type: "timeline",
+          provider: "codex",
+          turnId: "turn-1",
+          item: { type: "assistant_message", text: "world" },
         },
       });
       await expect(stream.next()).resolves.toEqual({
@@ -1147,16 +1669,34 @@ describe("target coalesced behavior", () => {
       const rows = await harness.manager.getTimelineRows(agentId);
       const streamEvents = getStreamEvents(harness.events, agentId);
       expect(getTimelineItems(rows)).toEqual([{ type: "assistant_message", text: "hello world" }]);
+      expect(getProjectedTimelineItems(rows)).toEqual([
+        { type: "assistant_message", text: "hello world" },
+      ]);
       expect(streamEvents[0]).toMatchObject({
         type: "agent_stream",
-        event: {
-          type: "timeline",
-          item: { type: "assistant_message", text: "hello world" },
-        },
+        event: { type: "turn_started", provider: "codex", turnId: "turn-1" },
       });
       expect(streamEvents[1]).toMatchObject({
         type: "agent_stream",
-        event: { type: "turn_completed" },
+        event: {
+          type: "timeline",
+          provider: "codex",
+          turnId: "turn-1",
+          item: { type: "assistant_message", text: "hello " },
+        },
+      });
+      expect(streamEvents[2]).toMatchObject({
+        type: "agent_stream",
+        event: {
+          type: "timeline",
+          provider: "codex",
+          turnId: "turn-1",
+          item: { type: "assistant_message", text: "world" },
+        },
+      });
+      expect(streamEvents[3]).toMatchObject({
+        type: "agent_stream",
+        event: { type: "turn_completed", provider: "codex", turnId: "turn-1" },
       });
     } finally {
       harness.cleanup();
@@ -1184,10 +1724,15 @@ describe("target coalesced behavior", () => {
         { type: "reasoning", text: "r1r2" },
         { type: "assistant_message", text: "b1b2" },
       ]);
-      expectContiguousRowSeqs(rows, [1, 2, 3]);
+      expectContiguousRowSeqs(rows, [1, 2, 3, 4]);
       const timelineEvents = getTimelineStreamEvents(harness.events, agentId);
-      expect(timelineEvents).toHaveLength(3);
-      expectContiguousLiveSeqs(timelineEvents, [1, 2, 3]);
+      expect(timelineEvents).toHaveLength(4);
+      expectContiguousLiveSeqs(timelineEvents, [1, 2, 3, 4]);
+      expect(getProjectedTimelineItems(rows)).toEqual([
+        { type: "assistant_message", text: "a1a2" },
+        { type: "reasoning", text: "r1r2" },
+        { type: "assistant_message", text: "b1b2" },
+      ]);
 
       await vi.advanceTimersByTimeAsync(100);
       expect(getTimelineItems(await harness.manager.getTimelineRows(agentId))).toEqual([
@@ -1195,7 +1740,7 @@ describe("target coalesced behavior", () => {
         { type: "reasoning", text: "r1r2" },
         { type: "assistant_message", text: "b1b2" },
       ]);
-      expect(getTimelineStreamEvents(harness.events, agentId)).toHaveLength(3);
+      expect(getTimelineStreamEvents(harness.events, agentId)).toHaveLength(4);
     } finally {
       harness.cleanup();
     }

@@ -1,8 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DaemonServerInfo } from "@/stores/session-store";
-import type { AudioEngine } from "@/voice/audio-engine-types";
+import type { AudioEngine } from "@/audio";
 import { createVoiceRuntime, type VoiceSessionAdapter } from "@/voice/voice-runtime";
+import { loadThinkingCue } from "@/voice/thinking-cue";
 import { REALTIME_VOICE_VAD_CONFIG } from "@/voice/realtime-voice-config";
+
+const CUE_MIME_TYPE = "audio/pcm;rate=16000;bits=16";
+const THINKING_TONE_MIN_SILENCE_MS = 1500;
+const SEGMENT_MIME_TYPE = "audio/pcm;rate=24000;bits=16";
+
+// Resolved before fake timers install so cue loading never waits on real module IO.
+const preloadedCue = await loadThinkingCue();
+const loadPreloadedCue = async () => preloadedCue;
 
 function createAudioEngineMock(): AudioEngine {
   return {
@@ -67,14 +76,16 @@ function createRuntime(options?: {
   getServerInfo?: (serverId: string) => DaemonServerInfo | null;
 }) {
   const engine = options?.engine ?? createAudioEngineMock();
+  const deactivateKeepAwake = vi.fn().mockResolvedValue(undefined);
   const runtime = createVoiceRuntime({
     engine,
     getServerInfo: options?.getServerInfo ?? (() => createServerInfo()),
     activateKeepAwake: vi.fn().mockResolvedValue(undefined),
-    deactivateKeepAwake: vi.fn().mockResolvedValue(undefined),
+    deactivateKeepAwake,
+    loadThinkingCue: loadPreloadedCue,
   });
 
-  return { runtime, engine };
+  return { runtime, engine, deactivateKeepAwake };
 }
 
 describe("voice runtime", () => {
@@ -252,10 +263,11 @@ describe("voice runtime", () => {
     runtime.onAssistantAudioFinished("server-1");
 
     expect(runtime.getSnapshot().phase).toBe("waiting");
+    await vi.advanceTimersByTimeAsync(THINKING_TONE_MIN_SILENCE_MS);
     expect(engine.play).toHaveBeenCalled();
   });
 
-  it("starts the thinking tone when an agent turn begins before playback", async () => {
+  it("starts the thinking tone once the wait for a reply outlasts an inter-segment gap", async () => {
     const adapter = createSessionAdapter();
     const { runtime, engine } = createRuntime();
     runtime.registerSession(adapter);
@@ -264,6 +276,10 @@ describe("voice runtime", () => {
     runtime.onTurnEvent("server-1", "agent-1", "turn_started");
 
     expect(runtime.getSnapshot().phase).toBe("waiting");
+    await vi.advanceTimersByTimeAsync(THINKING_TONE_MIN_SILENCE_MS - 1);
+    expect(engine.play).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1);
     expect(engine.play).toHaveBeenCalled();
   });
 
@@ -284,6 +300,7 @@ describe("voice runtime", () => {
     runtime.onTurnEvent("server-1", "agent-1", "turn_started");
 
     expect(runtime.getSnapshot().phase).toBe("waiting");
+    await vi.advanceTimersByTimeAsync(THINKING_TONE_MIN_SILENCE_MS);
     expect(engine.play).toHaveBeenCalledTimes(1);
     vi.mocked(engine.stop).mockClear();
     vi.mocked(engine.clearQueue).mockClear();
@@ -297,10 +314,58 @@ describe("voice runtime", () => {
 
     runtime.onServerSpeechStateChanged("server-1", true);
 
-    expect(engine.stop).toHaveBeenCalledTimes(1);
-    expect(engine.clearQueue).toHaveBeenCalledTimes(1);
+    expect(engine.stop).not.toHaveBeenCalled();
+    expect(engine.clearQueue).not.toHaveBeenCalled();
+    expect(vi.mocked(engine.play).mock.calls[0][1]?.aborted).toBe(true);
 
     resolvePlay(0.1);
+  });
+
+  it("does not play the thinking tone in the gap between two segments of one reply", async () => {
+    const adapter = createSessionAdapter();
+    const engine = createAudioEngineMock();
+    const played: string[] = [];
+    vi.mocked(engine.play).mockImplementation(async (source: { type: string }) => {
+      played.push(source.type);
+      return 0.1;
+    });
+    const { runtime } = createRuntime({ engine });
+    runtime.registerSession(adapter);
+
+    await runtime.startVoice("server-1", "agent-1");
+    runtime.onTurnEvent("server-1", "agent-1", "turn_started");
+
+    runtime.handleAudioOutput(
+      "server-1",
+      createAudioPayload({
+        id: "seg-1-chunk-0",
+        groupId: "seg-1",
+        chunkIndex: 0,
+        isLastChunk: true,
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(runtime.getSnapshot().phase).toBe("waiting");
+    });
+
+    await vi.advanceTimersByTimeAsync(400);
+
+    runtime.handleAudioOutput(
+      "server-1",
+      createAudioPayload({
+        id: "seg-2-chunk-0",
+        groupId: "seg-2",
+        chunkIndex: 0,
+        isLastChunk: true,
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(played).toContain(SEGMENT_MIME_TYPE);
+    });
+
+    const replyStart = played.indexOf(SEGMENT_MIME_TYPE);
+    expect(replyStart).toBeGreaterThanOrEqual(0);
+    expect(played.slice(replyStart).filter((type) => type === CUE_MIME_TYPE)).toEqual([]);
   });
 
   it("returns to listening after assistant playback once the turn is complete", async () => {
@@ -310,6 +375,7 @@ describe("voice runtime", () => {
 
     await runtime.startVoice("server-1", "agent-1");
     runtime.onTurnEvent("server-1", "agent-1", "turn_started");
+    await vi.advanceTimersByTimeAsync(THINKING_TONE_MIN_SILENCE_MS);
     runtime.onAssistantAudioStarted("server-1");
     runtime.onTurnEvent("server-1", "agent-1", "turn_completed");
     runtime.onAssistantAudioFinished("server-1");
@@ -409,6 +475,103 @@ describe("voice runtime", () => {
     expect(vi.mocked(adapter.audioPlayed).mock.calls.flat()).not.toContain("chunk-1");
   });
 
+  it("keeps the composer in voice mode until cleanup completes", async () => {
+    const { runtime } = createRuntime();
+    runtime.registerSession(createSessionAdapter());
+    await runtime.startVoice("server-1", "agent-1");
+
+    const stopping = runtime.stopVoice();
+    expect(runtime.isVoiceModeForAgent("server-1", "agent-1")).toBe(true);
+    await stopping;
+    expect(runtime.isVoiceModeForAgent("server-1", "agent-1")).toBe(false);
+  });
+
+  it("clears speech telemetry as soon as shutdown begins", async () => {
+    const { runtime } = createRuntime();
+    runtime.registerSession(createSessionAdapter());
+    await runtime.startVoice("server-1", "agent-1");
+    runtime.onServerSpeechStateChanged("server-1", true);
+
+    const stopping = runtime.stopVoice();
+    runtime.onServerSpeechStateChanged("server-1", false);
+    runtime.handleCaptureVolume(0.7);
+    expect(runtime.getTelemetrySnapshot()).toMatchObject({
+      isSpeaking: false,
+      segmentDuration: 0,
+      volume: 0,
+    });
+    await stopping;
+  });
+
+  it("ignores reconnect completion during shutdown", async () => {
+    const { runtime } = createRuntime();
+    const adapter = createSessionAdapter();
+    runtime.registerSession(adapter);
+    await runtime.startVoice("server-1", "agent-1");
+    const reconnect = Promise.withResolvers<void>();
+    const disable = Promise.withResolvers<void>();
+    adapter.setVoiceMode = (enabled) => (enabled ? reconnect.promise : disable.promise);
+    runtime.updateSessionConnection("server-1", false);
+    runtime.updateSessionConnection("server-1", true);
+
+    const stopping = runtime.stopVoice();
+    reconnect.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    runtime.handleCapturePcm(new Uint8Array(32));
+    expect(adapter.sendVoiceAudioChunk).not.toHaveBeenCalled();
+    expect(runtime.getSnapshot().isVoiceSwitching).toBe(true);
+    disable.resolve();
+    await stopping;
+  });
+
+  it("acknowledges audio without playing it during shutdown", async () => {
+    const { runtime, engine } = createRuntime();
+    const adapter = createSessionAdapter();
+    runtime.registerSession(adapter);
+    await runtime.startVoice("server-1", "agent-1");
+
+    const stopping = runtime.stopVoice();
+    runtime.handleAudioOutput(
+      "server-1",
+      createAudioPayload({
+        id: "late",
+        groupId: "group",
+        chunkIndex: 0,
+        isLastChunk: false,
+      }),
+    );
+    await stopping;
+    expect(adapter.audioPlayed).toHaveBeenCalledWith("late");
+    expect(engine.play).not.toHaveBeenCalled();
+
+    await runtime.startVoice("server-1", "agent-1");
+    runtime.handleAudioOutput(
+      "server-1",
+      createAudioPayload({
+        id: "next",
+        groupId: "next",
+        chunkIndex: 0,
+        isLastChunk: true,
+      }),
+    );
+    await vi.waitFor(() => expect(adapter.audioPlayed).toHaveBeenCalledWith("next"));
+  });
+
+  it("keeps the thinking tone silent when events arrive during shutdown", async () => {
+    const { runtime, engine } = createRuntime();
+    runtime.registerSession(createSessionAdapter());
+    await runtime.startVoice("server-1", "agent-1");
+
+    const stopping = runtime.stopVoice();
+    runtime.onTranscriptionResult("server-1", "hello");
+    runtime.onTurnEvent("server-1", "agent-1", "turn_started");
+    await stopping;
+
+    expect(runtime.getSnapshot().phase).toBe("disabled");
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(engine.play).not.toHaveBeenCalled();
+  });
+
   it("authoritatively stops and suppresses later voice audio", async () => {
     const adapter = createSessionAdapter();
     const { runtime, engine } = createRuntime();
@@ -421,6 +584,37 @@ describe("voice runtime", () => {
     expect(engine.stopCapture).toHaveBeenCalled();
     expect(runtime.getSnapshot().phase).toBe("disabled");
     expect(runtime.shouldPlayVoiceAudio("server-1")).toBe(false);
+  });
+
+  it("releases the microphone and wake lock when the daemon rejects stopping voice mode", async () => {
+    const adapter = createSessionAdapter();
+    const { runtime, engine, deactivateKeepAwake } = createRuntime();
+    runtime.registerSession(adapter);
+
+    await runtime.startVoice("server-1", "agent-1");
+    vi.mocked(adapter.setVoiceMode).mockRejectedValue(new Error("socket closed"));
+
+    await expect(runtime.stopVoice()).rejects.toThrow("socket closed");
+
+    expect(engine.stopCapture).toHaveBeenCalled();
+    expect(deactivateKeepAwake).toHaveBeenCalled();
+    expect(runtime.getSnapshot().phase).toBe("disabled");
+  });
+
+  it("rolls daemon voice mode back when capture fails after enabling it", async () => {
+    const adapter = createSessionAdapter();
+    const engine = createAudioEngineMock();
+    vi.mocked(engine.startCapture).mockRejectedValue(new Error("audio focus unavailable"));
+    const { runtime } = createRuntime({ engine });
+    runtime.registerSession(adapter);
+
+    await expect(runtime.startVoice("server-1", "agent-1")).rejects.toThrow(
+      "audio focus unavailable",
+    );
+
+    expect(adapter.setVoiceMode).toHaveBeenNthCalledWith(1, true, "agent-1");
+    expect(adapter.setVoiceMode).toHaveBeenNthCalledWith(2, false);
+    expect(runtime.getSnapshot().phase).toBe("disabled");
   });
 
   it("returns an explicit not-ready error when the adapter is missing", async () => {

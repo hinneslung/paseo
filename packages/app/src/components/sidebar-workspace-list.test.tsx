@@ -2,12 +2,19 @@
  * @vitest-environment jsdom
  */
 import { act } from "@testing-library/react";
+import {
+  createWorkspaceVisibilityPolicy,
+  partitionSidebarGroupRows,
+  resolveSidebarGroupVisibility,
+  type SidebarGroupVisibilityPolicy,
+} from "@/components/sidebar/sidebar-group-visibility";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import type { WorkspaceScriptPayload } from "@getpaseo/protocol/messages";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRoot, type Root } from "react-dom/client";
 import React from "react";
 import type { ReactElement } from "react";
+import { createProjectViewKey } from "@/projects/workspace-structure";
 
 vi.hoisted(() => {
   (globalThis as unknown as { __DEV__: boolean }).__DEV__ = false;
@@ -30,7 +37,6 @@ import {
   type SidebarProjectEntry,
 } from "@/hooks/use-sidebar-workspaces-list";
 import { useSidebarWorkspacesList } from "@/hooks/use-sidebar-workspaces-list";
-import { patchWorkspaceScripts } from "@/contexts/session-workspace-scripts";
 import {
   getHostRuntimeStore,
   type HostRuntimeController,
@@ -38,9 +44,11 @@ import {
 } from "@/runtime/host-runtime";
 import type { HostProfile } from "@/types/host-connection";
 import { useSessionStore, type WorkspaceDescriptor } from "@/stores/session-store";
+import { seedRuntimeWorkspaces } from "@/test/seed-session";
 import { useSidebarOrderStore } from "@/stores/sidebar-order-store";
 import { useWorkspaceFields } from "@/stores/session-store-hooks";
 import { useActiveWorkspaceSelection } from "@/stores/navigation-active-workspace-store";
+import { defaultHostAppearance } from "@/hosts/appearance";
 
 vi.mock("@react-native-async-storage/async-storage", () => ({
   default: {
@@ -81,6 +89,8 @@ function workspace(input: {
   scripts?: WorkspaceDescriptor["scripts"];
 }): WorkspaceDescriptor {
   return {
+    createdAt: null,
+    lastUserMessageAt: null,
     id: input.id,
     projectId: input.projectId,
     projectDisplayName: input.projectDisplayName,
@@ -144,6 +154,7 @@ function makeHost(): HostProfile {
   return {
     serverId: SERVER_ID,
     label: "Render Count Host",
+    appearance: defaultHostAppearance(),
     lifecycle: {},
     connections: [],
     preferredConnectionId: null,
@@ -152,30 +163,22 @@ function makeHost(): HostProfile {
   };
 }
 
+function setHostProfiles(hosts: HostProfile[]): void {
+  (
+    getHostRuntimeStore() as unknown as {
+      setHostsAndSync: (hosts: HostProfile[]) => void;
+    }
+  ).setHostsAndSync(hosts);
+}
+
 function initializeSidebarState(workspaces: WorkspaceDescriptor[]): void {
   act(() => {
-    getHostRuntimeStore().syncHosts([makeHost()]);
+    setHostProfiles([makeHost()]);
     useSessionStore.getState().initializeSession(SERVER_ID, null as unknown as DaemonClient);
-    useSessionStore
-      .getState()
-      .setWorkspaces(SERVER_ID, new Map(workspaces.map((entry) => [entry.id, entry])));
+    seedRuntimeWorkspaces(SERVER_ID, new Map(workspaces.map((entry) => [entry.id, entry])));
     useSessionStore.getState().setHasHydratedWorkspaces(SERVER_ID, true);
     useSidebarOrderStore.setState({
-      projectOrderByServerId: {
-        [SERVER_ID]: ["project-a", "project-b"],
-      },
-      workspaceOrderByServerAndProject: {
-        [`${SERVER_ID}::project-a`]: [
-          `${SERVER_ID}:a-main`,
-          `${SERVER_ID}:a-one`,
-          `${SERVER_ID}:a-two`,
-        ],
-        [`${SERVER_ID}::project-b`]: [
-          `${SERVER_ID}:b-main`,
-          `${SERVER_ID}:b-one`,
-          `${SERVER_ID}:b-two`,
-        ],
-      },
+      projectOrder: ["project-a", "project-b"],
     });
   });
 }
@@ -199,7 +202,7 @@ function ProjectHeaderProbe({
   project: SidebarProjectEntry;
   counts: RenderCounts;
 }): null {
-  incrementRecord(counts.headers, project.projectKey);
+  incrementRecord(counts.headers, project.viewKey);
   return null;
 }
 
@@ -235,7 +238,7 @@ function ProjectActiveProbe({
     activeSelection?.serverId === serverId &&
     project.workspaces.some((entry) => entry.workspaceId === activeSelection.workspaceId);
   void isActive;
-  incrementRecord(counts.projectSelection, project.projectKey);
+  incrementRecord(counts.projectSelection, project.viewKey);
   return null;
 }
 
@@ -258,12 +261,12 @@ function WorkspaceSelectionProbe({
 
 function SidebarFrameProbe({ counts }: { counts: RenderCounts }): ReactElement {
   counts.frame += 1;
-  const { projects } = useSidebarWorkspacesList({ serverId: SERVER_ID });
+  const { projects } = useSidebarWorkspacesList({ hostFilters: [SERVER_ID] });
 
   return (
     <>
       {projects.map((project) => (
-        <div key={project.projectKey}>
+        <div key={project.viewKey}>
           <ProjectHeaderProbe project={project} counts={counts} />
           <ProjectActiveProbe serverId={SERVER_ID} project={project} counts={counts} />
           {project.workspaces.map((entry) => (
@@ -345,11 +348,10 @@ describe("sidebar workspace render isolation", () => {
     container = null;
     act(() => {
       pathnameState.value = "/";
-      getHostRuntimeStore().syncHosts([]);
+      setHostProfiles([]);
       useSessionStore.getState().clearSession(SERVER_ID);
       useSidebarOrderStore.setState({
-        projectOrderByServerId: {},
-        workspaceOrderByServerAndProject: {},
+        projectOrder: [],
       });
     });
   });
@@ -404,35 +406,6 @@ describe("sidebar workspace render isolation", () => {
     });
   });
 
-  it("does not re-render for a deep-equal scripts patch", async () => {
-    const counts: RenderCounts = {
-      frame: 0,
-      headers: {},
-      rows: {},
-      projectSelection: {},
-      rowSelection: {},
-    };
-    ({ root, container } = await renderProbe(counts));
-
-    const applyRunningScript = (current: Parameters<typeof patchWorkspaceScripts>[0]) =>
-      patchWorkspaceScripts(current, {
-        workspaceId: "a-main",
-        scripts: [{ ...runningScript }],
-      });
-
-    act(() => {
-      useSessionStore.getState().setWorkspaces(SERVER_ID, applyRunningScript);
-    });
-
-    expect(counts).toEqual({
-      frame: 0,
-      headers: {},
-      rows: {},
-      projectSelection: {},
-      rowSelection: {},
-    });
-  });
-
   it("updates active selection probes from the active workspace route", async () => {
     const counts: RenderCounts = {
       frame: 0,
@@ -456,8 +429,8 @@ describe("sidebar workspace render isolation", () => {
 
     expect(counts.frame).toBe(1);
     expect(counts.projectSelection).toEqual({
-      "project-a": 1,
-      "project-b": 1,
+      [createProjectViewKey({ kind: "equivalence", projectKey: "project-a" })]: 1,
+      [createProjectViewKey({ kind: "equivalence", projectKey: "project-b" })]: 1,
     });
     expect(counts.rowSelection).toEqual({
       "a-main": 1,
@@ -467,5 +440,217 @@ describe("sidebar workspace render isolation", () => {
       "b-one": 1,
       "b-two": 1,
     });
+  });
+});
+
+describe("sidebar group visibility", () => {
+  const entries = (statuses: WorkspaceDescriptor["status"][]) =>
+    statuses.map((status, index) =>
+      createSidebarWorkspaceEntry({
+        serverId: SERVER_ID,
+        workspace: workspace({
+          id: `row-${index + 1}`,
+          projectId: "project-a",
+          projectDisplayName: "Project A",
+          name: `Row ${index + 1}`,
+          status,
+        }),
+      }),
+    );
+  type EntryItem = ReturnType<typeof createSidebarWorkspaceEntry>;
+  const policy: SidebarGroupVisibilityPolicy<EntryItem> = {
+    kind: "workspaces",
+    getStatusBucket: (entry) => entry.statusBucket,
+  };
+  const selectRows = (
+    items: readonly EntryItem[],
+    options?: {
+      expanded?: boolean;
+      collapsed?: boolean;
+      policy?: SidebarGroupVisibilityPolicy<EntryItem>;
+    },
+  ) => {
+    const partitioned = partitionSidebarGroupRows({
+      items,
+      collapsed: options?.collapsed ?? false,
+      expanded: options?.expanded ?? false,
+      policy: options?.policy ?? policy,
+      toRow: (entry) => ({ key: entry.workspaceKey, entry }),
+      order: null,
+      listTestID: "list",
+      moreTestID: "more",
+    });
+    return resolveSidebarGroupVisibility(partitioned, null);
+  };
+  const names = (items: readonly { entry: EntryItem }[]) =>
+    items.map((item) => item.entry.workspaceId);
+
+  it.each([0, 7, 8])("limits %i Done rows to seven", (count) => {
+    const items = entries(Array(count).fill("done"));
+    const result = selectRows(items);
+    expect(result.items.map((row) => row.entry)).toEqual(items.slice(0, 7));
+    expect(result.more !== null).toBe(count > 7);
+  });
+
+  it.each(["needs_input", "failed", "attention", "running"] as const)(
+    "keeps row twelve visible for %s without filling gaps",
+    (status) => {
+      const items = entries([...Array(11).fill("done"), status]);
+      const result = selectRows(items);
+      expect(names(result.items)).toEqual([
+        "row-1",
+        "row-2",
+        "row-3",
+        "row-4",
+        "row-5",
+        "row-6",
+        "row-7",
+        "row-12",
+      ]);
+      expect(result.items[7]?.entry).toBe(items[11]);
+      expect(result.more).not.toBeNull();
+    },
+  );
+
+  it("treats placements without a hydrated entry as Done", () => {
+    const items = entries([...Array(8).fill("done"), "running", "done"]);
+    const hydrated = new Map(items.slice(0, 9).map((item) => [item.workspaceKey, item]));
+    for (const entriesByKey of [new Map(), hydrated]) {
+      const result = selectRows(items, { policy: createWorkspaceVisibilityPolicy(entriesByKey) });
+      expect(result.more).not.toBeNull();
+      expect(names(result.items)).toEqual(
+        entriesByKey.size === 0
+          ? items.slice(0, 7).map((item) => item.workspaceId)
+          : [...items.slice(0, 7).map((item) => item.workspaceId), "row-9"],
+      );
+    }
+  });
+
+  it("shows eight active rows once with no redundant toggle", () => {
+    const items = entries([
+      "running",
+      "needs_input",
+      "attention",
+      "failed",
+      "running",
+      "attention",
+      "needs_input",
+      "failed",
+    ]);
+    const result = selectRows(items);
+    expect(result.items.map((row) => row.entry)).toEqual(items);
+    expect(result.more).toBeNull();
+  });
+
+  it("recomputes current ordered membership and retains reveal through status, order and size changes", () => {
+    const items = entries([
+      ...Array(7).fill("done"),
+      "running",
+      "done",
+      "failed",
+      "done",
+      "attention",
+    ]);
+    const select = (rows: typeof items, expanded: boolean) => selectRows(rows, { expanded });
+    expect(names(select(items, false).items)).toEqual([
+      "row-1",
+      "row-2",
+      "row-3",
+      "row-4",
+      "row-5",
+      "row-6",
+      "row-7",
+      "row-8",
+      "row-10",
+      "row-12",
+    ]);
+    expect(select(items, true).items.map((row) => row.entry)).toEqual(items);
+    expect(
+      select(
+        items.map((item) => ({ ...item, statusBucket: "running" })),
+        true,
+      ).more,
+    ).toBeNull();
+    expect(select(items.slice(0, 3), true).more).toBeNull();
+    expect(select(items.toReversed(), true).items.map((row) => row.entry)).toEqual(
+      items.toReversed(),
+    );
+    expect(names(select(items.toReversed(), false).items)).toEqual([
+      "row-12",
+      "row-11",
+      "row-10",
+      "row-9",
+      "row-8",
+      "row-7",
+      "row-6",
+    ]);
+    const newest = { ...items[0], workspaceId: "new", workspaceKey: "srv:new" };
+    const withNewest = select([newest, ...items], false);
+    expect(withNewest.items[0]?.entry).toBe(newest);
+    expect(withNewest.items).toHaveLength(10);
+  });
+
+  it("follows effective pending creation, recovery and agent activity without changing Created order", () => {
+    const items = entries(Array(12).fill("done"));
+    const descriptor = workspace({
+      id: "row-12",
+      projectId: "project-a",
+      projectDisplayName: "Project A",
+      name: "Row 12",
+    });
+    const pending = {
+      draftId: "draft",
+      serverId: SERVER_ID,
+      workspaceId: descriptor.id,
+      agentId: null,
+      clientMessageId: "message",
+      text: "Create",
+      timestamp: 1234,
+      lifecycle: "active" as const,
+    };
+    const selectWithLast = (last: (typeof items)[number]) =>
+      selectRows([...items.slice(0, 11), last]);
+    expect(selectWithLast(items[11]).items).toHaveLength(7);
+    const creating = createSidebarWorkspaceEntry({
+      serverId: SERVER_ID,
+      workspace: descriptor,
+      pendingCreateAttempts: { draft: pending },
+    });
+    expect(creating.statusBucket).toBe("running");
+    expect(names(selectWithLast(creating).items)).toEqual([
+      ...items.slice(0, 7).map((item) => item.workspaceId),
+      "row-12",
+    ]);
+    const abandoned = createSidebarWorkspaceEntry({
+      serverId: SERVER_ID,
+      workspace: descriptor,
+      pendingCreateAttempts: { draft: { ...pending, lifecycle: "abandoned" } },
+    });
+    expect(selectWithLast(abandoned).items).toHaveLength(7);
+    for (const status of ["running", "attention", "needs_input", "failed", "done"] as const) {
+      const last = createSidebarWorkspaceEntry({
+        serverId: SERVER_ID,
+        workspace: descriptor,
+        workspaceAgentActivity: new Map([
+          [descriptor.id, { agentId: "agent", status, enteredAt: null }],
+        ]),
+      });
+      expect(last.statusBucket).toBe(status);
+      expect(names(selectWithLast(last).items)).toEqual(
+        status === "done"
+          ? items.slice(0, 7).map((item) => item.workspaceId)
+          : [...items.slice(0, 7).map((item) => item.workspaceId), "row-12"],
+      );
+    }
+  });
+
+  it("preserves the twenty-row pinned policy regardless of status", () => {
+    const items = entries(Array(21).fill("running"));
+    const pinnedPolicy = { kind: "pinned" as const };
+    const collapsed = selectRows(items, { policy: pinnedPolicy });
+    expect(collapsed.items.map((row) => row.entry)).toEqual(items.slice(0, 20));
+    expect(collapsed.more).not.toBeNull();
+    const expanded = selectRows(items, { expanded: true, policy: pinnedPolicy });
+    expect(expanded.items.map((row) => row.entry)).toEqual(items);
   });
 });

@@ -4,11 +4,10 @@ import type { SpeechToTextProvider, TextToSpeechProvider } from "../../speech-pr
 import type { RequestedSpeechProviders } from "../../speech-types.js";
 import type { TurnDetectionProvider } from "../../turn-detection-provider.js";
 import {
-  DEFAULT_OPENAI_REALTIME_TRANSCRIPTION_MODEL,
   DEFAULT_OPENAI_TTS_MODEL,
   type OpenAiSpeechProviderConfig,
+  type OpenAiSttFeature,
 } from "./config.js";
-import { OpenAIRealtimeTranscriptionSession } from "./realtime-transcription-session.js";
 import { OpenAISTT } from "./stt.js";
 import { OpenAITTS } from "./tts.js";
 
@@ -34,11 +33,11 @@ export interface SpeechServices {
 function resolveOpenAiCredentials(
   openaiConfig: OpenAiSpeechProviderConfig | undefined,
 ): OpenAiCredentialState {
-  const openaiApiKey = openaiConfig?.apiKey;
+  const sttApiKey = openaiConfig?.stt?.apiKey;
   return {
-    openaiSttApiKey: openaiConfig?.stt?.apiKey ?? openaiApiKey,
-    openaiTtsApiKey: openaiConfig?.tts?.apiKey ?? openaiApiKey,
-    openaiDictationApiKey: openaiApiKey,
+    openaiSttApiKey: sttApiKey,
+    openaiTtsApiKey: openaiConfig?.tts?.apiKey,
+    openaiDictationApiKey: openaiConfig?.dictationStt?.apiKey,
   };
 }
 
@@ -99,13 +98,16 @@ export function validateOpenAiCredentialRequirements(params: {
   }
 }
 
-function createOpenAiStt(
-  apiKey: string,
-  openaiConfig: OpenAiSpeechProviderConfig | undefined,
-  logger: Logger,
-): SpeechToTextProvider {
-  const { apiKey: _sttApiKey, ...sttConfig } = openaiConfig?.stt ?? {};
-  return new OpenAISTT({ apiKey, ...sttConfig }, logger);
+function createOpenAiStt(params: {
+  apiKey: string;
+  openaiConfig: OpenAiSpeechProviderConfig | undefined;
+  feature: OpenAiSttFeature;
+  logger: Logger;
+}): SpeechToTextProvider {
+  const site =
+    params.feature === "dictation" ? params.openaiConfig?.dictationStt : params.openaiConfig?.stt;
+  const { apiKey: _sttApiKey, ...sttConfig } = site ?? {};
+  return new OpenAISTT({ apiKey: params.apiKey, ...sttConfig }, params.logger);
 }
 
 function createOpenAiTts(
@@ -124,25 +126,6 @@ function createOpenAiTts(
     },
     logger,
   );
-}
-
-function createOpenAiDictationService(
-  apiKey: string,
-  openaiConfig: OpenAiSpeechProviderConfig | undefined,
-): SpeechToTextProvider {
-  return {
-    id: "openai",
-    createSession: ({ logger: sessionLogger, language, prompt }) =>
-      new OpenAIRealtimeTranscriptionSession({
-        apiKey,
-        logger: sessionLogger,
-        transcriptionModel:
-          openaiConfig?.realtimeTranscriptionModel ?? DEFAULT_OPENAI_REALTIME_TRANSCRIPTION_MODEL,
-        ...(language ? { language } : {}),
-        ...(prompt ? { prompt } : {}),
-        turnDetection: null,
-      }),
-  };
 }
 
 export function initializeOpenAiSpeechServices(params: {
@@ -178,7 +161,12 @@ export function initializeOpenAiSpeechServices(params: {
     logger.info("OpenAI speech provider initialized");
 
     if (needsOpenAiStt && openAiCredentials.openaiSttApiKey) {
-      sttService = createOpenAiStt(openAiCredentials.openaiSttApiKey, openaiConfig, logger);
+      sttService = createOpenAiStt({
+        apiKey: openAiCredentials.openaiSttApiKey,
+        openaiConfig,
+        feature: "voiceMode",
+        logger,
+      });
     }
 
     if (needsOpenAiTts && openAiCredentials.openaiTtsApiKey) {
@@ -186,10 +174,12 @@ export function initializeOpenAiSpeechServices(params: {
     }
 
     if (needsOpenAiDictation && openAiCredentials.openaiDictationApiKey) {
-      dictationSttService = createOpenAiDictationService(
-        openAiCredentials.openaiDictationApiKey,
+      dictationSttService = createOpenAiStt({
+        apiKey: openAiCredentials.openaiDictationApiKey,
         openaiConfig,
-      );
+        feature: "dictation",
+        logger,
+      });
     }
   } else if (needsAnyOpenAi) {
     // validateOpenAiCredentialRequirements already warned about missing credentials

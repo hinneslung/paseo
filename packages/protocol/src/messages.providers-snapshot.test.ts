@@ -1,9 +1,11 @@
 import { describe, expect, test } from "vitest";
 import {
+  GetProvidersSnapshotRequestMessageSchema,
   GetProvidersSnapshotResponseMessageSchema,
   ProviderSnapshotEntrySchema,
   ProvidersSnapshotUpdateMessageSchema,
 } from "./messages.js";
+import { validateWSOutboundMessage } from "./validation/ws-outbound.js";
 
 describe("provider snapshot message schemas", () => {
   test("defaults missing provider snapshot entry enabled state to true", () => {
@@ -38,37 +40,22 @@ describe("provider snapshot message schemas", () => {
     expect(parsed.enabled).toBe(true);
   });
 
-  test("normalizes thinking option defaults on provider snapshot models", () => {
+  test("preserves provider snapshot entry source", () => {
     const parsed = ProviderSnapshotEntrySchema.parse({
-      provider: "claude",
+      provider: "gemini",
       status: "ready",
-      models: [
-        {
-          provider: "claude",
-          id: "MiniMax-M2.7",
-          label: "MiniMax-M2.7",
-          isDefault: true,
-          thinkingOptions: [
-            { id: "off", label: "Off" },
-            { id: "max", label: "Max", isDefault: true },
-          ],
-        },
-      ],
+      enabled: true,
+      source: "custom",
+      label: "Gemini",
     });
 
-    expect(parsed.models).toEqual([
-      {
-        provider: "claude",
-        id: "MiniMax-M2.7",
-        label: "MiniMax-M2.7",
-        isDefault: true,
-        thinkingOptions: [
-          { id: "off", label: "Off" },
-          { id: "max", label: "Max", isDefault: true },
-        ],
-        defaultThinkingOptionId: "max",
-      },
-    ]);
+    expect(parsed.source).toBe("custom");
+  });
+
+  test("keeps launch-wrap support and leaves it absent when not reported", () => {
+    const entry = { provider: "codex", status: "loading", label: "Codex" };
+    expect(ProviderSnapshotEntrySchema.parse({ ...entry, launchWrap: true }).launchWrap).toBe(true);
+    expect(ProviderSnapshotEntrySchema.parse(entry)).not.toHaveProperty("launchWrap");
   });
 
   test("defaults missing enabled state in providers snapshot response entries", () => {
@@ -114,4 +101,35 @@ describe("provider snapshot message schemas", () => {
 
     expect(parsed.payload.entries[0]?.enabled).toBe(true);
   });
+});
+
+test("accepts a bodyless announcement with separate discovery freshness", () => {
+  const message = {
+    type: "providers_snapshot_update",
+    payload: {
+      cwd: "/project",
+      entries: [],
+      snapshotHash: "content-hash",
+      fetchedAt: { codex: "2026-09-06T12:00:00.000Z" },
+      generatedAt: "2026-09-06T13:00:00.000Z",
+    },
+  };
+  expect(ProvidersSnapshotUpdateMessageSchema.parse(message)).toEqual(message);
+  const result = validateWSOutboundMessage({ type: "session", message });
+  expect(result.success).toBe(true);
+});
+
+test("a snapshot request names held hashes, and stays valid for peers that never send them", () => {
+  const legacy = {
+    type: "get_providers_snapshot_request",
+    cwd: "/project",
+    ifNoneMatch: "directory-hash",
+    requestId: "request-1",
+  };
+  const current = { ...legacy, knownHashes: ["directory-hash", "another-directory-hash"] };
+  expect(GetProvidersSnapshotRequestMessageSchema.parse(legacy)).toEqual(legacy);
+  expect(GetProvidersSnapshotRequestMessageSchema.parse(current)).toEqual(current);
+  // A daemon from before knownHashes reads the request it always read.
+  const BeforeKnownHashes = GetProvidersSnapshotRequestMessageSchema.omit({ knownHashes: true });
+  expect(BeforeKnownHashes.parse(current)).toEqual(legacy);
 });

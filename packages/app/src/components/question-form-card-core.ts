@@ -1,6 +1,7 @@
 export interface QuestionOption {
   label: string;
   description?: string;
+  preview?: string;
 }
 
 export interface QuestionFormQuestion {
@@ -46,6 +47,7 @@ export function parseQuestionFormQuestions(input: unknown): QuestionFormQuestion
       options.push({
         label: o.label,
         description: typeof o.description === "string" ? o.description : undefined,
+        preview: readOptionalString(o, "preview"),
       });
     }
     questions.push({
@@ -107,25 +109,32 @@ export function buildQuestionFormAnswers(
   otherTexts: QuestionOtherTexts,
 ): Record<string, string> {
   const answers: Record<string, string> = {};
+  // Headers may repeat across questions; the question-text key keeps each answer distinct.
+  const setAnswer = (q: QuestionFormQuestion, value: string) => {
+    answers[q.header] = value;
+    answers[q.question] = value;
+  };
   for (let i = 0; i < questions.length; i++) {
     const q = questions[i];
     const selected = selections[i];
     const otherText = otherTexts[i]?.trim();
+    const labels = selected ? Array.from(selected).map((idx) => q.options[idx].label) : [];
 
     if (questionShowsTextInput(q)) {
       if (otherText && otherText.length > 0) {
-        answers[q.header] = otherText;
+        // Multi-select keeps the checked options and appends the custom answer, the way
+        // Claude Code's own AskUserQuestion UI does. Single-select replaces the option.
+        setAnswer(q, q.multiSelect ? [...labels, otherText].join(", ") : otherText);
         continue;
       }
       if (q.allowEmpty && q.options.length === 0) {
-        answers[q.header] = "";
+        setAnswer(q, "");
         continue;
       }
     }
 
-    if (selected && selected.size > 0) {
-      const labels = Array.from(selected).map((idx) => q.options[idx].label);
-      answers[q.header] = labels.join(", ");
+    if (labels.length > 0) {
+      setAnswer(q, labels.join(", "));
     }
   }
   return answers;

@@ -1,15 +1,107 @@
-import { execFile, spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
-import { extname } from "node:path";
-import { promisify } from "node:util";
-
-import { createExternalCommandProcessEnv, type ProcessEnvRecord } from "../server/paseo-env.js";
+import type { ChildProcess } from "node:child_process";
+import { setProcessSpawnBackend } from "@getpaseo/plugin/internal/process-backend";
 import {
-  isWindowsCommandScript,
-  quoteWindowsArgument,
-  quoteWindowsCommand,
-} from "./windows-command.js";
+  spawnProcess as spawnCli,
+  execCommand as execCli,
+  type SpawnProcessOptions as CliSpawnOptions,
+} from "@getpaseo/plugin/server";
+import {
+  invalidateExecutableCache,
+  isExecutableLaunchFailure,
+} from "../executable-resolution/cache.js";
+import {
+  createProcessLauncher,
+  type ProcessLauncher,
+  type ProcessLauncherLogger,
+} from "../process-launcher/index.js";
+import {
+  createExternalCommandProcessEnv,
+  createPaseoInternalEnv,
+  stripAppImageRuntimeEnv,
+  stripLinuxDesktopRuntimeEnv,
+  type ProcessEnvRecord,
+} from "../server/paseo-env.js";
 
-const execFileAsync = promisify(execFile);
+export { stripAppImageRuntimeEnv, stripLinuxDesktopRuntimeEnv };
+
+export interface AcquireDaemonProcessLauncherOptions {
+  readonly socketBaseDir?: string;
+  readonly logger?: ProcessLauncherLogger;
+}
+
+interface ActiveLauncherLease {
+  readonly launcher: ProcessLauncher;
+  readonly startPromise: Promise<void>;
+  refCount: number;
+}
+
+let activeLauncherLease: ActiveLauncherLease | null = null;
+
+/**
+ * Acquires a ref-counted lease on the daemon's `ProcessLauncher` and binds it as
+ * the process spawn backend for `@getpaseo/plugin/server` (no-op in direct mode).
+ *
+ * When multiple daemons run concurrently in one Node process (such as multi-daemon
+ * E2E tests), they share the active launcher instance and the first lease's
+ * `socketBaseDir` and `logger` options win until all leases have been released.
+ *
+ * Returns an idempotent release callback that unbinds and closes the launcher once
+ * the final daemon in this process stops.
+ */
+export async function acquireDaemonProcessLauncher(
+  options?: AcquireDaemonProcessLauncherOptions,
+): Promise<() => Promise<void>> {
+  let lease = activeLauncherLease;
+  if (lease === null) {
+    const launcher = createProcessLauncher({
+      mode: "auto",
+      socketBaseDir: options?.socketBaseDir,
+      logger: options?.logger,
+    });
+    if (launcher.mode === "direct") {
+      return async () => {};
+    }
+
+    const startPromise = (async () => {
+      await launcher.start();
+      if (activeLauncherLease?.launcher === launcher && launcher.helperPid !== null) {
+        setProcessSpawnBackend(launcher);
+      }
+    })();
+    lease = { launcher, startPromise, refCount: 1 };
+    activeLauncherLease = lease;
+  } else {
+    lease.refCount += 1;
+  }
+
+  const leasedLauncher = lease.launcher;
+  let released = false;
+  const release = async (): Promise<void> => {
+    if (released) {
+      return;
+    }
+    released = true;
+    if (!activeLauncherLease || activeLauncherLease.launcher !== leasedLauncher) {
+      return;
+    }
+    activeLauncherLease.refCount -= 1;
+    if (activeLauncherLease.refCount > 0) {
+      return;
+    }
+    activeLauncherLease = null;
+    setProcessSpawnBackend(null);
+    await leasedLauncher.close();
+  };
+
+  try {
+    await lease.startPromise;
+  } catch (error) {
+    await release();
+    throw error;
+  }
+
+  return release;
+}
 
 interface ExternalEnvOptions {
   baseEnv?: ProcessEnvRecord;
@@ -18,7 +110,7 @@ interface ExternalEnvOptions {
   envOverlay?: ProcessEnvRecord;
 }
 
-export type SpawnProcessOptions = Omit<SpawnOptions, "env"> & ExternalEnvOptions;
+export type SpawnProcessOptions = Omit<CliSpawnOptions, "env"> & ExternalEnvOptions;
 
 interface ExecCommandOptions extends ExternalEnvOptions {
   cwd?: string;
@@ -27,6 +119,7 @@ interface ExecCommandOptions extends ExternalEnvOptions {
   timeout?: number;
   maxBuffer?: number;
   shell?: boolean | string;
+  signal?: AbortSignal;
 }
 
 interface ExecCommandResult {
@@ -34,21 +127,28 @@ interface ExecCommandResult {
   stderr: string;
 }
 
-function hasPathSeparator(value: string): boolean {
-  return value.includes("/") || value.includes("\\");
-}
-
-function shouldUseWindowsShell(
-  command: string,
-  requestedShell?: boolean | string,
-): boolean | string {
-  if (isWindowsCommandScript(command)) {
-    return true;
+export function waitForSpawnedPid(
+  child: Pick<ChildProcess, "pid" | "once" | "off">,
+): Promise<number | null> {
+  if (typeof child.pid === "number") {
+    return Promise.resolve(child.pid);
   }
-  if (requestedShell !== undefined) {
-    return requestedShell;
-  }
-  return process.platform === "win32" && !hasPathSeparator(command) && !extname(command);
+  return new Promise<number | null>((resolve) => {
+    const cleanup = (): void => {
+      child.off("spawn", onSettled);
+      child.off("error", onSettled);
+      child.off("exit", onSettled);
+      child.off("close", onSettled);
+    };
+    const onSettled = (): void => {
+      cleanup();
+      resolve(typeof child.pid === "number" ? child.pid : null);
+    };
+    child.once("spawn", onSettled);
+    child.once("error", onSettled);
+    child.once("exit", onSettled);
+    child.once("close", onSettled);
+  });
 }
 
 export function spawnProcess(
@@ -58,27 +158,26 @@ export function spawnProcess(
 ): ChildProcess {
   const { baseEnv, env, envOverlay, ...spawnOptions } = options ?? {};
   const resolvedBaseEnv = env ?? baseEnv ?? process.env;
-  const isWindows = process.platform === "win32";
-  const shell = shouldUseWindowsShell(command, spawnOptions.shell);
-
-  const shouldQuoteForShell = isWindows && shell !== false;
-  const resolvedCommand = shouldQuoteForShell ? quoteWindowsCommand(command) : command;
-  const resolvedArgs = shouldQuoteForShell ? args.map(quoteWindowsArgument) : args;
   const childEnv =
     options?.envMode === "internal"
-      ? ({ ...resolvedBaseEnv, ...envOverlay } as NodeJS.ProcessEnv)
+      ? createPaseoInternalEnv({ ...resolvedBaseEnv, ...envOverlay })
       : createExternalCommandProcessEnv(
           command,
           resolvedBaseEnv,
           ...(envOverlay ? [envOverlay] : []),
         );
 
-  return spawn(resolvedCommand, resolvedArgs, {
+  const child = spawnCli(command, args, {
     ...spawnOptions,
     env: childEnv,
-    shell,
-    windowsHide: true,
+    signal: options?.signal,
   });
+  child.once("error", (error) => {
+    if (isExecutableLaunchFailure(error)) {
+      invalidateExecutableCache(command);
+    }
+  });
+  return child;
 }
 
 export async function execCommand(
@@ -88,44 +187,30 @@ export async function execCommand(
 ): Promise<ExecCommandResult> {
   const { baseEnv, env, envOverlay } = options ?? {};
   const resolvedBaseEnv = env ?? baseEnv ?? process.env;
-  const isWindows = process.platform === "win32";
-  const shell = shouldUseWindowsShell(command, options?.shell);
-  const shouldQuoteForShell = isWindows && shell !== false;
-  const resolvedCommand = shouldQuoteForShell ? quoteWindowsCommand(command) : command;
-  const resolvedArgs = shouldQuoteForShell ? args.map(quoteWindowsArgument) : args;
   const childEnv =
     options?.envMode === "internal"
-      ? ({ ...resolvedBaseEnv, ...envOverlay } as NodeJS.ProcessEnv)
+      ? createPaseoInternalEnv({ ...resolvedBaseEnv, ...envOverlay })
       : createExternalCommandProcessEnv(
           command,
           resolvedBaseEnv,
           ...(envOverlay ? [envOverlay] : []),
         );
 
-  return execFileAsync(resolvedCommand, resolvedArgs, {
-    cwd: options?.cwd,
-    env: childEnv,
-    encoding: options?.encoding ?? "utf8",
-    killSignal: options?.killSignal,
-    timeout: options?.timeout,
-    maxBuffer: options?.maxBuffer,
-    shell,
-    windowsHide: true,
-  }) as Promise<ExecCommandResult>;
-}
-
-export function platformShell(): { command: string; flag: string[] } {
-  if (process.platform === "win32") {
-    return { command: "cmd.exe", flag: ["/c"] };
+  try {
+    return (await execCli(command, args, {
+      cwd: options?.cwd,
+      env: childEnv,
+      shell: options?.shell,
+      encoding: options?.encoding ?? "utf8",
+      signal: options?.signal,
+      killSignal: options?.killSignal,
+      timeout: options?.timeout,
+      maxBuffer: options?.maxBuffer,
+    })) as ExecCommandResult;
+  } catch (error) {
+    if (isExecutableLaunchFailure(error)) {
+      invalidateExecutableCache(command);
+    }
+    throw error;
   }
-
-  return { command: "/bin/sh", flag: ["-lc"] };
-}
-
-export function platformBash(): { command: string; flag: string[] } {
-  if (process.platform === "win32") {
-    return { command: "cmd.exe", flag: ["/c"] };
-  }
-
-  return { command: "/bin/bash", flag: ["-lc"] };
 }

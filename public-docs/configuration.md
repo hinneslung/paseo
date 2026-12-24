@@ -1,39 +1,34 @@
 ---
 title: Configuration
-description: Configure Paseo via config.json, environment variables, and CLI overrides.
+description: Configure the Paseo daemon with config.json, apply changes live with paseo reload, and customize metadata generation.
 nav: Configuration
-order: 40
-category: Configuration
+order: 17
+category: Features
 ---
 
 # Configuration
 
-Paseo loads configuration from a single JSON file in your Paseo home directory, with optional environment variable and CLI overrides.
+Managed Paseo daemons load their settings from `$PASEO_HOME/config.json` and built-in defaults. Foreground deployments can layer environment variables on top of that file.
 
-## Where config lives
+## Where configuration lives
 
-By default, Paseo uses `~/.paseo` as its home directory. The configuration file is:
+By default, Paseo stores its home directory at `~/.paseo`, and its main configuration file is:
 
 ```bash
 ~/.paseo/config.json
 ```
 
-You can change the home directory by setting `PASEO_HOME` or passing `--home` to `paseo daemon start`.
+Override the home directory with `PASEO_HOME` or by passing `--home <dir>` to a CLI command. Add `"$schema": "https://paseo.sh/schemas/paseo.config.v1.json"` for editor autocompletion and validation, or browse every key in the [`config.json` schema](/docs/reference/configuration#configjson).
 
 ## Precedence
 
-Paseo merges configuration in this order:
+Managed `paseo daemon start` and Paseo Desktop launches apply built-in defaults followed by `config.json`. Inherited daemon-setting environment variables are stripped from managed launches so `config.json` stays authoritative.
 
-1. Defaults
-2. `config.json`
-3. Environment variables
-4. CLI flags
+Foreground `paseo daemon run`, Docker containers, and direct supervisor launches apply deployment [environment variables](/docs/reference/configuration#environment-variables) after `config.json`. Existing legacy supervisor flags keep their precedence across worker restarts. List fields such as `daemon.hostnames` and `daemon.cors.allowedOrigins` append across sources.
 
-Lists append across sources (for example, `hostnames` and `cors.allowedOrigins`).
+## Minimal example
 
-## Example
-
-Minimal example that configures listening address, hostnames, and MCP:
+Configure the listen address, allowed hostnames, and built-in agent tools in `config.json`:
 
 ```json
 {
@@ -42,22 +37,68 @@ Minimal example that configures listening address, hostnames, and MCP:
   "daemon": {
     "listen": "127.0.0.1:6767",
     "hostnames": ["localhost", ".localhost"],
-    "mcp": { "enabled": true }
+    "tools": {
+      "enabled": true
+    }
   }
 }
 ```
 
-`daemon.hostnames` is the primary field. The old `daemon.allowedHosts` name still works as a deprecated alias for backward compatibility.
+## Apply changes {#apply-changes}
 
-## Agent providers
+Edit `config.json` safely through the CLI:
 
-Agent providers, both the first-class ones Paseo ships with and custom entries you add under `agents.providers`, are documented on their own page.
+```bash
+paseo daemon config get daemon.listen --home ~/paseo-test
+paseo daemon config set daemon.listen 127.0.0.1:6800 --home ~/paseo-test
+paseo daemon config unset features.webUi.enabled --home ~/paseo-test
+```
 
-See [Providers](/docs/providers) for the mental model and [Supported providers](/docs/supported-providers) for the full list of agents Paseo can launch. For pointing Claude at Anthropic-compatible endpoints (Z.AI, Alibaba/Qwen), multiple profiles, custom binaries, ACP agents, and the `additionalModels` merge behavior, see [Custom providers](/docs/custom-providers). The full field reference lives on GitHub at [docs/custom-providers.md](https://github.com/getpaseo/paseo/blob/main/docs/custom-providers.md).
+`get [path]` reads the configured value without creating a home directory and marks missing fields as unset. `set` parses JSON values first and falls back to a string (pass `--string` to force a literal string). Pass `--json` for JSON output, and use whole-object JSON for dynamic keys containing dots. Unknown paths, invalid values, and invalid existing files are rejected without writing. Manage passwords with `paseo daemon set-password`.
 
-## Worktrees
+A valid edit saves the file and reloads the daemon once if the instance is reachable. Output separates applied changes, restart-required paths, and deployment overrides. A stopped or unreachable instance reports **saved; not applied**, and a failed reload reports **saved; reload failed** with a nonzero exit while keeping the saved file. Configuration edits never restart the daemon implicitly.
 
-New worktrees are created under `$PASEO_HOME/worktrees` by default. To place new worktrees somewhere else, set `worktrees.root`:
+After editing `config.json` directly in an editor, reload the running daemon:
+
+```bash
+paseo reload
+```
+
+The daemon validates the entire file before applying any change. It applies live-reloadable settings such as `daemon.tools`, `agents.providers`, and `daemon.auth.password` immediately, and lists any remaining paths that require a restart or are controlled by deployment overrides (`overrideControlledPaths`).
+
+Settings such as changing the primary address in `daemon.listen` or editing `log` require a restart. Review the full path-by-path list under [reloadable vs restart-required settings](/docs/reference/configuration#reloadable-settings). When `paseo reload` reports restart-required paths, run:
+
+```bash
+paseo daemon restart
+```
+
+## Common settings
+
+### Listen addresses
+
+Set `daemon.listen` to a single TCP address, a comma-separated list of TCP addresses (such as `127.0.0.1:6767,100.101.102.103:6767`), or a Unix socket or named pipe path (always treated as one address, even if it contains a comma).
+
+The first address is the primary listener and requires a restart to change. Adding or removing extra TCP listeners applies live on `paseo reload`, and removing an extra listener disconnects clients using it. The daemon retries unavailable extra addresses and reports their state in `paseo daemon status`.
+
+### Agent providers and idle runtimes
+
+Configure built-in provider overrides and custom providers under `agents.providers` following [Providers](/docs/providers).
+
+Paseo releases resumable idle agent runtimes after one hour when its baseline safety rules and any implemented provider check allow cleanup, and your next prompt resumes the same conversation. `agents.idleRuntimeCleanup` defaults to `true`. Turn it off in **Settings → Host → Daemon** (**Release idle agents**) or in `config.json`:
+
+```json
+{
+  "agents": {
+    "idleRuntimeCleanup": false
+  }
+}
+```
+
+Changes apply live in Settings and on `paseo reload`. Active work, subagents, pending finish notifications, and running ACP terminals prevent cleanup.
+
+### Worktrees
+
+Paseo creates managed worktrees under `$PASEO_HOME/worktrees` by default. Set `worktrees.root` to place new worktrees elsewhere (relative paths resolve against `PASEO_HOME`, and changes require a daemon restart):
 
 ```json
 {
@@ -67,122 +108,95 @@ New worktrees are created under `$PASEO_HOME/worktrees` by default. To place new
 }
 ```
 
-Relative paths are resolved against `PASEO_HOME`. Existing worktrees remain where they are; changing this setting only changes where Paseo creates and discovers Paseo-managed worktrees going forward.
+Per-project worktree setup commands, teardown hooks, scripts, and services live in [`paseo.json`](/docs/worktrees#paseojson) at the repository root.
 
-## Voice
+### Password authentication and relay {#password-authentication}
 
-Voice is configured through `features.dictation` and `features.voiceMode`, with provider credentials under `providers`.
+Run `paseo daemon set-password` to protect network HTTP and WebSocket access with a password. Password precedence, pairing invitations, and permission presets live in [Access & permissions](/docs/server/access-and-permissions).
 
-For voice philosophy, architecture, and complete local/OpenAI setup examples, see [Voice docs](/docs/voice).
+Control the opt-in relay with `daemon.relay.enabled` and `daemon.relay.requireProtectedSecurity`. Pairing and connection flows are covered in [Remote access](/docs/server/remote-access), and the cryptographic protocol and defaults are documented in [Relay encryption](/docs/security/relay-encryption).
 
-## Logging
+### Bundled web UI, logging, and voice
 
-Daemon logging uses separate console and file sinks by default:
+- **Bundled web UI**: serve the browser client directly from the daemon by enabling `features.webUi.enabled` as described in [Self-hosted web UI](/docs/server/web-ui).
+- **Logging**: adjust console verbosity and rotated file logs under the [`log` reference](/docs/reference/configuration#log).
+- **Voice**: configure local or cloud dictation and voice mode under `features.dictation` and `features.voiceMode` in [Voice](/docs/voice).
 
-- Console: `info` and above
-- File (`$PASEO_HOME/daemon.log`): `trace` and above
-- File rotation: `10m` max file size, `2` retained files total (active + 1 rotated)
+## Metadata generation {#metadata-generation}
+
+Paseo uses small background model calls to generate short text artifacts separately from your active agent session:
+
+- **Workspace titles:** short task-shaped labels shown in the sidebar.
+- **Worktree branch names:** branch slugs for new worktree-backed workspaces.
+- **Commit messages:** concise messages drafted for staged or pending changes.
+- **Pull request title and body:** drafted from the diff when opening a pull request.
+
+### Model selection
+
+Paseo supports **Automatic** (default) and **Manual** modes. Configure them in **Settings → Host → Workspaces** or under `agents.metadataGeneration.providers` in `config.json`. Changes apply live on `paseo reload`.
+
+In **Automatic** mode, Paseo tries candidates in order until one succeeds:
+
+1. A matching `haiku` model from an enabled provider.
+2. `gpt-5.4-mini` (low reasoning).
+3. `minimax-m3`.
+4. `nemotron-3-super`.
+5. The model currently selected for that agent session or draft, as a last resort.
+
+Unmatched defaults are skipped and duplicates are removed before trying the list top to bottom.
+
+In **Manual** mode, Paseo tries only the models listed in `agents.metadataGeneration.providers` in order and never adds built-in defaults or the selected model. If every configured model fails, workspace titles and branch names are skipped and commits and pull requests receive placeholder text. Failures are logged to `$PASEO_HOME/daemon.log` with the provider, model, and error.
 
 ```json
 {
-  "log": {
-    "console": {
-      "level": "info",
-      "format": "pretty"
-    },
-    "file": {
-      "level": "trace",
-      "path": "daemon.log",
-      "rotate": {
-        "maxSize": "10m",
-        "maxFiles": 2
-      }
+  "agents": {
+    "metadataGeneration": {
+      "providers": [
+        { "provider": "claude", "model": "claude-haiku-4-5-20251001", "thinkingOptionId": "low" },
+        { "provider": "opencode" }
+      ]
     }
   }
 }
 ```
 
-Legacy fields `log.level` and `log.format` are still supported and map to the new destination settings.
+Each entry accepts:
 
-## Password authentication
+- `provider` (required): built-in provider IDs include `claude`, `codex`, `copilot`, `opencode`, `pi`, and `omp`, or any custom provider ID.
+- `model` (optional): a specific model ID. Omit it to use that provider's default model.
+- `thinkingOptionId` (optional): a reasoning or thinking level supported by that model.
 
-You can require a password to connect to the daemon. When set, all HTTP and WebSocket clients must authenticate. Only the `/api/health` liveness endpoint is exempt, so that process supervisors and load balancers can probe without credentials.
+Selecting a model in **Settings → Host → Workspaces** replaces the first entry in `agents.metadataGeneration.providers` and preserves the rest of the list. Switching back to **Automatic** clears the list.
 
-The easiest way to set a password is with the CLI:
+### Host-wide instructions
 
-```bash
-paseo daemon set-password
-```
-
-This prompts for a password, writes the bcrypt hash to `config.json`, and tells you to restart the daemon.
-
-Alternatively, set the `PASEO_PASSWORD` environment variable (plaintext, hashed automatically at startup):
-
-```bash
-PASEO_PASSWORD=my-secret paseo daemon start
-```
-
-Or write the hash directly in `config.json`:
+Set host-wide style guidance in **Settings → Host → Workspaces** under **Metadata generation → Instructions**, or in `config.json` (applies live on `paseo reload`):
 
 ```json
 {
-  "daemon": {
-    "auth": {
-      "password": "$2b$12$..."
+  "agents": {
+    "metadataGeneration": {
+      "instructions": "Write in Simplified Chinese. Keep phrasing consistent across titles and commits. Do not use em dashes."
     }
   }
 }
 ```
 
-After setting a password, restart the daemon for the change to take effect.
+Host instructions apply alongside Paseo's default styles for titles, branch names, commit messages, and pull request drafts. When a project also defines style instructions in `paseo.json`, both apply and the project instructions take precedence on conflicts. Functional requirements (valid git branch names and JSON output format) always apply.
 
-### Connecting with a password
+### Per-project instructions
 
-The CLI picks up a password from, in order:
+Customize wording per repository by adding `metadataGeneration.<key>.instructions` to [`paseo.json`](/docs/reference/configuration#paseojson) at the repository root. Paseo reads these instructions from the repository's working tree:
 
-1. The `password` query parameter on a `tcp://` host URI:
-
-   ```bash
-   paseo --host "tcp://192.168.1.10:6767?password=my-secret" ls
-   ```
-
-2. The `PASEO_PASSWORD` environment variable, used as a fallback when the host carries no embedded password (works for `localhost:6767`, bare `host:port`, or `tcp://` hosts without a `password=` query):
-
-   ```bash
-   PASEO_PASSWORD=my-secret paseo ls
-   PASEO_PASSWORD=my-secret paseo --host 192.168.1.10:6767 ls
-   ```
-
-A `password=` in the URI always wins over the env var, so you can keep `PASEO_PASSWORD` set globally and still target a different daemon by spelling its password into the URI.
-
-In the mobile app, enter the password in the direct connection setup screen.
-
-## Common env vars
-
-- `PASEO_HOME`, set Paseo home directory
-- `PASEO_PASSWORD`, on the daemon, the password to require (plaintext, hashed at startup); on the CLI, the password used to connect when the host URI doesn't include one
-- `PASEO_LISTEN`, override `daemon.listen`
-- `PASEO_HOSTNAMES`, override/extend `daemon.hostnames`
-- `PASEO_ALLOWED_HOSTS`, deprecated alias for `PASEO_HOSTNAMES`
-- `PASEO_LOG_CONSOLE_LEVEL`, override `log.console.level`
-- `PASEO_LOG_FILE_LEVEL`, override `log.file.level`
-- `PASEO_LOG_FILE_PATH`, override `log.file.path`
-- `PASEO_LOG_FILE_ROTATE_SIZE`, override `log.file.rotate.maxSize`
-- `PASEO_LOG_FILE_ROTATE_COUNT`, override `log.file.rotate.maxFiles`
-- `PASEO_LOG`, `PASEO_LOG_FORMAT`, legacy log overrides (still supported)
-- `OPENAI_API_KEY`, override OpenAI provider key
-- `PASEO_VOICE_LLM_PROVIDER`, override voice LLM provider (`claude`, `codex`, `opencode`)
-- `PASEO_DICTATION_STT_PROVIDER`, `PASEO_VOICE_STT_PROVIDER`, `PASEO_VOICE_TTS_PROVIDER`, override voice provider selection (`local` or `openai`)
-- `PASEO_LOCAL_MODELS_DIR`, control local model directory
-- `PASEO_DICTATION_LOCAL_STT_MODEL`, override local dictation STT model
-- `PASEO_VOICE_LOCAL_STT_MODEL`, `PASEO_VOICE_LOCAL_TTS_MODEL`, override local voice STT/TTS models
-- `PASEO_DICTATION_LANGUAGE`, `PASEO_VOICE_LANGUAGE`, override dictation and voice STT language
-- `PASEO_VOICE_LOCAL_TTS_SPEAKER_ID`, `PASEO_VOICE_LOCAL_TTS_SPEED`, optional local voice TTS tuning
-
-## Schema
-
-For editor autocomplete/validation, set `$schema` to:
-
+```json
+{
+  "metadataGeneration": {
+    "title": { "instructions": "Keep titles to a few words, no leading verb." },
+    "branchName": { "instructions": "Use the format <type>/<scope>-<short-desc>." },
+    "commitMessage": { "instructions": "Follow Conventional Commits." },
+    "pullRequest": { "instructions": "Include a Testing section in the body." }
+  }
+}
 ```
-https://paseo.sh/schemas/paseo.config.v1.json
-```
+
+Each key is optional. Setting a key replaces Paseo's default style for that metadata type instead of appending to it, while functional output requirements still apply.

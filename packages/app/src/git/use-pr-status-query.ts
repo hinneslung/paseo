@@ -1,8 +1,10 @@
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { useHostRuntimeClient, useHostRuntimeIsConnected } from "@/runtime/host-runtime";
-import type { CheckoutPrStatusResponse } from "@getpaseo/protocol/messages";
+import { usePullRequestConnection } from "@/git/pull-request-connection";
 import { checkoutPrStatusQueryKey } from "@/git/query-keys";
+import { normalizeForge } from "@/git/forge";
+import { selectPrHintFromStatus, type PrHint } from "@/git/pr-hint";
+import { type CheckoutPrStatusPayload, normalizeCheckoutPrStatusPayload } from "@/git/pr-status";
 
 interface UseCheckoutPrStatusQueryOptions {
   serverId: string;
@@ -10,68 +12,11 @@ interface UseCheckoutPrStatusQueryOptions {
   enabled?: boolean;
 }
 
-export type CheckoutPrStatusPayload = CheckoutPrStatusResponse["payload"];
-
-export interface PrHint {
-  url: string;
-  number: number;
-  state: "open" | "merged" | "closed";
-  checks?: Array<{ name: string; status: string; url: string | null }>;
-  checksStatus?: "none" | "pending" | "success" | "failure";
-  reviewDecision?: "approved" | "changes_requested" | "pending" | null;
-}
-
-interface PrStatusLike {
-  url: string;
-  state: string;
-  isMerged: boolean;
-  checks?: Array<{ name: string; status: string; url: string | null }>;
-  checksStatus?: string;
-  reviewDecision?: string | null;
-}
-
-function parsePullRequestNumber(url: string): number | null {
-  try {
-    const pathname = new URL(url).pathname;
-    const match = pathname.match(/\/pull\/(\d+)(?:\/|$)/);
-    if (!match) {
-      return null;
-    }
-
-    const number = Number.parseInt(match[1], 10);
-    return Number.isFinite(number) ? number : null;
-  } catch {
-    return null;
-  }
-}
-
-export function selectPrHintFromStatus(status: PrStatusLike | null | undefined): PrHint | null {
-  if (!status?.url) {
-    return null;
-  }
-
-  const number = parsePullRequestNumber(status.url);
-  if (number === null) {
-    return null;
-  }
-
-  let state: "merged" | "open" | "closed";
-  if (status.isMerged || status.state === "merged") state = "merged";
-  else if (status.state === "open") state = "open";
-  else state = "closed";
-
-  return {
-    url: status.url,
-    number,
-    state,
-    checks: status.checks,
-    checksStatus: status.checksStatus as PrHint["checksStatus"],
-    reviewDecision: status.reviewDecision as PrHint["reviewDecision"],
-  };
-}
+export type { CheckoutPrStatusPayload } from "@/git/pr-status";
+export { selectPrHintFromStatus, type PrHint } from "@/git/pr-hint";
 
 function selectWorkspacePrHint(payload: CheckoutPrStatusPayload): PrHint | null {
-  return selectPrHintFromStatus(payload.status);
+  return selectPrHintFromStatus(payload.status, payload.forge);
 }
 
 export function useCheckoutPrStatusQuery({
@@ -80,8 +25,7 @@ export function useCheckoutPrStatusQuery({
   enabled = true,
 }: UseCheckoutPrStatusQueryOptions) {
   const { t } = useTranslation();
-  const client = useHostRuntimeClient(serverId);
-  const isConnected = useHostRuntimeIsConnected(serverId);
+  const { client, isConnected } = usePullRequestConnection(serverId);
 
   const query = useQuery({
     queryKey: checkoutPrStatusQueryKey(serverId, cwd),
@@ -89,7 +33,7 @@ export function useCheckoutPrStatusQuery({
       if (!client) {
         throw new Error(t("common.errors.daemonClientUnavailable"));
       }
-      return await client.checkoutPrStatus(cwd);
+      return normalizeCheckoutPrStatusPayload(await client.checkoutPrStatus(cwd));
     },
     enabled: !!client && isConnected && !!cwd && enabled,
     staleTime: Infinity,
@@ -103,6 +47,11 @@ export function useCheckoutPrStatusQuery({
   return {
     status: query.data?.status ?? null,
     githubFeaturesEnabled: query.data?.githubFeaturesEnabled ?? true,
+    authState: query.data?.authState,
+    forge: normalizeForge(query.data?.forge),
+    // Null until a response arrives, so callers that can infer the forge from
+    // the remote URL (e.g. web-URL grammar) don't act on the github default.
+    resolvedForge: query.data === undefined ? null : normalizeForge(query.data.forge),
     payloadError: query.data?.error ?? null,
     isLoading: query.isLoading,
     isFetching: query.isFetching,
@@ -117,8 +66,7 @@ export function useWorkspacePrHint({
   enabled = true,
 }: UseCheckoutPrStatusQueryOptions): PrHint | null {
   const { t } = useTranslation();
-  const client = useHostRuntimeClient(serverId);
-  const isConnected = useHostRuntimeIsConnected(serverId);
+  const { client, isConnected } = usePullRequestConnection(serverId);
 
   const query = useQuery<CheckoutPrStatusPayload, Error, PrHint | null>({
     queryKey: checkoutPrStatusQueryKey(serverId, cwd),
@@ -126,7 +74,7 @@ export function useWorkspacePrHint({
       if (!client) {
         throw new Error(t("common.errors.daemonClientUnavailable"));
       }
-      return await client.checkoutPrStatus(cwd);
+      return normalizeCheckoutPrStatusPayload(await client.checkoutPrStatus(cwd));
     },
     enabled: !!client && isConnected && !!cwd && enabled,
     staleTime: Infinity,

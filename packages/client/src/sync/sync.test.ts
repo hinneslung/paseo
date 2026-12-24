@@ -1,0 +1,996 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { SyncResponsePayload, SyncUpdatePayload } from "@getpaseo/protocol/sync/descriptor";
+import { AgentQueueCollection } from "@getpaseo/protocol/sync/resources";
+import { afterEach, describe, expect, test } from "vitest";
+// The daemon side of these proofs is the server's own sync code; the client never ships it.
+import type { PersistedQueuedMessage } from "../../../server/src/server/agent/agent-messages/store.js";
+import { createAgentQueueBackend } from "../../../server/src/server/session/agent-queue-source.js";
+import {
+  createDirectoryBackend,
+  createDirectorySource,
+  type DirectoryAgent,
+  directoryProjection,
+  TestDirectory,
+} from "../../../server/src/server/sync/test-utils/directory.js";
+import {
+  createSyncTestHost,
+  type SyncTestConnection,
+  type SyncTestHost,
+  type SyncTestRoute,
+  syncRoute,
+} from "../../../server/src/server/sync/test-utils/host.js";
+import {
+  createMemoryTimelineStore,
+  createTimelineBackend,
+  TestTimeline,
+  type TimelineRow,
+  type TimelineStore,
+  timelineReducer,
+} from "../../../server/src/server/sync/test-utils/timeline.js";
+import { openSqliteTimelineStore } from "../../../server/src/server/sync/test-utils/sqlite-timeline.js";
+import { DaemonClientCore, type Logger } from "../daemon-client-core.js";
+import { OwnedSubscriptions } from "../connection/owned.js";
+import {
+  createMemorySyncPersistence,
+  SyncedStoreRegistry,
+  type SyncHost,
+  type SyncPersistence,
+  type SyncRequestMessage,
+  type SyncResponse,
+  type SyncSnapshot,
+  type SyncStatus,
+  type SyncStore,
+} from "./index.js";
+
+const cleanups: Array<() => void | Promise<void>> = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).toReversed()) await cleanup();
+});
+
+const silent: Logger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} };
+
+function startHost<TSession>(
+  routes: SyncTestRoute<TSession>[],
+  features: Record<string, boolean> = {},
+): SyncTestHost<TSession> {
+  const host = createSyncTestHost<TSession>({ routes, features });
+  cleanups.push(() => host.close());
+  return host;
+}
+
+async function connect<TSession>(
+  host: SyncTestHost<TSession>,
+  session: TSession,
+  options: { persistence?: SyncPersistence } = {},
+): Promise<DaemonClientCore> {
+  const client = new DaemonClientCore({
+    url: "ws://sync-test.invalid",
+    clientId: "sync-test-client",
+    transportFactory: host.transportFactory(session),
+    reconnect: { enabled: true, baseDelayMs: 5, maxDelayMs: 20 },
+    livenessHeartbeat: false,
+    logger: silent,
+    syncBackoff: { initialMs: 20, maxMs: 40 },
+    ...(options.persistence ? { syncPersistence: options.persistence } : {}),
+  });
+  cleanups.push(() => client.close());
+  await client.connect();
+  return client;
+}
+
+/** Subscribes to a store and records every status it passes through. */
+function watch<T>(store: SyncStore<T>) {
+  const statuses: SyncStatus[] = [];
+  const timestamps: number[] = [];
+  const unsubscribe = store.subscribe(() => {
+    const { status } = store.getSnapshot();
+    if (statuses.at(-1) === status) return;
+    statuses.push(status);
+    timestamps.push(performance.now());
+  });
+  cleanups.push(unsubscribe);
+  return {
+    store,
+    statuses,
+    timestamps,
+    unsubscribe,
+    snapshot: (): SyncSnapshot<T> => store.getSnapshot(),
+    ready: () => expect.poll(() => store.getSnapshot().status).toBe("ready"),
+  };
+}
+
+type AnyResponse = SyncResponsePayload<unknown, unknown>;
+
+/** Matches messages by type, including the test resources the daemon's union does not name. */
+const ofType =
+  (type: string) =>
+  (message: { type: string }): boolean =>
+    message.type === type;
+
+function responses(connection: SyncTestConnection, type: string): AnyResponse[] {
+  return connection.sent
+    .filter(ofType(type))
+    .map((message) => (message as unknown as { payload: AnyResponse }).payload);
+}
+
+function currentConnection<TSession>(host: SyncTestHost<TSession>): SyncTestConnection {
+  const connection = host.connections.at(-1);
+  if (!connection) throw new Error("No connection");
+  return connection;
+}
+
+describe("agent queue", () => {
+  function createQueueSource() {
+    const records = new Map<string, PersistedQueuedMessage>();
+    const listeners = new Set<(agentId: string) => void>();
+    let held = false;
+    let seq = 0;
+    const changed = () => {
+      for (const listener of Array.from(listeners)) listener("agent-1");
+    };
+    return {
+      enqueue(id: string, text: string) {
+        seq += 1;
+        records.set(id, {
+          id,
+          recipientId: "agent-1",
+          seq,
+          enqueuedAt: `2026-11-30T08:00:0${seq}.000Z`,
+          text,
+          attachments: [],
+          source: null,
+          unarchive: false,
+          clearPendingPermissions: false,
+          urgency: null,
+          held: false,
+          state: "queued",
+        });
+        changed();
+      },
+      dispatch(id: string) {
+        records.set(id, { ...records.get(id)!, state: "dispatching" });
+        changed();
+      },
+      remove(id: string) {
+        records.delete(id);
+        changed();
+      },
+      hold(value: boolean) {
+        held = value;
+        changed();
+      },
+      agentMessages: {
+        list: async () => ({ held, items: Array.from(records.values()) }),
+        onChange: (listener: (agentId: string) => void) => {
+          listeners.add(listener);
+          return () => {
+            listeners.delete(listener);
+          };
+        },
+      },
+    };
+  }
+
+  function startQueueHost(source: ReturnType<typeof createQueueSource>) {
+    const backend = createAgentQueueBackend({ agentMessages: source.agentMessages });
+    cleanups.push(() => backend.close());
+    return startHost([syncRoute({ resource: AgentQueueCollection, backend })], {
+      agentMessageQueue: true,
+    });
+  }
+
+  test("keeps FIFO order and held state live, and catches up with changes after a reconnect", async () => {
+    const source = createQueueSource();
+    source.enqueue("m1", "first");
+    source.enqueue("m2", "second");
+    const host = startQueueHost(source);
+    const client = await connect(host, undefined);
+
+    const queue = watch(client.agentQueue("agent-1"));
+    await queue.ready();
+    const ids = () => queue.snapshot().data?.items.map((item) => `${item.id}:${item.state}`);
+    expect(ids()).toEqual(["m1:queued", "m2:queued"]);
+
+    // m1 changes after m2 did, yet it still runs first: the queue orders by enqueue sequence.
+    source.dispatch("m1");
+    await expect.poll(ids).toEqual(["m1:dispatching", "m2:queued"]);
+    const fresh = await connect(host, undefined);
+    await expect(fresh.listAgentQueue("agent-1")).resolves.toMatchObject({
+      held: false,
+      items: [{ id: "m1" }, { id: "m2" }],
+    });
+
+    source.hold(true);
+    await expect.poll(() => queue.snapshot().data?.meta).toEqual({ held: true });
+
+    await host.connections[0]!.drop();
+    await expect.poll(() => queue.snapshot().status).toBe("stale");
+    source.remove("m1");
+    source.enqueue("m3", "third");
+    await expect.poll(() => host.connections.length).toBe(3);
+    await queue.ready();
+    expect(ids()).toEqual(["m2:queued", "m3:queued"]);
+    expect(queue.snapshot().data?.meta).toEqual({ held: true });
+    const [resumed] = responses(currentConnection(host), "agent.queue.sync.response");
+    expect(resumed?.sync).toMatchObject({ mode: "changes" });
+    expect(resumed?.delta).toMatchObject({
+      upserts: [{ value: { id: "m3" } }],
+      removals: [{ id: "m1" }],
+    });
+  });
+});
+
+describe.each([
+  { name: "memory", open: () => createMemoryTimelineStore() },
+  {
+    name: "sqlite",
+    open: () => {
+      const dir = mkdtempSync(join(tmpdir(), "paseo-client-sync-"));
+      const store = openSqliteTimelineStore(join(dir, "timeline.db"));
+      cleanups.push(() => {
+        store.close();
+        rmSync(dir, { recursive: true, force: true });
+      });
+      return store;
+    },
+  },
+])("chat timeline over $name storage", ({ open }) => {
+  function startTimeline(store: TimelineStore) {
+    const backend = createTimelineBackend(store);
+    const host = startHost([syncRoute({ resource: TestTimeline, backend })]);
+    return { backend, host };
+  }
+
+  function timelineStore(client: DaemonClientCore) {
+    return watch(
+      client.sync(TestTimeline, { agentId: "agent-1" }, { reducer: timelineReducer, pageSize: 10 }),
+    );
+  }
+
+  test("loads the tail, pages back to the start, then follows chunks, tool updates and rewinds", async () => {
+    const store = open();
+    const { backend, host } = startTimeline(store);
+    for (let index = 1; index <= 25; index += 1) backend.append(`r${index}`, `row ${index}`);
+    const client = await connect(host, undefined);
+
+    const timeline = timelineStore(client);
+    await timeline.ready();
+    const rows = () => timeline.snapshot().data?.rows ?? [];
+    const ids = () => rows().map((row) => row.id);
+    const text = (id: string) => rows().find((row) => row.id === id)?.text;
+    expect(ids()).toEqual(Array.from({ length: 10 }, (_, index) => `r${index + 16}`));
+    expect(timeline.snapshot().hasOlder).toBe(true);
+
+    while (timeline.snapshot().hasOlder) await timeline.store.loadOlder();
+    expect(ids()).toEqual(Array.from({ length: 25 }, (_, index) => `r${index + 1}`));
+
+    backend.append("r26", "partial");
+    backend.update("r26", "partial answer");
+    backend.update("r20", "tool finished");
+    await expect.poll(() => text("r26")).toBe("partial answer");
+    expect(text("r20")).toBe("tool finished");
+
+    const r24 = rows().find((row) => row.id === "r24")!;
+    backend.retire(r24.seq);
+    backend.append("r27", "after the rewind");
+    await expect.poll(() => ids().at(-1)).toBe("r27");
+    expect(ids().slice(-3)).toEqual(["r22", "r23", "r27"]);
+  });
+
+  test("a dropped frame is a gap the client closes with a paged catch-up", async () => {
+    const store = open();
+    const { backend, host } = startTimeline(store);
+    backend.append("r1", "first");
+    const client = await connect(host, undefined);
+    const timeline = timelineStore(client);
+    await timeline.ready();
+
+    const connection = currentConnection(host);
+    connection.rewriteNext(ofType("test.timeline.update"), () => null);
+    for (let index = 2; index <= 16; index += 1) backend.append(`r${index}`, `row ${index}`);
+
+    const ids = () => timeline.snapshot().data?.rows.map((row) => row.id);
+    await expect.poll(ids).toEqual(Array.from({ length: 16 }, (_, index) => `r${index + 1}`));
+    const catchUp = connection.received
+      .filter(ofType("test.timeline.sync.request"))
+      .filter(
+        (message) => (message as { page?: { direction: string } }).page?.direction === "after",
+      );
+    expect(catchUp).toHaveLength(2);
+    expect(timeline.snapshot().status).toBe("ready");
+  });
+});
+
+describe("chat timeline restart", () => {
+  test("a cold client resumes from its persisted cursor and the restarted daemon answers with changes", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "paseo-client-sync-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const path = join(dir, "timeline.db");
+    const persistence = createMemorySyncPersistence(8);
+
+    const before = openSqliteTimelineStore(path);
+    const first = createTimelineBackend(before);
+    first.append("r1", "first");
+    first.append("r2", "second");
+    const firstHost = createSyncTestHost({
+      routes: [syncRoute({ resource: TestTimeline, backend: first })],
+    });
+    const firstClient = await connect(firstHost, undefined, { persistence });
+    const firstTimeline = watch(
+      firstClient.sync(TestTimeline, { agentId: "agent-1" }, { reducer: timelineReducer }),
+    );
+    await firstTimeline.ready();
+    firstTimeline.unsubscribe();
+    await firstClient.close();
+    await firstHost.close();
+    before.close();
+
+    const after = openSqliteTimelineStore(path);
+    cleanups.push(() => after.close());
+    const second = createTimelineBackend(after);
+    second.append("r3", "written while the client was away");
+    const host = startHost([syncRoute({ resource: TestTimeline, backend: second })]);
+    const client = await connect(host, undefined, { persistence });
+
+    const timeline = watch(
+      client.sync(TestTimeline, { agentId: "agent-1" }, { reducer: timelineReducer }),
+    );
+    // The cache shows at once, before the daemon answers.
+    expect(timeline.snapshot()).toMatchObject({ status: "stale" });
+    expect(timeline.snapshot().data?.rows.map((row) => row.id)).toEqual(["r1", "r2"]);
+    await timeline.ready();
+    expect(timeline.snapshot().data?.rows.map((row) => row.id)).toEqual(["r1", "r2", "r3"]);
+    const [resumed] = responses(currentConnection(host), "test.timeline.sync.response");
+    expect(resumed?.sync).toMatchObject({ mode: "changes", epoch: after.epoch });
+  });
+});
+
+describe("agent directory", () => {
+  interface Session {
+    providers: ReadonlySet<string>;
+  }
+
+  const agent = (id: string, provider: string, extra: Partial<DirectoryAgent> = {}) => ({
+    id,
+    title: id,
+    provider,
+    ...extra,
+  });
+
+  function startDirectory(
+    initial: DirectoryAgent[],
+    options: Parameters<typeof createDirectoryBackend>[1] = {},
+  ) {
+    const source = createDirectorySource(initial);
+    const backend = createDirectoryBackend(source, options);
+    cleanups.push(() => backend.close());
+    const host = startHost<Session>([
+      syncRoute({
+        resource: TestDirectory,
+        backend,
+        project: (session) => directoryProjection(session.providers),
+      }),
+    ]);
+    return { source, backend, host };
+  }
+
+  const titles = (store: { snapshot: () => SyncSnapshot<{ items: readonly DirectoryAgent[] }> }) =>
+    store.snapshot().data?.items.map((item) => item.id);
+
+  test("equivalent args share one subscription, and each session sees only its providers without false gaps", async () => {
+    const active: Array<[string, boolean]> = [];
+    const { source, host } = startDirectory(
+      [agent("a", "claude"), agent("b", "codex"), agent("z", "claude", { background: true })],
+      { onActiveChange: (args, value) => active.push([TestDirectory.key(args), value]) },
+    );
+    const client = await connect(host, { providers: new Set(["claude"]) });
+
+    const plain = watch(client.sync(TestDirectory, {}));
+    const explicit = watch(client.sync(TestDirectory, { includeBackground: false }));
+    await plain.ready();
+    await explicit.ready();
+    expect(host.received("test.directory.sync.request")).toHaveLength(1);
+    expect(titles(plain)).toEqual(["a"]);
+    expect(active).toEqual([["foreground", true]]);
+
+    // Changes this session may not see advance the sequence but send nothing, so no gap.
+    source.set(agent("c", "codex"));
+    await expect.poll(() => source.reads).toBe(2);
+    source.set(agent("b", "codex", { title: "b2" }));
+    await expect.poll(() => source.reads).toBe(3);
+    source.set(agent("d", "claude"));
+    await expect.poll(() => titles(plain)).toEqual(["a", "d"]);
+    expect(host.received("test.directory.sync.request")).toHaveLength(1);
+    expect(titles(explicit)).toEqual(["a", "d"]);
+
+    plain.unsubscribe();
+    explicit.unsubscribe();
+    await expect
+      .poll(() => active)
+      .toEqual([
+        ["foreground", true],
+        ["foreground", false],
+      ]);
+  });
+
+  test("a reconnect catches up with upserts and removals", async () => {
+    const { source, host } = startDirectory([agent("a", "claude"), agent("b", "claude")]);
+    const client = await connect(host, { providers: new Set(["claude"]) });
+    const directory = watch(client.sync(TestDirectory, {}));
+    await directory.ready();
+
+    await currentConnection(host).drop();
+    source.delete("a");
+    source.set(agent("c", "claude"));
+    await expect.poll(() => host.connections.length).toBe(2);
+    await expect.poll(() => titles(directory)).toEqual(["b", "c"]);
+    const [resumed] = responses(currentConnection(host), "test.directory.sync.response");
+    expect(resumed?.sync).toMatchObject({ mode: "changes" });
+    expect(resumed?.delta).toMatchObject({
+      upserts: [{ value: { id: "c" } }],
+      removals: [{ id: "a" }],
+    });
+  });
+
+  test("a partition the daemon evicted comes back as a snapshot in a new epoch", async () => {
+    const { host } = startDirectory(
+      [agent("a", "claude"), agent("bg", "claude", { background: true })],
+      { maxRetainedPartitions: 1 },
+    );
+    const client = await connect(host, { providers: new Set(["claude"]) });
+
+    const all = watch(client.sync(TestDirectory, { includeBackground: true }));
+    await all.ready();
+    all.unsubscribe();
+    const foreground = watch(client.sync(TestDirectory, {}));
+    await foreground.ready();
+    foreground.unsubscribe();
+    // The daemon now retains only the foreground partition and has dropped the other.
+    await expect
+      .poll(
+        () => currentConnection(host).sent.filter(ofType("subscription.release.response")).length,
+      )
+      .toBe(2);
+
+    const again = watch(client.sync(TestDirectory, { includeBackground: true }));
+    expect(again.snapshot().status).toBe("stale");
+    await again.ready();
+    expect(titles(again)).toEqual(["a", "bg"]);
+    const reread = responses(currentConnection(host), "test.directory.sync.response").at(-1);
+    expect(reread?.sync).toMatchObject({ mode: "snapshot", reason: "epoch_changed" });
+  });
+
+  test("a broken response backs off and retries until the store is ready", async () => {
+    const { host } = startDirectory([agent("a", "claude")]);
+    const client = await connect(host, { providers: new Set(["claude"]) });
+    const connection = currentConnection(host);
+    const stripSync: Parameters<SyncTestConnection["rewriteNext"]>[1] = (message) =>
+      ({
+        ...message,
+        payload: { ...(message as { payload: object }).payload, sync: undefined },
+      }) as typeof message;
+    for (let index = 0; index < 3; index += 1) {
+      connection.rewriteNext(ofType("test.directory.sync.response"), stripSync);
+    }
+
+    const directory = watch(client.sync(TestDirectory, {}));
+    await directory.ready();
+    expect(directory.statuses).toEqual([
+      "error",
+      "retrying",
+      "error",
+      "retrying",
+      "error",
+      "retrying",
+      "ready",
+    ]);
+    // Waits of 20ms, 40ms, then 40ms again at the cap.
+    const { timestamps } = directory;
+    const waits = [1, 3, 5].map((index) => timestamps[index]! - timestamps[index - 1]!);
+    expect(waits[0]).toBeGreaterThanOrEqual(18);
+    expect(waits[1]).toBeGreaterThanOrEqual(38);
+    expect(waits[2]).toBeGreaterThanOrEqual(38);
+    expect(titles(directory)).toEqual(["a"]);
+  });
+
+  test("a refused partition waits for a manual retry", async () => {
+    const source = createDirectorySource([agent("a", "claude")]);
+    const backend = createDirectoryBackend(source);
+    cleanups.push(() => backend.close());
+    let allowed = false;
+    const host = startHost<Session>([
+      syncRoute({
+        resource: TestDirectory,
+        backend,
+        authorize: () => {
+          if (!allowed) throw new Error("Not allowed");
+        },
+      }),
+    ]);
+    const client = await connect(host, { providers: new Set(["claude"]) });
+
+    const store = client.sync(TestDirectory, {});
+    const directory = watch(store);
+    await expect.poll(() => directory.snapshot().status).toBe("error");
+    expect(directory.snapshot().error?.message).toBe("Not allowed");
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(host.received("test.directory.sync.request")).toHaveLength(1);
+
+    allowed = true;
+    store.retry();
+    expect(directory.snapshot().status).toBe("retrying");
+    await directory.ready();
+    expect(directory.statuses).toEqual(["error", "retrying", "ready"]);
+    expect(titles(directory)).toEqual(["a"]);
+  });
+});
+
+describe("optimistic overlays", () => {
+  const idsOf = (watched: {
+    snapshot(): SyncSnapshot<{ readonly items: readonly DirectoryAgent[] }>;
+  }) => watched.snapshot().data?.items.map((item) => item.id) ?? [];
+
+  function startDirectory(initial: DirectoryAgent[]) {
+    const source = createDirectorySource(initial);
+    const backend = createDirectoryBackend(source);
+    cleanups.push(() => backend.close());
+    const host = startHost([syncRoute({ resource: TestDirectory, backend })]);
+    return { source, host };
+  }
+
+  function appendAgent(agent: DirectoryAgent) {
+    return (
+      state: {
+        readonly items: readonly DirectoryAgent[];
+        readonly byId: ReadonlyMap<string, DirectoryAgent>;
+        readonly meta: Record<string, never>;
+      } | null,
+    ) => {
+      if (state?.byId.has(agent.id)) return state;
+      const byId = new Map(state?.byId);
+      byId.set(agent.id, agent);
+      const items = Array.from(byId.values()).sort((a, b) => a.title.localeCompare(b.title));
+      return { items, byId, meta: state?.meta ?? {} };
+    };
+  }
+
+  test("projects across shared partition subscribers, tracks pending keys, rolls back, and never persists optimistic data", async () => {
+    const { host } = startDirectory([{ id: "a", title: "Alpha", provider: "claude" }]);
+    const persistence = createMemorySyncPersistence();
+    const client = await connect(host, undefined, { persistence });
+
+    const first = watch(client.sync(TestDirectory, {}));
+    const second = watch(client.sync(TestDirectory, { includeBackground: false }));
+    await first.ready();
+    expect(first.snapshot().pending).toEqual(new Set());
+
+    // Add through a third handle for the same partition.
+    const pending = client.sync(TestDirectory, {}).optimistic({
+      key: "b",
+      apply: appendAgent({ id: "b", title: "Beta", provider: "codex" }),
+      settled: (state) => state.byId.has("b"),
+    });
+
+    expect(first.snapshot().data?.items.map((item) => item.id)).toEqual(["a", "b"]);
+    expect(second.snapshot().data?.items.map((item) => item.id)).toEqual(["a", "b"]);
+    expect(first.snapshot().pending).toEqual(new Set(["b"]));
+
+    // Persistence only keeps authoritative server state, never optimistic overlays.
+    const persisted = await persistence.load(JSON.stringify([TestDirectory.prefix, "foreground"]));
+    expect(
+      (persisted?.state as { items: DirectoryAgent[] } | undefined)?.items.map((item) => item.id),
+    ).toEqual(["a"]);
+
+    pending.rollback();
+    expect(first.snapshot().data?.items.map((item) => item.id)).toEqual(["a"]);
+    expect(second.snapshot().data?.items.map((item) => item.id)).toEqual(["a"]);
+    expect(first.snapshot().pending).toEqual(new Set());
+  });
+
+  test("drops immediately with zero extra sync requests when commit sees authoritative state already settled", async () => {
+    const { source, host } = startDirectory([{ id: "a", title: "Alpha", provider: "claude" }]);
+    const client = await connect(host, undefined);
+    const directory = watch(client.sync(TestDirectory, {}));
+    await directory.ready();
+    expect(host.received("test.directory.sync.request")).toHaveLength(1);
+
+    const handle = client.sync(TestDirectory, {}).optimistic({
+      key: "b",
+      apply: appendAgent({ id: "b", title: "Beta", provider: "codex" }),
+      settled: (state) => state.byId.has("b"),
+    });
+
+    // Server publishes the live update before commit() runs.
+    source.set({ id: "b", title: "Beta", provider: "codex" });
+    await expect.poll(() => idsOf(directory)).toEqual(["a", "b"]);
+    // Still pending until commit(), with no duplicate row.
+    expect(directory.snapshot().pending).toEqual(new Set(["b"]));
+
+    handle.commit();
+    expect(idsOf(directory)).toEqual(["a", "b"]);
+    expect(directory.snapshot().pending).toEqual(new Set());
+    expect(host.received("test.directory.sync.request")).toHaveLength(1);
+  });
+
+  test("holds committed overlay without flashing until catch-up confirms, and drops ghosts when host never kept the item", async () => {
+    const { source, host } = startDirectory([{ id: "a", title: "Alpha", provider: "claude" }]);
+    const client = await connect(host, undefined);
+    const directory = watch(client.sync(TestDirectory, {}));
+    await directory.ready();
+
+    // Case 1: commit arrives before live update (drop the live frame so catch-up delivers it).
+    const connection = currentConnection(host);
+    connection.rewriteNext(ofType("test.directory.update"), () => null);
+    const seenIds: string[][] = [];
+    const unsub = directory.store.subscribe(() => {
+      seenIds.push(idsOf(directory));
+    });
+    cleanups.push(unsub);
+
+    const first = directory.store.optimistic({
+      key: "b",
+      apply: appendAgent({ id: "b", title: "Beta", provider: "codex" }),
+      settled: (state) => state.byId.has("b"),
+    });
+    source.set({ id: "b", title: "Beta", provider: "codex" });
+    first.commit();
+
+    // Never flashed back to ["a"] while catching up.
+    await expect.poll(() => directory.snapshot().pending.size).toBe(0);
+    expect(directory.snapshot().data?.items.map((item) => item.id)).toEqual(["a", "b"]);
+    expect(seenIds.every((ids) => ids.includes("b"))).toBe(true);
+
+    // Case 2: host immediately removed/dispatched the item so authoritative state never contains "c".
+    const ghost = directory.store.optimistic({
+      key: "c",
+      apply: appendAgent({ id: "c", title: "Gamma", provider: "codex" }),
+      settled: (state) => state.byId.has("c"),
+    });
+    expect(directory.snapshot().data?.items.map((item) => item.id)).toEqual(["a", "b", "c"]);
+    ghost.commit();
+
+    // Catch-up runs strictly after commit() and clears the overlay cleanly instead of sticking.
+    await expect.poll(() => directory.snapshot().pending.size).toBe(0);
+    expect(directory.snapshot().data?.items.map((item) => item.id)).toEqual(["a", "b"]);
+  });
+
+  test("stacks multiple concurrent overlays, rolls back one independently, and survives reconnect", async () => {
+    const { source, host } = startDirectory([{ id: "a", title: "Alpha", provider: "claude" }]);
+    const client = await connect(host, undefined);
+    const directory = watch(client.sync(TestDirectory, {}));
+    await directory.ready();
+
+    const first = directory.store.optimistic({
+      key: "b",
+      apply: appendAgent({ id: "b", title: "Beta", provider: "codex" }),
+      settled: (state) => state.byId.has("b"),
+    });
+    const second = directory.store.optimistic({
+      key: "c",
+      apply: appendAgent({ id: "c", title: "Gamma", provider: "codex" }),
+      settled: (state) => state.byId.has("c"),
+    });
+    expect(directory.snapshot().data?.items.map((item) => item.id)).toEqual(["a", "b", "c"]);
+    expect(directory.snapshot().pending).toEqual(new Set(["b", "c"]));
+
+    first.rollback();
+    expect(directory.snapshot().data?.items.map((item) => item.id)).toEqual(["a", "c"]);
+    expect(directory.snapshot().pending).toEqual(new Set(["c"]));
+
+    // Overlay survives disconnect + reconnect, then settles once server has it.
+    await host.connections[0]!.drop();
+    await expect.poll(() => directory.snapshot().status).toBe("stale");
+    expect(directory.snapshot().data?.items.map((item) => item.id)).toEqual(["a", "c"]);
+    source.set({ id: "c", title: "Gamma", provider: "codex" });
+    await directory.ready();
+    second.commit();
+    expect(directory.snapshot().data?.items.map((item) => item.id)).toEqual(["a", "c"]);
+    expect(directory.snapshot().pending).toEqual(new Set());
+  });
+});
+
+describe("catch-up races against a deferred host", () => {
+  interface PendingRequest {
+    message: SyncRequestMessage;
+    resolve: (payload: SyncResponse) => void;
+  }
+
+  /** A SyncHost whose settlements the test orders by hand, so response order is deterministic. */
+  function createDeferredHost() {
+    const requests: PendingRequest[] = [];
+    const subscriptions = new OwnedSubscriptions({
+      release: async () => {},
+      failed(error) {
+        throw error;
+      },
+    });
+    subscriptions.restore();
+    const host: SyncHost = {
+      request: (message) =>
+        new Promise<SyncResponse>((resolve) => {
+          requests.push({ message, resolve });
+        }),
+      observe: (request) => subscriptions.observe(request),
+    };
+    return {
+      host,
+      get requestCount() {
+        return requests.length;
+      },
+      async request(number: number) {
+        await expect.poll(() => requests.length).toBe(number);
+        return requests[number - 1]!;
+      },
+      emitLive(frame: SyncUpdatePayload<unknown>) {
+        subscriptions.receive({
+          type: TestTimeline.updateType,
+          payload: frame,
+        } as Parameters<OwnedSubscriptions["receive"]>[0]);
+      },
+      reconnect(registry: SyncedStoreRegistry) {
+        subscriptions.disconnected();
+        registry.disconnected();
+        subscriptions.restore();
+        registry.connected();
+      },
+    };
+  }
+
+  const row = (seq: number, id = `r${seq}`): TimelineRow => ({
+    seq,
+    id,
+    text: id,
+    updatedSeq: seq,
+  });
+
+  const snapshotResponse = (
+    epoch: string,
+    headSeq: number,
+    rows: TimelineRow[],
+    hasOlder = false,
+  ): SyncResponse =>
+    ({
+      requestId: "req",
+      subscriptionId: "sub-1",
+      error: null,
+      sync: {
+        mode: "snapshot",
+        epoch,
+        headSeq,
+        startSeq: rows[0]?.seq,
+        hasOlder,
+      },
+      snapshot: { rows },
+    }) as SyncResponse;
+
+  const changesResponse = (epoch: string, headSeq: number, rows: TimelineRow[]): SyncResponse =>
+    ({
+      requestId: "req",
+      subscriptionId: "sub-1",
+      error: null,
+      sync: { mode: "changes", epoch, headSeq },
+      delta: { rows, retirements: [] },
+    }) as SyncResponse;
+
+  const liveFrame = (
+    epoch: string,
+    prevSeq: number,
+    eventRow: TimelineRow,
+  ): SyncUpdatePayload<unknown> => ({
+    subscriptionId: "sub-1",
+    epoch,
+    prevSeq,
+    seq: eventRow.seq,
+    event: { kind: "row", row: eventRow },
+  });
+
+  async function startStore(options: { persistence?: SyncPersistence; first?: number } = {}) {
+    const fake = createDeferredHost();
+    const registry = new SyncedStoreRegistry({
+      host: fake.host,
+      ...(options.persistence ? { persistence: options.persistence } : {}),
+    });
+    const store = registry.store(
+      TestTimeline,
+      { agentId: "agent-1" },
+      {
+        reducer: timelineReducer,
+      },
+    );
+    const unsubscribe = store.subscribe(() => {});
+    cleanups.push(() => {
+      unsubscribe();
+      registry.clear();
+    });
+    const ids = () => store.getSnapshot().data?.rows.map((entry) => entry.id) ?? [];
+    const first = options.first ?? 1;
+    (await fake.request(1)).resolve(snapshotResponse("e1", first, [row(first)], true));
+    await expect.poll(ids).toEqual([row(first).id]);
+    return { fake, store, ids, registry };
+  }
+
+  test("replays a held frame from the new epoch after a second catch-up realigns the cursor", async () => {
+    const { fake, store, ids } = await startStore();
+    expect(ids()).toEqual(["r1"]);
+
+    // A gap starts catch-up #1; an epoch flip happens while it is in flight, and a live
+    // frame in the new epoch arrives behind it.
+    fake.emitLive(liveFrame("e1", 2, row(3, "r3")));
+    const gap = await fake.request(2);
+    fake.emitLive(liveFrame("e2", 1, row(2, "n2")));
+
+    // Catch-up #1 was read before the flip and still answers in the old epoch.
+    gap.resolve(changesResponse("e1", 2, [row(2, "r2")]));
+    const retry = await fake.request(3);
+    expect(retry.message.sync).toEqual({
+      epoch: "e1",
+      afterSeq: 3,
+    });
+
+    // The second catch-up realigns to the new epoch; the held frame then applies.
+    retry.resolve(snapshotResponse("e2", 1, [row(1, "n1")]));
+    await expect.poll(ids).toEqual(["n1", "n2"]);
+    expect(store.getSnapshot().status).toBe("ready");
+    expect(fake.requestCount).toBe(3);
+  });
+
+  test("drops a held frame whose epoch the host never adopts instead of re-asking forever", async () => {
+    const { fake, store, ids } = await startStore();
+
+    fake.emitLive(liveFrame("e-future", 1, row(2, "x2")));
+    const gap = await fake.request(2);
+    gap.resolve(changesResponse("e1", 1, []));
+    const retry = await fake.request(3);
+    retry.resolve(changesResponse("e1", 1, []));
+    fake.emitLive(liveFrame("e1", 1, row(2)));
+    (await fake.request(4)).resolve(changesResponse("e1", 1, []));
+    await expect.poll(ids).toEqual(["r1", "r2"]);
+    expect(fake.requestCount).toBe(4);
+    expect(store.getSnapshot().status).toBe("ready");
+  });
+
+  test("a second catch-up trigger joins the flight instead of committing an older cursor over a newer one", async () => {
+    const { fake, store, ids } = await startStore();
+    expect(ids()).toEqual(["r1"]);
+
+    const localRow = row(900, "local");
+    const handle = store.optimistic({
+      key: "local",
+      apply: (state) =>
+        !state || state.rows.some((entry) => entry.id === "local")
+          ? state
+          : { rows: [...state.rows, localRow] },
+      settled: (state) => state.rows.some((entry) => entry.id === "r5"),
+    });
+    expect(store.getSnapshot().pending).toEqual(new Set(["local"]));
+
+    // The overlay stays pending until the gap read returns r5 and satisfies its predicate.
+    fake.emitLive(liveFrame("e1", 3, row(5)));
+    const gap = await fake.request(2);
+    handle.commit();
+    expect(store.getSnapshot().pending).toEqual(new Set(["local"]));
+
+    // loadOlder observes the epoch replaced while its page was in flight and asks for a
+    // catch-up. That trigger joins the running flight instead of issuing a competing one.
+    const older = store.loadOlder();
+    const page = await fake.request(3);
+    expect(page.message.page?.direction).toBe("before");
+    page.resolve(snapshotResponse("e-other", 99, []));
+    await older;
+    expect(fake.requestCount).toBe(3);
+
+    // The single flight answers with the newest head and settles the overlay against it.
+    gap.resolve(changesResponse("e1", 5, [row(2), row(3), row(4), row(5)]));
+    const refresh = await fake.request(4);
+
+    expect(ids()).toEqual(["r1", "r2", "r3", "r4", "r5"]);
+    expect(store.getSnapshot().pending).toEqual(new Set());
+    expect(store.getSnapshot().status).toBe("ready");
+    expect(fake.requestCount).toBe(4);
+    refresh.resolve(snapshotResponse("e-other", 1, [row(1, "new")]));
+    await expect.poll(ids).toEqual(["new"]);
+  });
+
+  test("drops only the stuck head frame when the producer keeps advancing, keeping valid frames behind it", async () => {
+    const { fake, store, ids } = await startStore();
+
+    // Head frame belongs to an epoch this host never adopts; a valid frame queues behind it.
+    fake.emitLive(liveFrame("e-future", 1, row(2, "x2")));
+    const gap = await fake.request(2);
+    fake.emitLive(liveFrame("e1", 3, row(4)));
+
+    // The producer advances on every pass, so cursor movement alone must not reset the guard.
+    gap.resolve(changesResponse("e1", 2, [row(2)]));
+    const retry = await fake.request(3);
+    retry.resolve(changesResponse("e1", 3, [row(3)]));
+    const refresh = await fake.request(4);
+    refresh.resolve(changesResponse("e1", 3, []));
+    await expect.poll(ids).toEqual(["r1", "r2", "r3", "r4"]);
+    expect(store.getSnapshot().status).toBe("ready");
+  });
+
+  test("keeps a concurrent older page when the outstanding gap read returns", async () => {
+    const { fake, store, ids } = await startStore({ first: 2 });
+    fake.emitLive(liveFrame("e1", 3, row(4)));
+    const gap = await fake.request(2);
+    const older = store.loadOlder();
+    (await fake.request(3)).resolve(snapshotResponse("e1", 2, [row(1)]));
+    await older;
+    expect(ids()).toEqual(["r1", "r2"]);
+    gap.resolve(snapshotResponse("e1", 2, [row(2, "stale")]));
+    const retry = await fake.request(4);
+    expect(retry.message.sync).toEqual({ epoch: "e1", afterSeq: 2 });
+    retry.resolve(changesResponse("e1", 3, [row(3)]));
+    await expect.poll(ids).toEqual(["r1", "r2", "r3", "r4"]);
+  });
+
+  test("cancels the old gap read and held frames on reconnect", async () => {
+    const { fake, store, ids, registry } = await startStore();
+    fake.emitLive(liveFrame("e1", 2, row(3)));
+    const gap = await fake.request(2);
+    fake.reconnect(registry);
+
+    expect(store.getSnapshot().status).toBe("stale");
+    const restored = await fake.request(3);
+    gap.resolve(changesResponse("e1", 2, [row(2)]));
+    restored.resolve(snapshotResponse("e2", 1, [row(1, "new")]));
+    await expect.poll(ids).toEqual(["new"]);
+    fake.emitLive(liveFrame("e2", 1, row(2, "next")));
+    expect(ids()).toEqual(["new", "next"]);
+    expect(fake.requestCount).toBe(3);
+  });
+
+  test("produces no further requests after the registry is cleared mid-flight", async () => {
+    const { fake, store, ids, registry } = await startStore();
+
+    fake.emitLive(liveFrame("e1", 2, row(3)));
+    const gap = await fake.request(2);
+
+    registry.clear();
+    gap.resolve(changesResponse("e1", 3, [row(2), row(3)]));
+    const unsubscribe = store.subscribe(() => {});
+    cleanups.push(unsubscribe);
+    (await fake.request(3)).resolve(snapshotResponse("e2", 1, [row(1, "fresh")]));
+    await expect.poll(ids).toEqual(["fresh"]);
+    expect(fake.requestCount).toBe(3);
+  });
+
+  test("stops replaying held frames when a listener clears the registry during replay", async () => {
+    const persistence = createMemorySyncPersistence<unknown>(8);
+    const { fake, store, registry } = await startStore({ persistence });
+
+    fake.emitLive(liveFrame("e1", 2, row(3)));
+    const gap = await fake.request(2);
+    fake.emitLive(liveFrame("e1", 3, row(4)));
+
+    let armed = true;
+    const unsubscribe = store.subscribe(() => {
+      if (!armed) return;
+      let sawR3 = false;
+      for (const entry of store.getSnapshot().data?.rows ?? []) {
+        if (entry.id === "r3") sawR3 = true;
+      }
+      if (!sawR3) return;
+      armed = false;
+      registry.clear();
+    });
+    cleanups.push(unsubscribe);
+
+    gap.resolve(changesResponse("e1", 2, [row(2)]));
+    await expect.poll(() => armed).toBe(false);
+    const restored = new SyncedStoreRegistry({ host: fake.host, persistence });
+    const cached = restored.store(
+      TestTimeline,
+      { agentId: "agent-1" },
+      { reducer: timelineReducer },
+    );
+    cleanups.push(
+      cached.subscribe(() => {}),
+      () => restored.clear(),
+    );
+    await fake.request(3);
+    expect(cached.getSnapshot().data?.rows.map((entry) => entry.id)).toEqual(["r1", "r2", "r3"]);
+  });
+});

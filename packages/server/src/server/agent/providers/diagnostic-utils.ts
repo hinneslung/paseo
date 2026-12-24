@@ -1,6 +1,7 @@
 import { constants } from "node:fs";
 import { access, stat } from "node:fs/promises";
 import path from "node:path";
+import stripAnsi from "strip-ansi";
 
 import {
   createProviderEnvSpec,
@@ -44,7 +45,7 @@ export function formatDiagnosticStatus(
 
 const DIAGNOSTIC_OUTPUT_CAP = 4096;
 
-function truncateForDiagnostic(value: string): string {
+export function truncateForDiagnostic(value: string): string {
   const trimmed = value.trim();
   if (trimmed.length <= DIAGNOSTIC_OUTPUT_CAP) {
     return trimmed;
@@ -135,11 +136,15 @@ export function toDiagnosticErrorMessage(error: unknown): string {
   return formatNonErrorDiagnostic(error);
 }
 
-export async function resolveBinaryVersion(binaryPath: string): Promise<string> {
+export async function resolveBinaryVersion(
+  binaryPath: string,
+  signal?: AbortSignal,
+): Promise<string> {
   try {
     const { stdout } = await execCommand(binaryPath, ["--version"], {
       ...createProviderEnvSpec(),
       timeout: 5_000,
+      signal,
     });
     return stdout.trim() || "unknown";
   } catch (error) {
@@ -384,13 +389,22 @@ export async function buildCommandResolutionDiagnosticRows(
   ];
 }
 
+/** Run a version command and return its trimmed output, stdout first. Throws when it fails. */
+export async function readCommandVersionOutput(
+  invocation: BinaryDiagnosticVersionCommand & { signal?: AbortSignal },
+): Promise<string> {
+  const { stdout, stderr } = await execCommand(invocation.command, invocation.args, {
+    ...createProviderEnvSpec({ runtimeSettings: { env: invocation.env } }),
+    timeout: 5_000,
+    signal: invocation.signal,
+  });
+  // Some CLIs style `--version` for a terminal even when piped; callers show the text as is.
+  return stripAnsi(stdout).trim() || stripAnsi(stderr).trim();
+}
+
 async function resolveCommandVersion(invocation: BinaryDiagnosticVersionCommand): Promise<string> {
   try {
-    const { stdout, stderr } = await execCommand(invocation.command, invocation.args, {
-      ...createProviderEnvSpec({ runtimeSettings: { env: invocation.env } }),
-      timeout: 5_000,
-    });
-    return stdout.trim() || stderr.trim() || "unknown";
+    return (await readCommandVersionOutput(invocation)) || "unknown";
   } catch (error) {
     return `error: ${toDiagnosticErrorMessage(error)}`;
   }

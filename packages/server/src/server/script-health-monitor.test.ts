@@ -5,11 +5,12 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { findFreePort, ScriptRouteStore } from "./script-proxy.js";
+import { findFreePort } from "./workspace-service-port-allocator.js";
 import { ScriptHealthMonitor, type ScriptHealthEntry } from "./script-health-monitor.js";
 import { spawnWorkspaceScript } from "./worktree-bootstrap.js";
+import { createTestProjectConfigStore } from "../test-utils/project-config-store.js";
 import { WorkspaceScriptRuntimeStore } from "./workspace-script-runtime-store.js";
-import type { TerminalManager } from "./terminal/terminal-manager.js";
+import type { TerminalManager } from "../terminal/terminal-manager.js";
 
 interface TcpServerHandle {
   port: number;
@@ -68,13 +69,7 @@ function createStubTerminalManager(
         subscribe: () => () => {},
         onExit: () => () => {},
         onCommandFinished: () => () => {},
-        getState: () => ({
-          rows: 1,
-          cols: 1,
-          grid: [[{ char: "$" }]],
-          scrollback: [],
-          cursor: { row: 0, col: 0 },
-        }),
+        hasOutput: () => true,
         kill: () => {},
         onTitleChange: () => () => {},
         getSize: () => ({ rows: 1, cols: 1 }),
@@ -99,14 +94,14 @@ function createStubTerminalManager(
   };
 }
 
-async function startTcpServer(): Promise<TcpServerHandle> {
+async function startTcpServer(host = "127.0.0.1"): Promise<TcpServerHandle> {
   const server = net.createServer((socket) => {
     socket.end();
   });
 
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
+    server.listen(0, host, () => {
       server.off("error", reject);
       resolve();
     });
@@ -143,6 +138,21 @@ async function advancePoll(ms: number): Promise<void> {
   }
 }
 
+function registerRunningService(
+  runtimeStore: WorkspaceScriptRuntimeStore,
+  input: { workspaceId: string; scriptName: string; port: number },
+): void {
+  runtimeStore.set({
+    workspaceId: input.workspaceId,
+    scriptName: input.scriptName,
+    type: "service",
+    lifecycle: "running",
+    terminalId: `term-${input.scriptName}`,
+    exitCode: null,
+    port: input.port,
+  });
+}
+
 describe("ScriptHealthMonitor", () => {
   const servers = new Set<net.Server>();
 
@@ -153,16 +163,52 @@ describe("ScriptHealthMonitor", () => {
     servers.clear();
   });
 
-  it("starts new service routes in pending and transitions to healthy after the grace period", async () => {
+  it.each(["127.0.0.1", "::1"])("reports a service bound only to %s as healthy", async (host) => {
+    const service = await startTcpServer(host);
+    servers.add(service.server);
+    const runtimeStore = new WorkspaceScriptRuntimeStore();
+    registerRunningService(runtimeStore, {
+      workspaceId: "workspace-a",
+      scriptName: "api",
+      port: service.port,
+    });
+    const updates: ScriptHealthEntry[][] = [];
+    const monitor = new ScriptHealthMonitor({
+      runtimeStore,
+      onChange: (_workspaceId, scripts) => updates.push(scripts),
+      pollIntervalMs: 10,
+      probeTimeoutMs: 100,
+      graceMs: 0,
+      failuresBeforeStopped: 1,
+    });
+    monitor.start();
+    try {
+      await vi.waitFor(() => {
+        expect(updates).toEqual([
+          [
+            {
+              scriptName: "api",
+              port: service.port,
+              health: "healthy",
+            },
+          ],
+        ]);
+      });
+    } finally {
+      monitor.stop();
+    }
+  });
+
+  it("starts new running services in pending and transitions to healthy after the grace period", async () => {
     vi.useFakeTimers();
 
     const healthy = await startTcpServer();
     servers.add(healthy.server);
 
-    const routeStore = new ScriptRouteStore();
+    const runtimeStore = new WorkspaceScriptRuntimeStore();
     const onChange = vi.fn<(workspaceId: string, services: ScriptHealthEntry[]) => void>();
     const monitor = new ScriptHealthMonitor({
-      serviceProxy: routeStore,
+      runtimeStore,
       onChange,
       pollIntervalMs: 1_000,
       probeTimeoutMs: 100,
@@ -170,29 +216,26 @@ describe("ScriptHealthMonitor", () => {
     });
 
     monitor.start();
-    routeStore.registerRoute({
-      hostname: "route-b.example.localhost",
-      port: healthy.port,
+    registerRunningService(runtimeStore, {
       workspaceId: "workspace-a",
-      projectSlug: "repo",
       scriptName: "api",
+      port: healthy.port,
     });
 
-    expect(monitor.getHealthForHostname("route-b.example.localhost")).toBe("pending");
+    expect(monitor.getHealthForScript("workspace-a", "api")).toBe("pending");
 
     await advancePoll(4_000);
-    expect(monitor.getHealthForHostname("route-b.example.localhost")).toBe("pending");
+    expect(monitor.getHealthForScript("workspace-a", "api")).toBe("pending");
     expect(onChange).not.toHaveBeenCalled();
 
     await advancePoll(1_000);
     monitor.stop();
 
-    expect(monitor.getHealthForHostname("route-b.example.localhost")).toBe("healthy");
+    expect(monitor.getHealthForScript("workspace-a", "api")).toBe("healthy");
     expect(onChange).toHaveBeenCalledTimes(1);
     expect(onChange).toHaveBeenCalledWith("workspace-a", [
       {
         scriptName: "api",
-        hostname: "route-b.example.localhost",
         port: healthy.port,
         health: "healthy",
       },
@@ -203,18 +246,16 @@ describe("ScriptHealthMonitor", () => {
     vi.useFakeTimers();
 
     const deadPort = await findFreePort();
-    const routeStore = new ScriptRouteStore();
-    routeStore.registerRoute({
-      hostname: "route-b.example.localhost",
-      port: deadPort,
+    const runtimeStore = new WorkspaceScriptRuntimeStore();
+    registerRunningService(runtimeStore, {
       workspaceId: "workspace-a",
-      projectSlug: "repo",
       scriptName: "api",
+      port: deadPort,
     });
 
     const onChange = vi.fn<(workspaceId: string, services: ScriptHealthEntry[]) => void>();
     const monitor = new ScriptHealthMonitor({
-      serviceProxy: routeStore,
+      runtimeStore,
       onChange,
       pollIntervalMs: 1_000,
       probeTimeoutMs: 100,
@@ -222,22 +263,21 @@ describe("ScriptHealthMonitor", () => {
       failuresBeforeStopped: 2,
     });
 
-    expect(monitor.getHealthForHostname("route-b.example.localhost")).toBe("pending");
+    expect(monitor.getHealthForScript("workspace-a", "api")).toBe("pending");
 
     monitor.start();
     await advancePoll(2_000);
-    expect(monitor.getHealthForHostname("route-b.example.localhost")).toBe("pending");
+    expect(monitor.getHealthForScript("workspace-a", "api")).toBe("pending");
     expect(onChange).not.toHaveBeenCalled();
 
     await advancePoll(1_000);
     monitor.stop();
 
-    expect(monitor.getHealthForHostname("route-b.example.localhost")).toBe("unhealthy");
+    expect(monitor.getHealthForScript("workspace-a", "api")).toBe("unhealthy");
     expect(onChange).toHaveBeenCalledTimes(1);
     expect(onChange).toHaveBeenCalledWith("workspace-a", [
       {
         scriptName: "api",
-        hostname: "route-b.example.localhost",
         port: deadPort,
         health: "unhealthy",
       },
@@ -250,18 +290,16 @@ describe("ScriptHealthMonitor", () => {
     const healthy = await startTcpServer();
     servers.add(healthy.server);
 
-    const routeStore = new ScriptRouteStore();
-    routeStore.registerRoute({
-      hostname: "route-b.example.localhost",
-      port: healthy.port,
+    const runtimeStore = new WorkspaceScriptRuntimeStore();
+    registerRunningService(runtimeStore, {
       workspaceId: "workspace-a",
-      projectSlug: "repo",
       scriptName: "api",
+      port: healthy.port,
     });
 
     const onChange = vi.fn<(workspaceId: string, services: ScriptHealthEntry[]) => void>();
     const monitor = new ScriptHealthMonitor({
-      serviceProxy: routeStore,
+      runtimeStore,
       onChange,
       pollIntervalMs: 1_000,
       probeTimeoutMs: 100,
@@ -281,18 +319,16 @@ describe("ScriptHealthMonitor", () => {
     const healthy = await startTcpServer();
     servers.add(healthy.server);
 
-    const routeStore = new ScriptRouteStore();
-    routeStore.registerRoute({
-      hostname: "route-b.example.localhost",
-      port: healthy.port,
+    const runtimeStore = new WorkspaceScriptRuntimeStore();
+    registerRunningService(runtimeStore, {
       workspaceId: "workspace-a",
-      projectSlug: "repo",
       scriptName: "api",
+      port: healthy.port,
     });
 
     const onChange = vi.fn<(workspaceId: string, services: ScriptHealthEntry[]) => void>();
     const monitor = new ScriptHealthMonitor({
-      serviceProxy: routeStore,
+      runtimeStore,
       onChange,
       pollIntervalMs: 1_000,
       probeTimeoutMs: 100,
@@ -308,42 +344,39 @@ describe("ScriptHealthMonitor", () => {
     servers.delete(healthy.server);
 
     await advancePoll(1_000);
-    expect(monitor.getHealthForHostname("route-b.example.localhost")).toBe("healthy");
+    expect(monitor.getHealthForScript("workspace-a", "api")).toBe("healthy");
     expect(onChange).toHaveBeenCalledTimes(1);
 
     await advancePoll(1_000);
     monitor.stop();
 
-    expect(monitor.getHealthForHostname("route-b.example.localhost")).toBe("unhealthy");
+    expect(monitor.getHealthForScript("workspace-a", "api")).toBe("unhealthy");
     expect(onChange).toHaveBeenCalledTimes(2);
     expect(onChange).toHaveBeenLastCalledWith("workspace-a", [
       {
         scriptName: "api",
-        hostname: "route-b.example.localhost",
         port: healthy.port,
         health: "unhealthy",
       },
     ]);
   });
 
-  it("stops polling removed service routes and clears their health state", async () => {
+  it("stops polling stopped services and clears their health state", async () => {
     vi.useFakeTimers();
 
     const healthy = await startTcpServer();
     servers.add(healthy.server);
 
-    const routeStore = new ScriptRouteStore();
-    routeStore.registerRoute({
-      hostname: "route-b.example.localhost",
-      port: healthy.port,
+    const runtimeStore = new WorkspaceScriptRuntimeStore();
+    registerRunningService(runtimeStore, {
       workspaceId: "workspace-a",
-      projectSlug: "repo",
       scriptName: "api",
+      port: healthy.port,
     });
 
     const onChange = vi.fn<(workspaceId: string, services: ScriptHealthEntry[]) => void>();
     const monitor = new ScriptHealthMonitor({
-      serviceProxy: routeStore,
+      runtimeStore,
       onChange,
       pollIntervalMs: 1_000,
       probeTimeoutMs: 100,
@@ -353,17 +386,25 @@ describe("ScriptHealthMonitor", () => {
 
     monitor.start();
     await advancePoll(1_000);
-    expect(monitor.getHealthForHostname("route-b.example.localhost")).toBe("healthy");
+    expect(monitor.getHealthForScript("workspace-a", "api")).toBe("healthy");
     expect(onChange).toHaveBeenCalledTimes(1);
 
-    routeStore.removeRoute("route-b.example.localhost");
+    runtimeStore.set({
+      workspaceId: "workspace-a",
+      scriptName: "api",
+      type: "service",
+      lifecycle: "stopped",
+      terminalId: "term-api",
+      exitCode: 0,
+      port: null,
+    });
     await closeServer(healthy.server);
     servers.delete(healthy.server);
 
     await advancePoll(3_000);
     monitor.stop();
 
-    expect(monitor.getHealthForHostname("route-b.example.localhost")).toBeNull();
+    expect(monitor.getHealthForScript("workspace-a", "api")).toBeNull();
     expect(onChange).toHaveBeenCalledTimes(1);
   });
 
@@ -375,25 +416,21 @@ describe("ScriptHealthMonitor", () => {
     servers.add(api.server);
     servers.add(web.server);
 
-    const routeStore = new ScriptRouteStore();
-    routeStore.registerRoute({
-      hostname: "route-b.example.localhost",
-      port: api.port,
+    const runtimeStore = new WorkspaceScriptRuntimeStore();
+    registerRunningService(runtimeStore, {
       workspaceId: "workspace-a",
-      projectSlug: "repo",
       scriptName: "api",
+      port: api.port,
     });
-    routeStore.registerRoute({
-      hostname: "route-c.example.localhost",
-      port: web.port,
+    registerRunningService(runtimeStore, {
       workspaceId: "workspace-a",
-      projectSlug: "repo",
       scriptName: "web",
+      port: web.port,
     });
 
     const onChange = vi.fn<(workspaceId: string, services: ScriptHealthEntry[]) => void>();
     const monitor = new ScriptHealthMonitor({
-      serviceProxy: routeStore,
+      runtimeStore,
       onChange,
       pollIntervalMs: 1_000,
       probeTimeoutMs: 100,
@@ -408,20 +445,18 @@ describe("ScriptHealthMonitor", () => {
     expect(onChange).toHaveBeenCalledWith("workspace-a", [
       {
         scriptName: "api",
-        hostname: "route-b.example.localhost",
         port: api.port,
         health: "healthy",
       },
       {
         scriptName: "web",
-        hostname: "route-c.example.localhost",
         port: web.port,
         health: "healthy",
       },
     ]);
   });
 
-  it("only probes service routes because plain scripts never register routes", async () => {
+  it("only probes running services and ignores plain scripts", async () => {
     vi.useFakeTimers();
 
     const service = await startTcpServer();
@@ -435,23 +470,21 @@ describe("ScriptHealthMonitor", () => {
         },
       },
     });
-    const routeStore = new ScriptRouteStore();
     const runtimeStore = new WorkspaceScriptRuntimeStore();
     const createTerminalCalls: Array<{ cwd: string; name?: string; env?: Record<string, string> }> =
       [];
 
     try {
+      const projectConfigStore = createTestProjectConfigStore();
       await Promise.all(
         ["typecheck", "api"].map((scriptName) =>
           spawnWorkspaceScript({
             repoRoot: workspace.repoDir,
             workspaceId: workspace.repoDir,
-            projectSlug: "repo",
             branchName: null,
             scriptName,
-            daemonPort: null,
-            serviceProxy: routeStore,
             runtimeStore,
+            projectConfigStore,
             terminalManager: createStubTerminalManager(
               createTerminalCalls,
             ) as unknown as TerminalManager,
@@ -460,19 +493,21 @@ describe("ScriptHealthMonitor", () => {
       );
 
       expect(createTerminalCalls).toHaveLength(2);
-      expect(routeStore.listRoutes()).toEqual([
+      expect(runtimeStore.listRunningServices()).toEqual([
         {
-          hostname: "api--repo.localhost",
-          port: service.port,
           workspaceId: workspace.repoDir,
-          projectSlug: "repo",
           scriptName: "api",
+          type: "service",
+          lifecycle: "running",
+          terminalId: "term-api",
+          exitCode: null,
+          port: service.port,
         },
       ]);
 
       const onChange = vi.fn<(workspaceId: string, services: ScriptHealthEntry[]) => void>();
       const monitor = new ScriptHealthMonitor({
-        serviceProxy: routeStore,
+        runtimeStore,
         onChange,
         pollIntervalMs: 1_000,
         probeTimeoutMs: 100,
@@ -487,12 +522,11 @@ describe("ScriptHealthMonitor", () => {
       expect(onChange).toHaveBeenCalledWith(workspace.repoDir, [
         {
           scriptName: "api",
-          hostname: "api--repo.localhost",
           port: service.port,
           health: "healthy",
         },
       ]);
-      expect(monitor.getHealthForHostname("typecheck")).toBeNull();
+      expect(monitor.getHealthForScript(workspace.repoDir, "typecheck")).toBeNull();
     } finally {
       workspace.cleanup();
     }
@@ -506,25 +540,21 @@ describe("ScriptHealthMonitor", () => {
     servers.add(api.server);
     servers.add(web.server);
 
-    const routeStore = new ScriptRouteStore();
-    routeStore.registerRoute({
-      hostname: "route-b.example.localhost",
-      port: api.port,
+    const runtimeStore = new WorkspaceScriptRuntimeStore();
+    registerRunningService(runtimeStore, {
       workspaceId: "workspace-a",
-      projectSlug: "repo",
       scriptName: "api",
+      port: api.port,
     });
-    routeStore.registerRoute({
-      hostname: "route-c.example.localhost",
-      port: web.port,
+    registerRunningService(runtimeStore, {
       workspaceId: "workspace-a",
-      projectSlug: "repo",
       scriptName: "web",
+      port: web.port,
     });
 
     const onChange = vi.fn<(workspaceId: string, services: ScriptHealthEntry[]) => void>();
     const monitor = new ScriptHealthMonitor({
-      serviceProxy: routeStore,
+      runtimeStore,
       onChange,
       pollIntervalMs: 1_000,
       probeTimeoutMs: 100,
@@ -552,13 +582,11 @@ describe("ScriptHealthMonitor", () => {
     expect(onChange).toHaveBeenCalledWith("workspace-a", [
       {
         scriptName: "api",
-        hostname: "route-b.example.localhost",
         port: api.port,
         health: "unhealthy",
       },
       {
         scriptName: "web",
-        hostname: "route-c.example.localhost",
         port: web.port,
         health: "unhealthy",
       },

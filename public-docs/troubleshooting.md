@@ -1,36 +1,60 @@
 ---
 title: Troubleshooting
-description: Why Paseo can't find a provider you've installed, and how to fix the PATH and environment mismatches behind most setup issues.
+description: Fix Linux AppImage launch errors, missing providers, environment mismatches, and configuration reload issues.
 nav: Troubleshooting
-order: 50
-category: Troubleshooting
+order: 90
+category: Community
 ---
 
 # Troubleshooting
 
-Almost every "it works in my terminal but not in Paseo" problem is the same thing: Paseo and your terminal aren't searching the same `PATH`. This page covers how to spot that and fix it.
+## AppImage does not open on Linux
 
-## Paseo can't find my provider
+Make the downloaded AppImage executable and launch it from a terminal so you can read any error output:
 
-A provider you've installed shows as **Not installed**.
+```bash
+chmod +x Paseo-x86_64.AppImage
+./Paseo-x86_64.AppImage
+```
 
-Paseo launches the agent CLIs you've already installed, it doesn't bundle them (see [Providers](/docs/providers)). So it has to find the command on its own `PATH`. If your shell only adds that location to `PATH` under certain conditions, Paseo can miss it.
+If it prints `error loading libfuse.so.2`, run it without FUSE:
 
-### See what Paseo sees
+```bash
+./Paseo-x86_64.AppImage --appimage-extract-and-run
+```
 
-Open **Settings → your host → Providers**, tap the provider, then tap **Diagnostic**. The rows that matter:
+You can also install the `.deb` package on Debian or Ubuntu, or the `.rpm` package on Fedora, from the [download page](https://paseo.sh/download).
 
-- **Resolved path** — where Paseo found the binary, or `not found`.
-- **Daemon PATH** — the `PATH` Paseo is searching. Compare it to `echo $PATH` in a fresh terminal.
-- **Version** — whether the binary actually runs.
+## Paseo cannot find a provider
 
-`not found` together with a **Daemon PATH** that's missing your binary's directory is the common case: that directory is on your terminal's `PATH` but not on Paseo's.
+A provider you already installed shows as **Not installed**.
 
-### Fix it
+Paseo launches the agent CLIs installed on your machine rather than bundling them (see [Providers](/docs/providers)). If your shell only adds a binary's directory to `PATH` under specific conditions, the daemon may not find the command.
 
-The durable fix is to make sure the command is on `PATH` for a normal login shell, then restart Paseo, see [why Paseo's environment can differ](#why-paseos-environment-can-differ-from-your-terminal) for why that's the test that matters.
+### Inspect what Paseo sees
 
-If you'd rather pin it directly, set the binary path in `~/.paseo/config.json`:
+Open **Settings → your host → Providers**, select the provider, and open **Diagnostic report**. Check these rows:
+
+- **Resolved path**: where Paseo found the binary, or `not found`.
+- **Daemon PATH**: the `PATH` the daemon searches. Compare it with `echo $PATH` in a fresh terminal.
+- **Version**: whether the binary executes cleanly.
+
+You can request the same report from a terminal or agent:
+
+```bash
+paseo provider diagnostic <provider>
+paseo --host <host:port> provider diagnostic <provider> --json
+```
+
+Pass `--host` when the affected daemon is not the CLI's default local daemon.
+
+A `not found` result combined with a **Daemon PATH** missing the binary's directory means your terminal sees that directory but the daemon does not.
+
+### Fix the path
+
+For a durable fix, add the binary's directory to `PATH` in your login shell configuration and restart Paseo. See [Why the Paseo environment can differ from your terminal](#why-the-paseo-environment-can-differ-from-your-terminal).
+
+To pin a binary path directly instead, set `command` in `~/.paseo/config.json`:
 
 ```json
 {
@@ -44,28 +68,30 @@ If you'd rather pin it directly, set the binary path in `~/.paseo/config.json`:
 }
 ```
 
-`command` is `[binary, ...args]` and fully replaces the default launch command for that provider. Find the real path with `which -a claude`. `type -a claude` also tells you if `claude` is only a shell alias or function, those won't work, Paseo runs the binary directly, so use the path it points to. Restart the daemon after editing (see [below](#i-changed-configjson-but-nothing-happened)).
+`command` takes `[binary, ...args]` and replaces the default launch command for that provider (see [Custom binary](/docs/providers/custom#custom-binary)). Run `which -a claude` to find the binary path. Run `type -a claude` to check whether `claude` is a shell alias or function. Aliases and functions do not work because Paseo runs the binary directly, so point `command` at the underlying executable. After editing `config.json`, reload the configuration (see [Changes to config.json do not take effect](#changes-to-configjson-do-not-take-effect)).
 
-For alternative endpoints, multiple profiles, custom binaries, and ACP agents, see [Custom providers](/docs/custom-providers). For per-agent install links, see [Supported providers](/docs/supported-providers).
+See [Custom providers](/docs/providers/custom) for alternative endpoints, profiles, custom binaries, and ACP agents, and [Providers](/docs/providers) for per-agent install steps.
 
-## Why Paseo's environment can differ from your terminal
+## Why the Paseo environment can differ from your terminal
 
-The same mismatch shows up anywhere Paseo runs your tools, an agent, or a terminal, reporting `command not found` for something you use every day.
+When an agent, terminal, or workspace script reports `command not found` for a tool that works in your terminal, the cause is usually a `PATH` mismatch.
 
-When you open the **desktop app** from the Dock or Finder, the OS hands it a stripped-down environment, not your terminal's `PATH`. To compensate, Paseo runs your login shell once at startup (`$SHELL -i -l -c`), captures its environment, and hands that to the daemon and everything it spawns. The rule of thumb: **if a brand-new terminal can run the command, Paseo should too.** That's also the test, open a fresh terminal and try it there.
+On macOS and Linux, launching the **desktop app** from the Dock or an application launcher gives it a minimal OS environment without your terminal's `PATH`. At startup, Paseo runs your login shell once (`$SHELL -i -l -c`), captures its environment, and passes it to the daemon and every process the daemon spawns. If a brand-new terminal can run the command, Paseo should find it too. Open a fresh terminal to test.
 
-When you start the daemon yourself from a terminal (`paseo`), there's no login-shell step, it simply inherits that terminal's environment.
+When you start the daemon manually from a terminal with `paseo`, there is no login-shell capture step. The daemon inherits that terminal's environment directly.
 
-Either way, the fix for a missing tool lives in your shell config (`.zshrc`, `.zprofile`, …), not in Paseo. Tools installed through version managers (asdf, mise, nvm, …) are the usual offenders, make sure they initialize for a clean login shell, not only inside one you've already opened.
+Fix missing tools in your shell initialization files (`.zshrc`, `.zprofile`, `.bash_profile`, or equivalent), not inside Paseo. Version managers such as `asdf`, `mise`, and `nvm` are the most common source of mismatches, so make sure they initialize in a fresh login shell.
 
-This login-shell step runs on macOS and Linux. On Windows, Paseo uses the environment it was launched with.
+On Windows, Paseo uses the environment it was launched with and does not run a login-shell capture step.
 
 ## Reading the logs
 
-- **Desktop app** — the login-shell resolution is logged here. Look for `[login-shell-env]`: `applied` means it worked (it logs the `PATH` before and after); `failed; keeping inherited env` means it fell back to the stripped-down environment, with a `reason` (a timeout, a non-zero exit from your shell config, no output, …). A slow or erroring `.zshrc`/`.zprofile` is the usual cause.
-- **Daemon** — `~/.paseo/daemon.log` (`$PASEO_HOME/daemon.log` if you've set a custom home).
+Check two log files when diagnosing startup, provider, or environment problems:
 
-Desktop app log location:
+- **Desktop app**: records login-shell resolution. Search for `[login-shell-env]`. An `applied` entry logs the `PATH` before and after loading your shell. A `failed; keeping inherited env` entry means Paseo fell back to the minimal environment and includes a `reason` (such as a timeout, a non-zero exit from your shell startup script, or empty output). A slow or failing `.zshrc` or `.zprofile` is the most common cause.
+- **Daemon**: `~/.paseo/daemon.log`, or `$PASEO_HOME/daemon.log` when you set a custom `PASEO_HOME`.
+
+Desktop app log locations:
 
 | Platform | Path                            |
 | -------- | ------------------------------- |
@@ -73,19 +99,22 @@ Desktop app log location:
 | Linux    | `~/.config/Paseo/logs/main.log` |
 | Windows  | `%APPDATA%\Paseo\logs\main.log` |
 
-## I changed config.json but nothing happened
+## Changes to config.json do not take effect
 
-`config.json` is read when the daemon starts. Restart it after editing:
+Reload the configuration after editing `~/.paseo/config.json`:
 
 ```bash
-paseo daemon restart
+paseo reload
 ```
 
-Or in the app, open **Settings → your host → Host** and use **Restart daemon**. Running agents keep going, and clients reconnect automatically.
+`paseo reload` applies runtime-safe settings immediately and lists any changed keys that require a daemon restart (see [Apply configuration changes](/docs/configuration#apply-changes)). If the file contains invalid JSON or fails schema validation, Paseo applies nothing and prints the error so you can fix it and run `paseo reload` again. If a launch environment variable or CLI flag overrides a setting, reload reports that separately.
 
-## Still stuck?
+Restart the daemon only when `paseo reload` asks for it. Run `paseo daemon restart`, or open **Settings → Host → Daemon** in the app and select **Restart daemon**. Running agent sessions keep running and clients reconnect automatically.
 
-- [Custom providers](/docs/custom-providers) — endpoints, profiles, binaries, ACP agents.
-- [Configuration](/docs/configuration) — `config.json`, environment variables, logging.
-- [How Paseo resolves your login shell](https://github.com/getpaseo/paseo/blob/main/packages/desktop/src/login-shell-env.ts) — the exact code that loads your shell environment.
-- [Report an issue](https://github.com/getpaseo/paseo/issues).
+## Further help
+
+- [Configuration](/docs/configuration): `config.json`, environment variables, and reload behavior.
+- [Custom providers](/docs/providers/custom): endpoints, aliases, custom binaries, and ACP agents.
+- [Remote access](/docs/server/remote-access): connecting devices directly or through the relay.
+- [How Paseo resolves your login shell](https://github.com/getpaseo/paseo/blob/main/packages/desktop/src/login-shell-env.ts): source code for the desktop startup environment loader.
+- [Report an issue](https://github.com/getpaseo/paseo/issues) on GitHub.

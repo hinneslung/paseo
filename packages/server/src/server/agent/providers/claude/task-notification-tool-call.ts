@@ -12,8 +12,10 @@ const OptionalNonEmptyTrimmedStringSchema = z.preprocess(
 );
 
 const TaskNotificationEnvelopeSchema = z.object({
+  notificationId: z.string().optional(),
   messageId: z.string().nullable(),
-  taskId: z.string().nullable(),
+  taskIds: z.array(z.string()),
+  toolUseId: z.string().nullable(),
   status: z.string().nullable(),
   summary: z.string().nullable(),
   outputFile: z.string().nullable(),
@@ -34,21 +36,30 @@ const TaskNotificationUserContentSchema = z.union([
 
 const TaskNotificationHistoryRecordSchema = z
   .object({
+    notificationId: z.string().optional(),
     type: z.string().optional(),
+    operation: z.string().optional(),
     subtype: z.string().optional(),
     uuid: z.string().optional(),
     message_id: z.string().optional(),
     task_id: z.string().optional(),
+    tool_use_id: z.string().optional(),
+    origin: z
+      .object({ kind: z.literal("task-notification") })
+      .optional()
+      .catch(undefined),
     status: z.string().optional(),
     summary: z.string().optional(),
     output_file: z.string().optional(),
     content: z.string().optional(),
+    message: z.object({ content: z.unknown().optional() }).passthrough().optional(),
   })
   .passthrough();
 
 const MapTaskNotificationUserContentToToolCallInputSchema = z.object({
   content: z.unknown(),
   messageId: z.string().optional().nullable(),
+  notificationId: z.string().optional(),
 });
 
 export type TaskNotificationEnvelope = z.infer<typeof TaskNotificationEnvelopeSchema>;
@@ -138,6 +149,19 @@ function readTaskNotificationTagValue(input: ReadTaskNotificationTagInput): stri
   return toNonEmptyString(match[1]);
 }
 
+function readTaskNotificationTaskIds(rawText: string | null, structuredTaskId?: string): string[] {
+  const taskIds = [];
+  const taskId = toNonEmptyString(structuredTaskId);
+  if (taskId) taskIds.push(taskId);
+  if (rawText) {
+    for (const match of rawText.matchAll(/<task-id>([\s\S]*?)<\/task-id>/gi)) {
+      const taggedTaskId = toNonEmptyString(match[1]);
+      if (taggedTaskId) taskIds.push(taggedTaskId);
+    }
+  }
+  return [...new Set(taskIds)];
+}
+
 function parseTaskNotificationFromUserContent(
   input: MapTaskNotificationUserContentToToolCallInput,
 ): TaskNotificationEnvelope | null {
@@ -152,8 +176,12 @@ function parseTaskNotificationFromUserContent(
   }
 
   return TaskNotificationEnvelopeSchema.parse({
+    notificationId: parsedInput.data.notificationId,
     messageId: toNonEmptyString(parsedInput.data.messageId),
-    taskId: readTaskNotificationTagValue({ text: rawText, tagName: "task-id" }),
+    taskIds: readTaskNotificationTaskIds(rawText),
+    toolUseId:
+      readTaskNotificationTagValue({ text: rawText, tagName: "tool-use-id" }) ??
+      readTaskNotificationTagValue({ text: rawText, tagName: "tool_use_id" }),
     status: readTaskNotificationTagValue({ text: rawText, tagName: "status" }),
     summary: readTaskNotificationTagValue({ text: rawText, tagName: "summary" }),
     outputFile:
@@ -172,17 +200,23 @@ function parseTaskNotificationFromSystemRecord(record: unknown): TaskNotificatio
   const systemRecord: TaskNotificationHistoryRecord = parsedRecord.data;
   const isSystemTaskNotification =
     systemRecord.type === "system" && systemRecord.subtype === "task_notification";
-  const isQueueOperation = systemRecord.type === "queue-operation";
-  if (!isSystemTaskNotification && !isQueueOperation) {
+  const isQueuedTaskNotification =
+    systemRecord.type === "queue-operation" && isTaskNotificationUserContent(systemRecord.content);
+  if (!isSystemTaskNotification && !isQueuedTaskNotification) {
     return null;
   }
   const rawText = toNonEmptyString(systemRecord.content);
 
   return TaskNotificationEnvelopeSchema.parse({
+    notificationId: systemRecord.notificationId,
     messageId: toNonEmptyString(systemRecord.uuid) ?? toNonEmptyString(systemRecord.message_id),
-    taskId:
-      toNonEmptyString(systemRecord.task_id) ??
-      (rawText ? readTaskNotificationTagValue({ text: rawText, tagName: "task-id" }) : null),
+    taskIds: readTaskNotificationTaskIds(rawText, systemRecord.task_id),
+    toolUseId:
+      toNonEmptyString(systemRecord.tool_use_id) ??
+      (rawText
+        ? (readTaskNotificationTagValue({ text: rawText, tagName: "tool-use-id" }) ??
+          readTaskNotificationTagValue({ text: rawText, tagName: "tool_use_id" }))
+        : null),
     status:
       toNonEmptyString(systemRecord.status) ??
       (rawText ? readTaskNotificationTagValue({ text: rawText, tagName: "status" }) : null),
@@ -199,25 +233,77 @@ function parseTaskNotificationFromSystemRecord(record: unknown): TaskNotificatio
   });
 }
 
+/** Normalize notification identity for one transcript traversal. Queue bookkeeping and delivery
+ * are separate records of the same occurrence; each source counts repeated identical bodies
+ * independently so the second event is not merged with the first. */
+export async function* assignTaskNotificationReplayIds<T>(
+  entries: AsyncIterable<T>,
+): AsyncGenerator<T> {
+  const occurrences = new Map<string, Map<string, number>>();
+  for await (const entry of entries) {
+    const record = TaskNotificationHistoryRecordSchema.safeParse(entry);
+    if (!record.success) {
+      yield entry;
+      continue;
+    }
+    const data = record.data;
+    const envelope =
+      data.type === "user"
+        ? parseTaskNotificationFromUserContent({ content: data.message?.content })
+        : parseTaskNotificationFromSystemRecord(data);
+    if (!envelope?.taskIds.length || !data.type) {
+      yield entry;
+      continue;
+    }
+    const signature = taskNotificationReplaySignature(envelope);
+    const source = data.type === "queue-operation" ? `queue-${data.operation}` : data.type;
+    const counts = occurrences.get(signature) ?? new Map<string, number>();
+    const occurrence = (counts.get(source) ?? 0) + 1;
+    counts.set(source, occurrence);
+    occurrences.set(signature, counts);
+    yield { ...entry, notificationId: `task_notification_${signature}_${occurrence}` };
+  }
+}
+
+function taskNotificationReplaySignature(envelope: TaskNotificationEnvelope): string {
+  // Known fields are canonical across XML user/queue records and structured system records.
+  // Keep the remaining body too: Monitor events share a summary but carry different <event>s.
+  const remainder = (envelope.rawText ?? "")
+    .replace(/<\/?task-notification>/gi, "")
+    .replace(
+      /<(task-id|tool-use-id|tool_use_id|status|summary|output-file|output_file)>[\s\S]*?<\/\1>/gi,
+      "",
+    )
+    .trim();
+  return createHash("sha1")
+    .update(
+      JSON.stringify([
+        envelope.taskIds.length > 1 ? envelope.taskIds : (envelope.taskIds[0] ?? null),
+        envelope.toolUseId,
+        envelope.status,
+        envelope.summary,
+        envelope.outputFile,
+        remainder,
+      ]),
+    )
+    .digest("hex");
+}
+
 function normalizeTaskNotificationCallIdSegment(segment: string): string | null {
   const normalized = segment.trim().replace(/[^a-zA-Z0-9._:-]+/g, "_");
   return normalized.length > 0 ? normalized : null;
 }
 
 function buildTaskNotificationCallId(envelope: TaskNotificationEnvelope): string {
+  if (envelope.notificationId) return envelope.notificationId;
   const messageSegment = envelope.messageId
     ? normalizeTaskNotificationCallIdSegment(envelope.messageId)
     : null;
-  if (messageSegment) {
-    return `task_notification_${messageSegment}`;
-  }
+  if (messageSegment) return `task_notification_${messageSegment}`;
 
-  const taskSegment = envelope.taskId
-    ? normalizeTaskNotificationCallIdSegment(envelope.taskId)
-    : null;
-  if (taskSegment) {
-    return `task_notification_${taskSegment}`;
-  }
+  const [taskId] = envelope.taskIds;
+  const taskSegment = taskId ? normalizeTaskNotificationCallIdSegment(taskId) : null;
+  if (taskSegment) return `task_notification_${taskSegment}`;
 
   const seed =
     [envelope.status, envelope.summary, envelope.outputFile, envelope.rawText]
@@ -262,10 +348,12 @@ function toTaskNotificationToolCall(
   });
   const label = buildTaskNotificationLabel(envelope);
   const detailText = envelope.rawText ?? envelope.summary ?? undefined;
+  const [taskId] = envelope.taskIds;
   const metadata: Record<string, unknown> = {
     synthetic: true,
     source: "claude_task_notification",
-    ...(envelope.taskId ? { taskId: envelope.taskId } : {}),
+    ...(taskId ? { taskId } : {}),
+    ...(envelope.toolUseId ? { toolUseId: envelope.toolUseId } : {}),
     ...(envelope.status ? { status: envelope.status } : {}),
     ...(envelope.outputFile ? { outputFile: envelope.outputFile } : {}),
   };
@@ -333,6 +421,44 @@ export function mapTaskNotificationSystemRecordToToolCall(
   return toTaskNotificationToolCall(parsed);
 }
 
+export function readTaskNotificationToolUseIdFromHistoryRecord(record: unknown): string | null {
+  const parsedRecord = TaskNotificationHistoryRecordSchema.safeParse(record);
+  return parsedRecord.success
+    ? (parseTaskNotificationHistoryRecord(parsedRecord.data)?.toolUseId ?? null)
+    : null;
+}
+
+export function readTaskNotificationOutcomeFromHistoryRecord(
+  record: unknown,
+): TaskNotificationEnvelope | null {
+  const parsedRecord = TaskNotificationHistoryRecordSchema.safeParse(record);
+  if (!parsedRecord.success) return null;
+  const entry = parsedRecord.data;
+  if (entry.type === "user" && entry.origin?.kind !== "task-notification") return null;
+  if (entry.type === "queue-operation") {
+    const content = entry.content?.trim();
+    if (
+      !content?.startsWith(TASK_NOTIFICATION_MARKER) ||
+      !content.endsWith("</task-notification>")
+    ) {
+      return null;
+    }
+  }
+  return parseTaskNotificationHistoryRecord(entry);
+}
+
+function parseTaskNotificationHistoryRecord(
+  record: TaskNotificationHistoryRecord,
+): TaskNotificationEnvelope | null {
+  if (record.type === "user" && record.message) {
+    return parseTaskNotificationFromUserContent({
+      content: record.message.content,
+      messageId: record.uuid ?? record.message_id,
+    });
+  }
+  return parseTaskNotificationFromSystemRecord(record);
+}
+
 export function coerceTaskNotificationHistoryRecordToSystemMessage(
   record: unknown,
 ): TaskNotificationSystemMessageLike | null {
@@ -351,11 +477,12 @@ export function coerceTaskNotificationHistoryRecordToSystemMessage(
     status = "completed";
   }
 
+  const [taskId] = parsed.taskIds;
   return {
     type: "system",
     subtype: "task_notification",
     ...(parsed.messageId ? { uuid: parsed.messageId } : {}),
-    ...(parsed.taskId ? { task_id: parsed.taskId } : {}),
+    ...(taskId ? { task_id: taskId } : {}),
     status,
     ...(parsed.summary ? { summary: parsed.summary } : {}),
     ...(parsed.outputFile ? { output_file: parsed.outputFile } : {}),

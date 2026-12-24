@@ -4,6 +4,7 @@ import {
   buildConfigOverrides,
   buildSessionConfig,
   toAgentPersistenceHandle,
+  withStoredClaudePromptSnapshot,
 } from "./persistence-hooks.js";
 
 function createRecord(overrides?: Partial<StoredAgentRecord>): StoredAgentRecord {
@@ -27,13 +28,39 @@ function createRecord(overrides?: Partial<StoredAgentRecord>): StoredAgentRecord
 }
 
 describe("persistence hooks", () => {
-  test("buildConfigOverrides carries systemPrompt and mcpServers", () => {
+  test("buildConfigOverrides prefers the last live mode over the creation-time mode", () => {
+    const record = createRecord({
+      lastModeId: "bypass",
+      config: { modeId: "acceptEdits" },
+    });
+
+    expect(buildConfigOverrides(record).modeId).toBe("bypass");
+  });
+
+  test("buildConfigOverrides falls back to the configured mode when no live mode was recorded", () => {
+    const record = createRecord({
+      lastModeId: null,
+      config: { modeId: "acceptEdits" },
+    });
+
+    expect(buildConfigOverrides(record).modeId).toBe("acceptEdits");
+  });
+
+  test("buildConfigOverrides preserves the complete private launch config", () => {
     const record = createRecord({
       title: "Voice agent (current)",
+      lastModeId: "default",
       config: {
         modeId: "default",
         model: "gpt-5.4-mini",
         thinkingOptionId: "minimal",
+        providerOptions: {
+          sandbox_mode: "workspace-write",
+          sandbox_workspace_write: { writable_roots: ["/tmp/shared"] },
+        },
+        toolPolicy: {
+          preapproved: [{ kind: "mcp", server: "paseo", tool: "report_status" }],
+        },
         systemPrompt: "Use speak first.",
         mcpServers: {
           paseo: {
@@ -47,9 +74,16 @@ describe("persistence hooks", () => {
 
     expect(buildConfigOverrides(record)).toMatchObject({
       cwd: "/tmp/project",
-      modeId: "plan",
+      modeId: "default",
       model: "gpt-5.4-mini",
       thinkingOptionId: "minimal",
+      providerOptions: {
+        sandbox_mode: "workspace-write",
+        sandbox_workspace_write: { writable_roots: ["/tmp/shared"] },
+      },
+      toolPolicy: {
+        preapproved: [{ kind: "mcp", server: "paseo", tool: "report_status" }],
+      },
       systemPrompt: "Use speak first.",
       mcpServers: {
         paseo: {
@@ -61,12 +95,12 @@ describe("persistence hooks", () => {
     });
   });
 
-  test("buildSessionConfig includes persisted systemPrompt and mcpServers", () => {
+  test("buildSessionConfig keeps an omitted mode omitted on resume", () => {
     const record = createRecord({
       provider: "codex",
       title: "Renamed title",
+      lastModeId: null,
       config: {
-        modeId: "default",
         model: "gpt-5.4-mini",
         systemPrompt: "Confirm and speak first.",
         mcpServers: {
@@ -82,7 +116,7 @@ describe("persistence hooks", () => {
     expect(buildSessionConfig(record)).toMatchObject({
       provider: "codex",
       cwd: "/tmp/project",
-      modeId: "plan",
+      modeId: undefined,
       model: "gpt-5.4-mini",
       systemPrompt: "Confirm and speak first.",
       mcpServers: {
@@ -179,5 +213,68 @@ describe("persistence hooks", () => {
     });
 
     expect(handle).toBeNull();
+  });
+
+  test("withStoredClaudePromptSnapshot takes the receipt only from the same Claude session", () => {
+    const receipt = { sessionId: "session-123", appendHash: "a".repeat(64) };
+    const stored = { provider: "claude", sessionId: "session-123", metadata: { cwd: "/tmp" } };
+    const withReceipt = { ...stored, metadata: { claudePromptSnapshot: receipt } };
+    const handle = { provider: "claude", sessionId: "session-123", metadata: { cwd: "/tmp" } };
+
+    expect(withStoredClaudePromptSnapshot(handle, withReceipt)).toEqual({
+      ...handle,
+      metadata: { cwd: "/tmp", claudePromptSnapshot: receipt },
+    });
+    expect(withStoredClaudePromptSnapshot(handle, stored)).toBe(handle);
+    expect(withStoredClaudePromptSnapshot(handle, null)).toBe(handle);
+    expect(
+      withStoredClaudePromptSnapshot(handle, { ...withReceipt, sessionId: "other-session" }),
+    ).toBe(handle);
+    expect(withStoredClaudePromptSnapshot(handle, { ...withReceipt, provider: "codex" })).toBe(
+      handle,
+    );
+  });
+
+  test("withStoredClaudePromptSnapshot restores the receipt for a provider that extends Claude", () => {
+    const receipt = { sessionId: "session-123", appendHash: "a".repeat(64) };
+    const handle = { provider: "claude-pro", sessionId: "session-123", metadata: { cwd: "/tmp" } };
+
+    expect(
+      withStoredClaudePromptSnapshot(handle, {
+        provider: "claude-pro",
+        sessionId: "session-123",
+        metadata: { claudePromptSnapshot: receipt },
+      }),
+    ).toEqual({ ...handle, metadata: { cwd: "/tmp", claudePromptSnapshot: receipt } });
+  });
+
+  test("withStoredClaudePromptSnapshot never keeps a receipt the client sent", () => {
+    const clientReceipt = { sessionId: "session-123", appendHash: "a".repeat(64) };
+    const storedReceipt = { sessionId: "session-123", detached: true };
+    const handle = {
+      provider: "claude",
+      sessionId: "session-123",
+      metadata: { cwd: "/tmp", claudePromptSnapshot: clientReceipt },
+    };
+    const stripped = { ...handle, metadata: { cwd: "/tmp" } };
+
+    expect(withStoredClaudePromptSnapshot(handle, null)).toEqual(stripped);
+    expect(
+      withStoredClaudePromptSnapshot(handle, { provider: "claude", sessionId: "session-123" }),
+    ).toEqual(stripped);
+    expect(
+      withStoredClaudePromptSnapshot(handle, {
+        provider: "claude",
+        sessionId: "other-session",
+        metadata: { claudePromptSnapshot: storedReceipt },
+      }),
+    ).toEqual(stripped);
+    expect(
+      withStoredClaudePromptSnapshot(handle, {
+        provider: "claude",
+        sessionId: "session-123",
+        metadata: { claudePromptSnapshot: storedReceipt },
+      }),
+    ).toEqual({ ...handle, metadata: { cwd: "/tmp", claudePromptSnapshot: storedReceipt } });
   });
 });

@@ -1,78 +1,152 @@
-import type { AgentAttachment } from "@getpaseo/protocol/messages";
+import type {
+  AgentAttachment,
+  FirstAgentContext,
+  UploadedFileAttachment,
+  UploadedImage,
+} from "@getpaseo/protocol/messages";
+import { renderPromptAttachmentAsText } from "@getpaseo/protocol/prompt-attachment-text";
+import type { Logger } from "pino";
+import { readUploadedImageFile, writeUploadedImage } from "../file-upload/index.js";
+import type { AgentPromptContentBlock, AgentPromptInput } from "./agent-sdk-types.js";
+import { sniffRasterMimeType } from "./image-dimensions.js";
+import { preprocessImages } from "./preprocess-image.js";
 
-const REVIEW_LINE_MARKERS = { add: "+", remove: "-", context: " " } as const;
+export { renderPromptAttachmentAsText };
 
-export function renderPromptAttachmentAsText(attachment: AgentAttachment): string {
-  switch (attachment.type) {
-    case "github_pr": {
-      const lines = [`GitHub PR #${attachment.number}: ${attachment.title}`, attachment.url];
-      if (attachment.baseRefName) {
-        lines.push(`Base: ${attachment.baseRefName}`);
-      }
-      if (attachment.headRefName) {
-        lines.push(`Head: ${attachment.headRefName}`);
-      }
-      if (attachment.body) {
-        lines.push("", attachment.body);
-      }
-      return lines.join("\n");
-    }
-    case "github_issue": {
-      const lines = [`GitHub Issue #${attachment.number}: ${attachment.title}`, attachment.url];
-      if (attachment.body) {
-        lines.push("", attachment.body);
-      }
-      return lines.join("\n");
-    }
-    case "text": {
-      return attachment.text;
-    }
-    case "review": {
-      const lines = [`Paseo review attachment (${attachment.mode})`, `CWD: ${attachment.cwd}`];
-      if (attachment.baseRef) {
-        lines.push(`Base: ${attachment.baseRef}`);
-      }
-      attachment.comments.forEach((comment, index) => {
-        lines.push(
-          "",
-          `Comment ${index + 1}: ${comment.filePath}:${comment.side}:${comment.lineNumber}`,
-          comment.body,
-          comment.context.hunkHeader,
-        );
-        const target = comment.context.targetLine;
-        for (const line of comment.context.lines) {
-          const isTarget =
-            line.oldLineNumber === target.oldLineNumber &&
-            line.newLineNumber === target.newLineNumber &&
-            line.type === target.type &&
-            line.content === target.content;
-          const prefix = isTarget ? "> " : "  ";
-          const oldLn = padLineNumber(line.oldLineNumber);
-          const newLn = padLineNumber(line.newLineNumber);
-          lines.push(`${prefix}${oldLn} ${newLn} ${REVIEW_LINE_MARKERS[line.type]}${line.content}`);
-        }
-      });
-      return lines.join("\n");
-    }
-    case "uploaded_file": {
-      return [
-        `Uploaded file: ${attachment.fileName}`,
-        `Path: ${attachment.path}`,
-        `MIME: ${attachment.mimeType}`,
-        `Size: ${attachment.size} bytes`,
-      ].join("\n");
-    }
-    default:
-      throw new Error("unreachable");
+export interface ResolvedAgentPrompt {
+  prompt: AgentPromptInput;
+  uploadedImages: UploadedImage[];
+  /** The uploaded images the client sent, without the files just saved from inline images. */
+  clientUploadedImages: UploadedImage[];
+  /** What a queued message saves: inline images as uploaded files, then the sent attachments. */
+  attachments: AgentAttachment[];
+}
+
+export function buildAgentPrompt(
+  text: string,
+  images?: Array<{ data: string; mimeType: string }>,
+  attachments?: AgentAttachment[],
+): AgentPromptInput {
+  const normalized = text.trim();
+  const hasImages = (images?.length ?? 0) > 0;
+  const hasAttachments = (attachments?.length ?? 0) > 0;
+  if (!hasImages && !hasAttachments) {
+    return normalized;
   }
+
+  const chatHistoryAttachments: AgentAttachment[] = [];
+  const otherAttachments: AgentAttachment[] = [];
+  for (const attachment of attachments ?? []) {
+    if (attachment.type === "text" && attachment.contextKind === "chat_history") {
+      chatHistoryAttachments.push(attachment);
+    } else {
+      otherAttachments.push(attachment);
+    }
+  }
+
+  const blocks: AgentPromptContentBlock[] = [...chatHistoryAttachments];
+  if (normalized.length > 0) {
+    blocks.push({ type: "text", text: normalized });
+  }
+  for (const image of images ?? []) {
+    blocks.push({
+      type: "image",
+      data: image.data,
+      mimeType: image.mimeType,
+    });
+  }
+  blocks.push(...otherAttachments);
+  return blocks;
 }
 
-function padLineNumber(lineNumber: number | null): string {
-  return (lineNumber?.toString() ?? "-").padStart(2);
+function isUploadedImageAttachment(
+  attachment: AgentAttachment,
+): attachment is UploadedFileAttachment & { role: "image" } {
+  return attachment.type === "uploaded_file" && attachment.role === "image";
 }
+
+/**
+ * Inline images are saved as uploaded files, so history records name a file instead of its bytes.
+ */
+export async function resolveAgentPrompt(input: {
+  paseoHome?: string;
+  text: string;
+  images?: Array<{ data: string; mimeType: string }>;
+  attachments?: AgentAttachment[];
+  logger?: Logger;
+}): Promise<ResolvedAgentPrompt> {
+  const inlineImages = input.images ?? [];
+  if (inlineImages.length > 0 && !input.paseoHome) {
+    throw new Error("paseoHome is required to save inline images.");
+  }
+  const savedInlineImages = await Promise.all(
+    inlineImages.map((image) =>
+      writeUploadedImage({ paseoHome: input.paseoHome as string, ...image }),
+    ),
+  );
+  const attachments = [...savedInlineImages, ...(input.attachments ?? [])];
+  const uploadedImages: UploadedImage[] = [];
+  const uploadedImageAttachments: Array<UploadedFileAttachment & { role: "image" }> = [];
+  const remainingAttachments: AgentAttachment[] = [];
+  for (const attachment of attachments) {
+    if (isUploadedImageAttachment(attachment)) {
+      uploadedImageAttachments.push(attachment);
+    } else {
+      remainingAttachments.push(attachment);
+    }
+  }
+
+  const uploadedPayloads: Array<{ data: string; mimeType: string }> = [];
+  if (uploadedImageAttachments.length > 0) {
+    if (!input.paseoHome) {
+      throw new Error("paseoHome is required to resolve uploaded image attachments.");
+    }
+    for (const attachment of uploadedImageAttachments) {
+      const uploadedImage: UploadedImage = {
+        id: attachment.id,
+        fileName: attachment.fileName,
+        mimeType: attachment.mimeType,
+        size: attachment.size,
+        path: attachment.path,
+      };
+      const file = await readUploadedImageFile({
+        paseoHome: input.paseoHome,
+        uploadedImage,
+      });
+      const storedMimeType = sniffRasterMimeType(file.bytes) ?? attachment.mimeType;
+      uploadedPayloads.push({
+        data: file.bytes.toString("base64"),
+        mimeType: storedMimeType,
+      });
+      uploadedImages.push({
+        ...uploadedImage,
+        mimeType: storedMimeType,
+        size: file.size,
+        path: file.resolvedPath,
+      });
+    }
+  }
+
+  const processedImages =
+    uploadedPayloads.length > 0
+      ? ((await preprocessImages({ images: uploadedPayloads, logger: input.logger })) ?? [])
+      : [];
+
+  const savedInlineImageIds = new Set(savedInlineImages.map((image) => image.id));
+  return {
+    prompt: buildAgentPrompt(input.text, processedImages, remainingAttachments),
+    uploadedImages,
+    clientUploadedImages: uploadedImages.filter((image) => !savedInlineImageIds.has(image.id)),
+    attachments,
+  };
+}
+
+export type WorkspaceNamingContext = FirstAgentContext & { imageCount?: number };
 
 export function buildAgentBranchNameSeed(
-  firstAgentContext: { prompt?: string; attachments?: readonly AgentAttachment[] } | undefined,
+  firstAgentContext:
+    | { prompt?: string; imageCount?: number; attachments?: readonly AgentAttachment[] }
+    | undefined,
 ): string | undefined {
   if (!firstAgentContext) {
     return undefined;
@@ -83,6 +157,12 @@ export function buildAgentBranchNameSeed(
     parts.push(["<user-prompt>", prompt, "</user-prompt>"].join("\n"));
   }
   const renderedAttachments: string[] = [];
+  const { imageCount } = firstAgentContext;
+  if (imageCount) {
+    renderedAttachments.push(
+      imageCount === 1 ? "1 image attachment" : String(imageCount) + " image attachments",
+    );
+  }
   for (const attachment of firstAgentContext.attachments ?? []) {
     const rendered = renderPromptAttachmentAsText(attachment).trim();
     if (rendered) {

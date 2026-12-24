@@ -29,7 +29,7 @@ afterEach(async () => {
   cleanupPaths.clear();
 });
 
-test("openProject reclassifies an existing directory workspace into its parent git project", async () => {
+test("openProject preserves a worktree's exact-root project without rehoming it", async () => {
   const previousSupervised = process.env.PASEO_SUPERVISED;
   process.env.PASEO_SUPERVISED = "0";
   try {
@@ -58,7 +58,9 @@ test("openProject reclassifies an existing directory workspace into its parent g
 
     const paseoHome = path.join(paseoHomeRoot, ".paseo");
     const projectsPath = path.join(paseoHome, "projects", "projects.json");
+    // Seeded as the previous registry file; the daemon migrates it and then only writes v2.
     const workspacesPath = path.join(paseoHome, "projects", "workspaces.json");
+    const persistedWorkspacesPath = path.join(paseoHome, "projects", "workspaces.v2.json");
     const timestamp = "2026-04-24T09:46:43.146Z";
 
     await mkdir(path.dirname(projectsPath), { recursive: true });
@@ -106,24 +108,21 @@ test("openProject reclassifies an existing directory workspace into its parent g
     const client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
     cleanupClients.add(client);
     await client.connect();
-    await client.fetchAgents({ subscribe: { subscriptionId: "worktree-reclassification" } });
+    await client.fetchAgents({ subscribe: {} });
 
     const response = await client.openProject(worktreeRoot);
     const persistedProjects = await readRegistry<PersistedProjectRecord>(projectsPath);
-    const persistedWorkspaces = await readRegistry<PersistedWorkspaceRecord>(workspacesPath);
+    const persistedWorkspaces =
+      await readRegistry<PersistedWorkspaceRecord>(persistedWorkspacesPath);
 
     expect(response.error).toBeNull();
-    expect(response.workspace?.projectId).toBe(repoRoot);
-    expect(response.workspace?.workspaceKind).toBe("worktree");
+    expect(response.workspace?.projectId).toBe(worktreeRoot);
     expect(persistedProjects.find((project) => project.projectId === repoRoot)?.rootPath).toBe(
       repoRoot,
     );
     expect(
       persistedWorkspaces.find((workspace) => workspace.workspaceId === worktreeRoot)?.projectId,
-    ).toBe(repoRoot);
-    expect(
-      persistedWorkspaces.find((workspace) => workspace.workspaceId === worktreeRoot)?.kind,
-    ).toBe("worktree");
+    ).toBe(worktreeRoot);
   } finally {
     process.env.PASEO_SUPERVISED = previousSupervised;
   }

@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { runArchiveCommandWithDeps } from "./archive.js";
 
+const daemonTarget = { kind: "endpoint" as const, host: "example.test:12345" };
+
 function createFakeDaemonClient(
   overrides: Partial<
     Pick<DaemonClient, "getPaseoWorktreeList" | "archivePaseoWorktree" | "close">
@@ -60,9 +62,12 @@ describe("runArchiveCommand", () => {
 
     const result = await runArchiveCommandWithDeps(
       "feature",
-      {},
+      { daemonTarget },
       {
-        connectToDaemon: async () => fakeClient,
+        connectToDaemon: async (options) => {
+          expect(options.target).toEqual(daemonTarget);
+          return fakeClient;
+        },
       },
     );
 
@@ -111,9 +116,12 @@ describe("runArchiveCommand", () => {
 
     await runArchiveCommandWithDeps(
       "feature-x",
-      {},
+      { daemonTarget },
       {
-        connectToDaemon: async () => fakeClient,
+        connectToDaemon: async (options) => {
+          expect(options.target).toEqual(daemonTarget);
+          return fakeClient;
+        },
       },
     );
 
@@ -134,13 +142,58 @@ describe("runArchiveCommand", () => {
     await expect(
       runArchiveCommandWithDeps(
         "missing",
-        {},
+        { daemonTarget },
         {
-          connectToDaemon: async () => fakeClient,
+          connectToDaemon: async (options) => {
+            expect(options.target).toEqual(daemonTarget);
+            return fakeClient;
+          },
         },
       ),
     ).rejects.toMatchObject({
       code: "WORKTREE_NOT_FOUND",
+    });
+  });
+
+  it("throws WORKTREE_ARCHIVE_BLOCKED with warnings when archive is blocked without --force", async () => {
+    const worktreePath = "/tmp/paseo-home/worktrees/repo/dirty-feature";
+    const warnings = [
+      {
+        code: "worktree.uncommitted_changes",
+        params: { files: 2, additions: 5, deletions: 1 },
+        message: "2 files have uncommitted changes that will be deleted.",
+      },
+    ];
+    const fakeClient = createFakeDaemonClient({
+      archivePaseoWorktree: async () => ({
+        success: false,
+        removedAgents: [],
+        warnings,
+        error: {
+          code: "NOT_ALLOWED",
+          message: "2 files have uncommitted changes that will be deleted.",
+        },
+        requestId: "req-blocked",
+      }),
+    });
+
+    await expect(
+      runArchiveCommandWithDeps(
+        worktreePath,
+        { daemonTarget },
+        { connectToDaemon: async () => fakeClient },
+      ),
+    ).rejects.toEqual({
+      code: "WORKTREE_ARCHIVE_BLOCKED",
+      message: [
+        "Archive blocked:",
+        "  - 2 files have uncommitted changes that will be deleted.",
+        "Nothing was changed. Re-run with --force to archive anyway.",
+      ].join("\n"),
+      details: {
+        worktreePath,
+        warnings,
+      },
     });
   });
 });

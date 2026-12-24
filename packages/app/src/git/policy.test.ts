@@ -2,12 +2,42 @@ import { afterEach, describe, expect, it } from "vitest";
 import { CheckoutPrStatusSchema } from "@getpaseo/protocol/messages";
 import { i18n } from "@/i18n/i18next";
 
-import { buildGitActions, type BuildGitActionsInput } from "./policy";
+import {
+  actionsWithoutPrimary,
+  buildGitActions,
+  readBaseBranchRelation,
+  readSyncRemotes,
+  readUpstreamState,
+  type BuildGitActionsInput,
+} from "./policy";
+import { deriveMergeCapability, type ForgeSpecificStatusFacts } from "./merge-capability";
 
-function githubStatus(
-  overrides: Partial<NonNullable<BuildGitActionsInput["pullRequestGithub"]>> = {},
-): NonNullable<BuildGitActionsInput["pullRequestGithub"]> {
+type GithubMergeFactsFixture = ForgeSpecificStatusFacts & {
+  forge: "github";
+  mergeStateStatus: string | null;
+  autoMergeRequest: {
+    enabledAt: string | null;
+    mergeMethod: string | null;
+    enabledBy: string | null;
+  } | null;
+  viewerCanEnableAutoMerge: boolean;
+  viewerCanDisableAutoMerge: boolean;
+  viewerCanMergeAsAdmin: boolean;
+  viewerCanUpdateBranch: boolean;
+  repository: {
+    autoMergeAllowed: boolean;
+    mergeCommitAllowed: boolean;
+    squashMergeAllowed: boolean;
+    rebaseMergeAllowed: boolean;
+    viewerDefaultMergeMethod: string | null;
+  };
+  isMergeQueueEnabled: boolean;
+  isInMergeQueue: boolean;
+};
+
+function githubStatus(overrides: Partial<GithubMergeFactsFixture> = {}): GithubMergeFactsFixture {
   return {
+    forge: "github",
     mergeStateStatus: "CLEAN",
     autoMergeRequest: null,
     viewerCanEnableAutoMerge: false,
@@ -27,10 +57,19 @@ function githubStatus(
   };
 }
 
-function createInput(overrides: Partial<BuildGitActionsInput> = {}): BuildGitActionsInput {
+function createInput(
+  overrides: Partial<Omit<BuildGitActionsInput, "mergeCapability">> & {
+    pullRequestGithub?: unknown;
+    // Shorthand for a branch that both Pull and Push have a remote for.
+    hasRemote?: boolean;
+  } = {},
+): BuildGitActionsInput {
+  const { pullRequestGithub = null, hasRemote = false, ...rest } = overrides;
   return {
     isGit: true,
     githubFeaturesEnabled: true,
+    forgeBrandLabel: "GitHub",
+    forgeChangeRequestNoun: "PR",
     githubAutoMergeActionsEnabled: true,
     hasPullRequest: false,
     pullRequestUrl: null,
@@ -38,10 +77,13 @@ function createInput(overrides: Partial<BuildGitActionsInput> = {}): BuildGitAct
     pullRequestIsDraft: false,
     pullRequestIsMerged: false,
     pullRequestMergeable: "UNKNOWN",
-    pullRequestGithub: null,
-    hasRemote: false,
+    mergeCapability: deriveMergeCapability(pullRequestGithub),
+    hasPullRemote: hasRemote,
+    hasPushRemote: hasRemote,
+    upstream: "tracked",
     isPaseoOwnedWorktree: false,
     isOnBaseBranch: true,
+    canMergeLocally: true,
     hasUncommittedChanges: false,
     baseRefAvailable: true,
     baseRefLabel: "main",
@@ -122,14 +164,22 @@ function createInput(overrides: Partial<BuildGitActionsInput> = {}): BuildGitAct
         status: "idle",
         handler: () => undefined,
       },
-      "archive-worktree": {
+      "archive-workspace": {
         disabled: false,
         status: "idle",
         handler: () => undefined,
       },
     },
-    ...overrides,
+    ...rest,
   };
+}
+
+function pushActionOf(actions: ReturnType<typeof buildGitActions>) {
+  return actions.secondary.find((action) => action.id === "push");
+}
+
+function pullAndPushActionOf(actions: ReturnType<typeof buildGitActions>) {
+  return actions.secondary.find((action) => action.id === "pull-and-push");
 }
 
 describe("git-actions-policy", () => {
@@ -140,7 +190,13 @@ describe("git-actions-policy", () => {
   it("shows only remote sync actions on the base branch", () => {
     const actions = buildGitActions(createInput({ hasRemote: true }));
 
-    expect(actions.secondary.map((action) => action.id)).toEqual(["pull", "push", "pull-and-push"]);
+    expect(actions.primary).toBeNull();
+    expect(actions.secondary.map((action) => action.id)).toEqual([
+      "pull",
+      "push",
+      "pull-and-push",
+      "archive-workspace",
+    ]);
   });
 
   it("prioritizes pull when the branch is behind origin", () => {
@@ -152,6 +208,229 @@ describe("git-actions-policy", () => {
     );
 
     expect(actions.primary).toMatchObject({ id: "pull", label: "Pull" });
+  });
+
+  it("drops a promoted remote action from the remaining menu actions", () => {
+    const pull = buildGitActions(createInput({ hasRemote: true, behindOfOrigin: 2 }));
+    expect(pull.primary?.id).toBe("pull");
+    expect(actionsWithoutPrimary(pull).map((action) => action.id)).toEqual([
+      "push",
+      "pull-and-push",
+      "archive-workspace",
+    ]);
+
+    const push = buildGitActions(createInput({ hasRemote: true, aheadOfOrigin: 1 }));
+    expect(push.primary?.id).toBe("push");
+    expect(actionsWithoutPrimary(push).map((action) => action.id)).toEqual([
+      "pull",
+      "pull-and-push",
+      "archive-workspace",
+    ]);
+  });
+
+  it("reads whether the checkout is on its base from the branch the daemon resolves", () => {
+    // A worktree checked out on main, whose base is the origin/main it tracks.
+    expect(
+      readBaseBranchRelation({
+        currentBranch: "main",
+        baseRef: "refs/remotes/origin/main",
+        baseRefBranch: { branch: "main", remote: "origin", isCurrent: true },
+      }),
+    ).toEqual({ isOnBaseBranch: true, canMergeLocally: false });
+    // A fork's main tracking upstream/main.
+    expect(
+      readBaseBranchRelation({
+        currentBranch: "main",
+        baseRef: "refs/remotes/upstream/main",
+        baseRefBranch: { branch: "main", remote: "upstream", isCurrent: true },
+      }),
+    ).toEqual({ isOnBaseBranch: true, canMergeLocally: false });
+    expect(
+      readBaseBranchRelation({
+        currentBranch: "feature",
+        baseRef: "refs/remotes/origin/main",
+        baseRefBranch: { branch: "main", remote: "origin", isCurrent: false },
+      }),
+    ).toEqual({ isOnBaseBranch: false, canMergeLocally: true });
+    // The daemon merges locally only into a local base or origin's branch.
+    expect(
+      readBaseBranchRelation({
+        currentBranch: "feature",
+        baseRef: "refs/remotes/upstream/main",
+        baseRefBranch: { branch: "main", remote: "upstream", isCurrent: false },
+      }),
+    ).toEqual({ isOnBaseBranch: false, canMergeLocally: false });
+    // A release branch with no upstream only shares its name with the remote base.
+    expect(
+      readBaseBranchRelation({
+        currentBranch: "release",
+        baseRef: "refs/remotes/origin/release",
+        baseRefBranch: { branch: "release", remote: "origin", isCurrent: false },
+      }),
+    ).toEqual({ isOnBaseBranch: false, canMergeLocally: false });
+    expect(
+      readBaseBranchRelation({
+        currentBranch: "feature",
+        baseRef: "refs/tags/v1",
+        baseRefBranch: null,
+      }),
+    ).toEqual({ isOnBaseBranch: false, canMergeLocally: false });
+  });
+
+  it("reads exact local and remote base refs from daemons that predate the base branch", () => {
+    function legacy(currentBranch: string | null, baseRef: string) {
+      return readBaseBranchRelation({ currentBranch, baseRef });
+    }
+    expect(legacy("release", "refs/heads/release")).toEqual({
+      isOnBaseBranch: true,
+      canMergeLocally: false,
+    });
+    expect(legacy("release", "refs/remotes/origin/release").isOnBaseBranch).toBe(false);
+    expect(legacy("release", "release").isOnBaseBranch).toBe(true);
+    expect(legacy("release", "origin/release").isOnBaseBranch).toBe(true);
+    expect(legacy(null, "refs/heads/release").isOnBaseBranch).toBe(false);
+    expect(legacy("feature", "refs/remotes/origin/release").canMergeLocally).toBe(true);
+    expect(legacy("release", "refs/remotes/upstream/release").canMergeLocally).toBe(false);
+  });
+
+  it("offers no feature actions on a worktree checked out on its default branch", () => {
+    const actions = buildGitActions(
+      createInput({
+        isPaseoOwnedWorktree: true,
+        hasRemote: true,
+        ...readBaseBranchRelation({
+          currentBranch: "main",
+          baseRef: "refs/remotes/origin/main",
+          baseRefBranch: { branch: "main", remote: "origin", isCurrent: true },
+        }),
+        baseRefLabel: "main",
+        aheadCount: 1,
+        behindBaseCount: 2,
+        aheadOfOrigin: 1,
+        behindOfOrigin: 2,
+        shipDefault: "merge",
+      }),
+    );
+    expect(actions.primary?.id).toBe("pull");
+    expect(actionsWithoutPrimary(actions).map((action) => action.id)).toEqual([
+      "push",
+      "pull-and-push",
+      "archive-workspace",
+    ]);
+  });
+
+  it("offers local merge when the selected local base starts with origin slash", () => {
+    const actions = buildGitActions(
+      createInput({
+        isPaseoOwnedWorktree: true,
+        ...readBaseBranchRelation({
+          currentBranch: "release",
+          baseRef: "refs/heads/origin/release",
+          baseRefBranch: { branch: "origin/release", remote: null, isCurrent: false },
+        }),
+        baseRefLabel: "origin/release",
+        aheadCount: 1,
+        shipDefault: "merge",
+      }),
+    );
+    expect(actions.primary?.id).toBe("merge-branch");
+  });
+
+  it("offers update but not local merge for a non-origin remote base", () => {
+    const actions = buildGitActions(
+      createInput({
+        isPaseoOwnedWorktree: true,
+        isOnBaseBranch: false,
+        canMergeLocally: readBaseBranchRelation({
+          currentBranch: "feature",
+          baseRef: "refs/remotes/upstream/release",
+          baseRefBranch: { branch: "release", remote: "upstream", isCurrent: false },
+        }).canMergeLocally,
+        baseRefLabel: "upstream/release",
+        aheadCount: 1,
+        behindBaseCount: 1,
+        aheadOfOrigin: null,
+        behindOfOrigin: null,
+        shipDefault: "merge",
+      }),
+    );
+    expect(actions.primary?.id).toBe("merge-from-base");
+    expect(actionsWithoutPrimary(actions).map((action) => action.id)).not.toContain("merge-branch");
+  });
+
+  it("does not offer merging into the current local branch when the remote base shares its name", () => {
+    const actions = buildGitActions(
+      createInput({
+        isPaseoOwnedWorktree: true,
+        isOnBaseBranch: false,
+        canMergeLocally: readBaseBranchRelation({
+          currentBranch: "release",
+          baseRef: "refs/remotes/origin/release",
+          baseRefBranch: { branch: "release", remote: "origin", isCurrent: false },
+        }).canMergeLocally,
+        baseRefLabel: "release",
+        aheadCount: 1,
+        behindBaseCount: 1,
+        aheadOfOrigin: null,
+        behindOfOrigin: null,
+        shipDefault: "merge",
+      }),
+    );
+    expect(actions.primary?.id).toBe("merge-from-base");
+    expect(actionsWithoutPrimary(actions).map((action) => action.id)).not.toContain("merge-branch");
+  });
+
+  it("offers update from the same-named remote base when it is ahead", () => {
+    const actions = buildGitActions(
+      createInput({
+        isPaseoOwnedWorktree: true,
+        isOnBaseBranch: readBaseBranchRelation({
+          currentBranch: "release",
+          baseRef: "refs/remotes/origin/release",
+          baseRefBranch: { branch: "release", remote: "origin", isCurrent: false },
+        }).isOnBaseBranch,
+        baseRefLabel: "release",
+        behindBaseCount: 1,
+        aheadOfOrigin: null,
+        behindOfOrigin: null,
+      }),
+    );
+    expect(actions.primary?.id).toBe("merge-from-base");
+  });
+
+  it("drops a promoted merge action from the remaining menu actions", () => {
+    const actions = buildGitActions(
+      createInput({
+        hasRemote: true,
+        isOnBaseBranch: false,
+        aheadCount: 2,
+        hasPullRequest: true,
+        pullRequestUrl: "https://example.com/pr/456",
+        pullRequestState: "open",
+        pullRequestMergeable: "MERGEABLE",
+        pullRequestGithub: githubStatus({
+          repository: {
+            autoMergeAllowed: true,
+            mergeCommitAllowed: true,
+            squashMergeAllowed: false,
+            rebaseMergeAllowed: false,
+            viewerDefaultMergeMethod: "SQUASH",
+          },
+        }),
+        shipDefault: "pr",
+      }),
+    );
+
+    expect(actions.primary).toMatchObject({ id: "merge-pr-merge", label: "Merge PR (merge)" });
+    expect(actionsWithoutPrimary(actions).map((action) => action.id)).toEqual([
+      "pull",
+      "push",
+      "pull-and-push",
+      "merge-from-base",
+      "merge-branch",
+      "pr",
+      "archive-workspace",
+    ]);
   });
 
   it("keeps push clickable with a clearer message when the branch diverged", () => {
@@ -175,6 +454,7 @@ describe("git-actions-policy", () => {
     const actions = buildGitActions(
       createInput({
         hasRemote: true,
+        upstream: "none",
         isPaseoOwnedWorktree: true,
         isOnBaseBranch: false,
         aheadCount: 1,
@@ -187,6 +467,336 @@ describe("git-actions-policy", () => {
     expect(pushAction).toMatchObject({
       disabled: false,
       unavailableMessage: undefined,
+    });
+  });
+
+  it("re-publishes a Paseo worktree branch whose remote copy was deleted", () => {
+    const actions = buildGitActions(
+      createInput({
+        hasRemote: true,
+        upstream: "gone",
+        isPaseoOwnedWorktree: true,
+        isOnBaseBranch: false,
+        aheadCount: 2,
+        aheadOfOrigin: null,
+        behindOfOrigin: null,
+        shipDefault: "pr",
+      }),
+    );
+    const pushAction = actions.secondary.find((action) => action.id === "push");
+
+    expect(actions.primary).toMatchObject({ id: "push", label: "Push" });
+    expect(pushAction).toMatchObject({ disabled: false, unavailableMessage: undefined });
+  });
+
+  describe("a never-pushed branch in a regular checkout", () => {
+    const neverPushed = {
+      hasRemote: true,
+      upstream: "none",
+      isOnBaseBranch: false,
+      aheadCount: 1,
+      aheadOfOrigin: null,
+      behindOfOrigin: null,
+    } as const;
+
+    it("offers Push first, ahead of Create PR", () => {
+      const actions = buildGitActions(createInput({ ...neverPushed, shipDefault: "pr" }));
+
+      expect(actions.primary).toMatchObject({ id: "push", label: "Push" });
+    });
+
+    it("offers Push first, ahead of Merge locally", () => {
+      const actions = buildGitActions(
+        createInput({ ...neverPushed, githubFeaturesEnabled: false, shipDefault: "merge" }),
+      );
+
+      expect(actions.primary).toMatchObject({ id: "push", label: "Push" });
+    });
+
+    it("does not offer Push when it has no commits of its own", () => {
+      const actions = buildGitActions(createInput({ ...neverPushed, aheadCount: 0 }));
+      const pushAction = pushActionOf(actions);
+
+      expect(actions.primary?.id).not.toBe("push");
+      expect(pushAction?.unavailableMessage).toBe(
+        "Push isn't available because there is nothing new to send",
+      );
+    });
+
+    it("does not offer Push when the repository has no origin", () => {
+      const actions = buildGitActions(createInput({ ...neverPushed, hasRemote: false }));
+      const pushAction = pushActionOf(actions);
+
+      expect(actions.primary?.id).not.toBe("push");
+      expect(pushAction?.unavailableMessage).toBe(
+        "Push isn't available here because this branch is not connected to a remote yet",
+      );
+    });
+
+    it("does not offer Push when Git pushes the branch to another remote", () => {
+      const actions = buildGitActions(createInput({ ...neverPushed, hasPushRemote: false }));
+      const pushAction = pushActionOf(actions);
+
+      expect(actions.primary?.id).not.toBe("push");
+      expect(pushAction?.unavailableMessage).toBe(
+        "Push isn't available here because this branch is not connected to a remote yet",
+      );
+    });
+  });
+
+  // The daemon reports where Pull and Push go for the branch, so the remote's name never matters.
+  describe("a branch that tracks a remote other than origin", () => {
+    const tracksDorasMono = readSyncRemotes({
+      hasRemote: false,
+      pullRemote: "doras-mono",
+      pushRemote: "doras-mono",
+      upstreamState: "tracked",
+      aheadOfOrigin: 1,
+      isPaseoOwnedWorktree: false,
+    });
+
+    it("offers Push when the branch is ahead", () => {
+      const actions = buildGitActions(
+        createInput({ ...tracksDorasMono, aheadOfOrigin: 1, behindOfOrigin: 0 }),
+      );
+
+      expect(actions.primary).toMatchObject({ id: "push", label: "Push" });
+      expect(pushActionOf(actions)).toMatchObject({
+        disabled: false,
+        unavailableMessage: undefined,
+      });
+    });
+
+    it("offers Pull when the branch is behind", () => {
+      const actions = buildGitActions(
+        createInput({ ...tracksDorasMono, aheadOfOrigin: 0, behindOfOrigin: 2 }),
+      );
+
+      expect(actions.primary).toMatchObject({ id: "pull", label: "Pull" });
+    });
+
+    it("offers Pull first and Pull and push when the branch is ahead and behind", () => {
+      const actions = buildGitActions(
+        createInput({ ...tracksDorasMono, aheadOfOrigin: 1, behindOfOrigin: 2 }),
+      );
+
+      expect(actions.primary).toMatchObject({ id: "pull", label: "Pull" });
+      expect(pullAndPushActionOf(actions)).toMatchObject({
+        disabled: false,
+        unavailableMessage: undefined,
+      });
+      expect(pushActionOf(actions)?.unavailableMessage).toBe(
+        "Push isn't available yet because there are newer changes to bring in first",
+      );
+    });
+
+    // `feature` tracking `upstream/main`: the daemon reports a pull remote and no push remote.
+    const pullOnly = readSyncRemotes({
+      hasRemote: false,
+      pullRemote: "upstream",
+      pushRemote: null,
+      upstreamState: "tracked",
+      aheadOfOrigin: 1,
+      isPaseoOwnedWorktree: false,
+    });
+
+    it("does not offer Push when it would land on a differently named upstream branch", () => {
+      const actions = buildGitActions(
+        createInput({ ...pullOnly, aheadOfOrigin: 1, behindOfOrigin: 0 }),
+      );
+
+      expect(actions.primary?.id).not.toBe("push");
+      expect(pushActionOf(actions)?.unavailableMessage).toBe(
+        "Push isn't available here because this branch is not connected to a remote yet",
+      );
+    });
+
+    it("still offers Pull for that branch, and not Pull and push", () => {
+      const actions = buildGitActions(
+        createInput({ ...pullOnly, aheadOfOrigin: 1, behindOfOrigin: 2 }),
+      );
+
+      expect(actions.primary).toMatchObject({ id: "pull", label: "Pull" });
+      expect(pullAndPushActionOf(actions)?.unavailableMessage).toBe(
+        "Pull and push isn't available here because this branch is not connected to a remote yet",
+      );
+    });
+  });
+
+  describe("readSyncRemotes", () => {
+    it("uses the remotes the daemon reports", () => {
+      expect(
+        readSyncRemotes({
+          hasRemote: true,
+          pullRemote: null,
+          pushRemote: "origin",
+          upstreamState: "none",
+          aheadOfOrigin: null,
+          isPaseoOwnedWorktree: false,
+        }),
+      ).toEqual({ hasPullRemote: false, hasPushRemote: true });
+    });
+
+    // The rest covers a daemon that predates pullRemote and pushRemote.
+    const tracked = {
+      upstreamState: "tracked",
+      aheadOfOrigin: 1,
+      isPaseoOwnedWorktree: false,
+    } as const;
+    const neverPushed = {
+      upstreamState: "none",
+      aheadOfOrigin: null,
+      isPaseoOwnedWorktree: false,
+    } as const;
+
+    it("pulls and pushes a tracked branch on an older daemon only when the checkout has origin", () => {
+      expect(readSyncRemotes({ ...tracked, hasRemote: true })).toEqual({
+        hasPullRemote: true,
+        hasPushRemote: true,
+      });
+      expect(readSyncRemotes({ ...tracked, hasRemote: false })).toEqual({
+        hasPullRemote: false,
+        hasPushRemote: false,
+      });
+    });
+
+    it("makes a regular checkout's first push only where an older daemon confirmed it", () => {
+      expect(
+        readSyncRemotes({ ...neverPushed, hasRemote: true, firstPushRemote: "origin" }),
+      ).toMatchObject({ hasPushRemote: true });
+      expect(
+        readSyncRemotes({ ...neverPushed, hasRemote: true, firstPushRemote: null }),
+      ).toMatchObject({ hasPushRemote: false });
+    });
+
+    it("keeps a Paseo worktree's first push on an older daemon that reports no first push remote", () => {
+      expect(
+        readSyncRemotes({
+          ...neverPushed,
+          hasRemote: true,
+          firstPushRemote: null,
+          isPaseoOwnedWorktree: true,
+        }),
+      ).toMatchObject({ hasPushRemote: true });
+    });
+  });
+
+  it("does not offer a first push when the branch's remote copy was deleted", () => {
+    const actions = buildGitActions(
+      createInput({
+        hasRemote: true,
+        upstream: "gone",
+        isOnBaseBranch: false,
+        aheadCount: 2,
+        aheadOfOrigin: null,
+        behindOfOrigin: null,
+        shipDefault: "pr",
+      }),
+    );
+    const pushAction = actions.secondary.find((action) => action.id === "push");
+
+    expect(actions.primary).toMatchObject({ id: "pr", label: "Create PR" });
+    expect(pushAction?.unavailableMessage).toBe(
+      "Push isn't available because the branch this one tracks no longer exists",
+    );
+  });
+
+  describe("a published branch whose upstream the daemon cannot read", () => {
+    const unreadableUpstream = {
+      hasRemote: true,
+      upstream: "unknown",
+      isOnBaseBranch: false,
+      aheadCount: 2,
+      aheadOfOrigin: null,
+      behindOfOrigin: null,
+      shipDefault: "pr",
+    } as const;
+
+    it("does not offer a first push in a regular checkout", () => {
+      const actions = buildGitActions(createInput(unreadableUpstream));
+
+      expect(actions.primary).toMatchObject({ id: "pr", label: "Create PR" });
+      expect(pushActionOf(actions)?.unavailableMessage).toEqual(expect.any(String));
+    });
+
+    it("keeps offering Push in a Paseo worktree", () => {
+      const actions = buildGitActions(
+        createInput({ ...unreadableUpstream, isPaseoOwnedWorktree: true }),
+      );
+
+      expect(actions.primary).toMatchObject({ id: "push", label: "Push" });
+      expect(pushActionOf(actions)).toMatchObject({
+        disabled: false,
+        unavailableMessage: undefined,
+      });
+    });
+  });
+
+  describe("readUpstreamState", () => {
+    it("uses the upstream state the daemon reports", () => {
+      expect(
+        readUpstreamState({
+          upstreamState: "none",
+          aheadOfOrigin: null,
+          isPaseoOwnedWorktree: false,
+        }),
+      ).toBe("none");
+      expect(
+        readUpstreamState({
+          upstreamState: "gone",
+          aheadOfOrigin: null,
+          isPaseoOwnedWorktree: true,
+        }),
+      ).toBe("gone");
+    });
+
+    it("keeps the old guess for daemons that predate upstream states", () => {
+      expect(
+        readUpstreamState({
+          upstreamState: undefined,
+          aheadOfOrigin: 1,
+          isPaseoOwnedWorktree: false,
+        }),
+      ).toBe("tracked");
+      expect(
+        readUpstreamState({
+          upstreamState: undefined,
+          aheadOfOrigin: null,
+          isPaseoOwnedWorktree: true,
+        }),
+      ).toBe("none");
+      expect(
+        readUpstreamState({
+          upstreamState: undefined,
+          aheadOfOrigin: null,
+          isPaseoOwnedWorktree: false,
+        }),
+      ).toBe("unknown");
+    });
+
+    it("keeps an old daemon's never-pushed regular branch off Push", () => {
+      const actions = buildGitActions(
+        createInput({
+          hasRemote: true,
+          upstream: readUpstreamState({
+            upstreamState: undefined,
+            aheadOfOrigin: null,
+            isPaseoOwnedWorktree: false,
+          }),
+          isOnBaseBranch: false,
+          aheadCount: 1,
+          aheadOfOrigin: null,
+          behindOfOrigin: null,
+          githubFeaturesEnabled: false,
+          shipDefault: "merge",
+        }),
+      );
+      const pushAction = pushActionOf(actions);
+
+      expect(actions.primary).toMatchObject({ id: "merge-branch" });
+      expect(pushAction?.unavailableMessage).toBe(
+        "Push isn't available because there is nothing new to send",
+      );
     });
   });
 
@@ -272,6 +882,7 @@ describe("git-actions-policy", () => {
       "merge-pr-squash",
       "merge-pr-merge",
       "merge-pr-rebase",
+      "archive-workspace",
     ]);
     expect(
       actions.secondary.some((action) => action.id === "pr" && action.label === "View PR"),
@@ -337,6 +948,28 @@ describe("git-actions-policy", () => {
     });
   });
 
+  it("explains why pull-and-push is unavailable when there is nothing to pull first", () => {
+    const actions = buildGitActions(
+      createInput({ hasRemote: true, aheadOfOrigin: 1, behindOfOrigin: 0 }),
+    );
+    const action = actions.secondary.find((entry) => entry.id === "pull-and-push");
+
+    expect(action?.unavailableMessage).toBe(
+      "Pull and push isn't available because there are no incoming changes to pull first",
+    );
+  });
+
+  it("explains why pull-and-push is unavailable when there is nothing to push after pulling", () => {
+    const actions = buildGitActions(
+      createInput({ hasRemote: true, aheadOfOrigin: 0, behindOfOrigin: 1 }),
+    );
+    const action = actions.secondary.find((entry) => entry.id === "pull-and-push");
+
+    expect(action?.unavailableMessage).toBe(
+      "Pull and push isn't available because there is nothing new to send after pulling",
+    );
+  });
+
   it("explains why pull-and-push is unavailable when there are uncommitted changes", () => {
     const actions = buildGitActions(
       createInput({
@@ -352,12 +985,33 @@ describe("git-actions-policy", () => {
     );
   });
 
-  it("only shows archive worktree for paseo worktrees", () => {
-    const hidden = buildGitActions(createInput());
-    const shown = buildGitActions(createInput({ isPaseoOwnedWorktree: true }));
+  it("hides Git actions for a non-Git workspace", () => {
+    const directory = buildGitActions(createInput({ isGit: false }));
 
-    expect(hidden.secondary.some((action) => action.id === "archive-worktree")).toBe(false);
-    expect(shown.secondary.some((action) => action.id === "archive-worktree")).toBe(true);
+    expect(directory).toEqual({ primary: null, secondary: [], menu: [] });
+  });
+
+  it("offers archive workspace for Git checkouts and worktrees", () => {
+    const localCheckout = buildGitActions(createInput({ hasUncommittedChanges: true }));
+    const worktree = buildGitActions(
+      createInput({ hasUncommittedChanges: true, isPaseoOwnedWorktree: true }),
+    );
+
+    expect(localCheckout.secondary.some((action) => action.id === "archive-workspace")).toBe(true);
+    expect(worktree.secondary.some((action) => action.id === "archive-workspace")).toBe(true);
+  });
+
+  it("does not promote archive to primary for an idle regular Git checkout", () => {
+    const actions = buildGitActions(createInput());
+
+    expect(actions.primary).toBeNull();
+    expect(actions.secondary.some((action) => action.id === "archive-workspace")).toBe(true);
+  });
+
+  it("still promotes archive as primary for an idle Paseo-owned worktree", () => {
+    const actions = buildGitActions(createInput({ isPaseoOwnedWorktree: true }));
+
+    expect(actions.primary).toMatchObject({ id: "archive-workspace" });
   });
 
   it("promotes squash-and-merge when an open PR is mergeable and the branch is in sync", () => {
@@ -479,6 +1133,44 @@ describe("git-actions-policy", () => {
     });
   });
 
+  it("uses the forge change-request noun in unavailable no-forge copy", () => {
+    const createActions = buildGitActions(
+      createInput({
+        githubFeaturesEnabled: false,
+        forgeBrandLabel: "GitLab",
+        forgeChangeRequestNoun: "MR",
+        hasRemote: true,
+        isOnBaseBranch: false,
+        aheadCount: 1,
+      }),
+    );
+    const viewActions = buildGitActions(
+      createInput({
+        githubFeaturesEnabled: false,
+        forgeBrandLabel: "GitLab",
+        forgeChangeRequestNoun: "MR",
+        hasRemote: true,
+        isOnBaseBranch: false,
+        hasPullRequest: true,
+        pullRequestUrl: "https://gitlab.com/example/repo/-/merge_requests/1",
+      }),
+    );
+
+    const createPrAction = [...createActions.secondary, ...createActions.menu].find(
+      (action) => action.id === "pr",
+    );
+    const viewPrAction = [viewActions.primary, ...viewActions.secondary, ...viewActions.menu].find(
+      (action) => action?.id === "pr",
+    );
+
+    expect(createPrAction?.unavailableMessage).toBe(
+      "Create MR isn't available right now because GitLab isn't connected",
+    );
+    expect(viewPrAction?.unavailableMessage).toBe(
+      "View MR isn't available right now because GitLab isn't connected",
+    );
+  });
+
   it("uses local merge when merge is the stored ship default", () => {
     const actions = buildGitActions(
       createInput({
@@ -541,6 +1233,7 @@ describe("git-actions-policy", () => {
       "merge-pr-squash",
       "merge-pr-merge",
       "merge-pr-rebase",
+      "archive-workspace",
     ]);
   });
 
@@ -636,13 +1329,13 @@ describe("git-actions-policy", () => {
 
     expect(actions.primary).toMatchObject({
       id: "pull",
-      label: "Pull",
-      pendingLabel: "正在 pull...",
-      successLabel: "已 pull",
+      label: "拉取",
+      pendingLabel: "正在拉取...",
+      successLabel: "已拉取",
     });
     expect(actions.secondary.find((entry) => entry.id === "pr")).toMatchObject({
       label: "创建 PR",
-      unavailableMessage: "无法创建 PR，因为此分支还没有新的 commit",
+      unavailableMessage: "无法创建 PR，因为此分支还没有新的提交",
     });
   });
 
@@ -697,12 +1390,12 @@ describe("git-actions-policy", () => {
         pullRequestIsDraft: oldDaemonStatus.isDraft,
         pullRequestIsMerged: oldDaemonStatus.isMerged,
         pullRequestMergeable: oldDaemonStatus.mergeable,
-        pullRequestGithub: oldDaemonStatus.github,
+        pullRequestGithub: oldDaemonStatus.forgeSpecific,
         shipDefault: "pr",
       }),
     );
 
-    expect(oldDaemonStatus.github).toBeUndefined();
+    expect(oldDaemonStatus.forgeSpecific).toBeUndefined();
     expect(actions.primary).toMatchObject({
       id: "merge-pr-squash",
       label: "Merge PR (squash)",
@@ -717,6 +1410,7 @@ describe("git-actions-policy", () => {
       "merge-pr-squash",
       "merge-pr-merge",
       "merge-pr-rebase",
+      "archive-workspace",
     ]);
   });
 
@@ -757,6 +1451,7 @@ describe("git-actions-policy", () => {
       "merge-branch",
       "pr",
       "enable-pr-auto-merge-squash",
+      "archive-workspace",
     ]);
     expect(
       actions.secondary.some((action) =>
@@ -899,6 +1594,7 @@ describe("git-actions-policy", () => {
       "merge-branch",
       "pr",
       "merge-pr-merge",
+      "archive-workspace",
     ]);
   });
 
@@ -952,7 +1648,7 @@ describe("git-actions-policy", () => {
       .filter((action) => !action.startsGroup)
       .map((action) => action.id);
 
-    expect(groupStarters).toEqual(["merge-from-base", "merge-pr-squash", "archive-worktree"]);
+    expect(groupStarters).toEqual(["merge-from-base", "merge-pr-squash", "archive-workspace"]);
     expect(nonGroupStarters).toEqual([
       "pull",
       "push",

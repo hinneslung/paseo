@@ -1,3 +1,5 @@
+import type { ToolCallDetail } from "../agent-sdk-types.js";
+
 export type NormalizedToolCallStatus = "running" | "completed" | "failed" | "canceled";
 
 const FAILED_STATUS_VOCAB = new Set([
@@ -7,6 +9,7 @@ const FAILED_STATUS_VOCAB = new Set([
   "errored",
   "rejected",
   "denied",
+  "declined",
 ]);
 const CANCELED_STATUS_VOCAB = new Set(["canceled", "cancelled", "interrupted", "aborted"]);
 const COMPLETED_STATUS_VOCAB = new Set(["completed", "complete", "done", "success", "succeeded"]);
@@ -223,9 +226,11 @@ export function stripReadLineNumberGutter(
   return { content: stripped.join("\n"), startLine };
 }
 
+export const TOOL_CALL_DIFF_MAX_CHARS = 12_000;
+
 export function truncateDiffText(
   text: string | undefined,
-  maxChars: number = 12_000,
+  maxChars: number = TOOL_CALL_DIFF_MAX_CHARS,
 ): string | undefined {
   if (typeof text !== "string") {
     return undefined;
@@ -265,4 +270,16 @@ export function coerceToolCallId(params: {
   }
 
   return `${params.providerPrefix}-${hashText(`${params.toolName}:${serialized}`)}`;
+}
+
+export function failedToolDetail(detail: ToolCallDetail, errorText: unknown): ToolCallDetail {
+  if (
+    detail.type === "search" &&
+    detail.content &&
+    typeof errorText === "string" &&
+    detail.content.trim() === errorText.trim()
+  ) {
+    return { ...detail, content: undefined };
+  }
+  return detail;
 }

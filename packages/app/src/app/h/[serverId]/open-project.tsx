@@ -1,18 +1,14 @@
-import { useLocalSearchParams } from "expo-router";
+// COMPAT(hostOpenProjectRoute): added 2026-06-11, remove after 2026-12-11.
+import { Redirect } from "expo-router";
 import { HostRouteBootstrapBoundary } from "@/components/host-route-bootstrap-boundary";
-import { OpenProjectScreen } from "@/screens/open-project-screen";
+import { useHostRouteServerId } from "@/navigation/host-route-context";
+import { buildNewWorkspaceRoute } from "@/utils/host-routes";
 
 export default function HostOpenProjectRoute() {
+  const serverId = useHostRouteServerId();
   return (
     <HostRouteBootstrapBoundary>
-      <HostOpenProjectRouteContent />
+      <Redirect href={buildNewWorkspaceRoute(serverId ? { serverId } : undefined)} />
     </HostRouteBootstrapBoundary>
   );
-}
-
-function HostOpenProjectRouteContent() {
-  const params = useLocalSearchParams<{ serverId?: string }>();
-  const serverId = typeof params.serverId === "string" ? params.serverId : "";
-
-  return <OpenProjectScreen serverId={serverId} />;
 }

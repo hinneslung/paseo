@@ -1,6 +1,6 @@
 import type { Href } from "expo-router";
 import type { WorkspaceDescriptor } from "@/stores/session-store";
-import { buildHostNewWorkspaceRoute, buildHostRootRoute } from "@/utils/host-routes";
+import { buildHostRootRoute, buildNewWorkspaceRoute } from "@/utils/host-routes";
 import { resolveWorkspaceRouteId } from "@/utils/workspace-identity";
 
 export function buildWorkspaceArchiveRedirectRoute(input: {
@@ -17,14 +17,22 @@ export function buildWorkspaceArchiveRedirectRoute(input: {
 
   const archivedWorkspace =
     Array.from(input.workspaces).find((workspace) => workspace.id === archivedWorkspaceId) ?? null;
-  const sourceDirectory =
-    archivedWorkspace?.projectRootPath || archivedWorkspace?.workspaceDirectory;
+  if (!archivedWorkspace) {
+    return buildHostRootRoute(input.serverId);
+  }
+  // A workspace with no project has no project to start the next one in.
+  if (archivedWorkspace.projectId === null) {
+    return buildNewWorkspaceRoute({ serverId: input.serverId });
+  }
+  const sourceDirectory = archivedWorkspace.projectRootPath || archivedWorkspace.workspaceDirectory;
   if (!sourceDirectory) {
     return buildHostRootRoute(input.serverId);
   }
 
-  return buildHostNewWorkspaceRoute(input.serverId, sourceDirectory, {
-    displayName: archivedWorkspace.projectDisplayName,
+  return buildNewWorkspaceRoute({
+    serverId: input.serverId,
+    sourceDirectory,
+    displayName: archivedWorkspace.projectDisplayName ?? undefined,
     projectId: archivedWorkspace.projectId,
   });
 }

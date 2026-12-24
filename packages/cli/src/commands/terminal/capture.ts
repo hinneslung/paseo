@@ -1,9 +1,12 @@
+import { parseSafeInteger } from "../../utils/integer.js";
 import type { Command } from "commander";
-import { renderError, toCommandError } from "../../output/render.js";
+import { renderErrorAsync, toCommandError } from "../../output/render-async.js";
+import { extractOutputOptions } from "../../output/with-output.js";
 import {
   connectTerminalClient,
   resolveTerminalId,
   toTerminalCommandError,
+  writeStructuredTerminalOutput,
   type TerminalCommandOptions,
 } from "./shared.js";
 
@@ -16,25 +19,18 @@ export interface TerminalCaptureOptions extends TerminalCommandOptions {
 
 export async function runCaptureCommand(
   terminalId: string,
-  _options: TerminalCaptureOptions,
-  command: Command,
+  options: TerminalCaptureOptions,
+  _command: Command,
 ): Promise<void> {
-  const options = command.optsWithGlobals() as TerminalCaptureOptions;
-
+  const outputOptions = extractOutputOptions(options);
   try {
     const payload = await executeCaptureCommand(terminalId, options);
-    if (options.json) {
-      process.stdout.write(
-        JSON.stringify(
-          {
-            terminalId: payload.terminalId,
-            lines: payload.lines,
-            totalLines: payload.totalLines,
-          },
-          null,
-          2,
-        ) + "\n",
-      );
+    if (outputOptions.format !== "table") {
+      await writeStructuredTerminalOutput(outputOptions.format, {
+        terminalId: payload.terminalId,
+        lines: payload.lines,
+        totalLines: payload.totalLines,
+      });
       return;
     }
 
@@ -42,10 +38,7 @@ export async function runCaptureCommand(
       process.stdout.write(payload.lines.join("\n") + "\n");
     }
   } catch (err) {
-    const output = renderError(toCommandError(err), {
-      format: options.json ? "json" : "table",
-      noColor: options.color === false,
-    });
+    const output = await renderErrorAsync(toCommandError(err), outputOptions);
     process.stderr.write(output + "\n");
     process.exit(1);
   }
@@ -55,7 +48,7 @@ async function executeCaptureCommand(
   terminalId: string,
   options: TerminalCaptureOptions,
 ): Promise<{ terminalId: string; lines: string[]; totalLines: number }> {
-  const { client } = await connectTerminalClient(options.host);
+  const { client, close } = await connectTerminalClient(options.daemonTarget);
 
   try {
     const resolvedId = await resolveTerminalId(client, terminalId);
@@ -70,7 +63,7 @@ async function executeCaptureCommand(
     const start = options.scrollback ? 0 : parseLineNumber("--start", options.start);
     const end = parseLineNumber("--end", options.end);
 
-    return await client.captureTerminal(resolvedId, {
+    return await client.terminals.ref(resolvedId).capture({
       ...(start === undefined ? {} : { start }),
       ...(end === undefined ? {} : { end }),
       stripAnsi: !options.ansi,
@@ -78,7 +71,7 @@ async function executeCaptureCommand(
   } catch (err) {
     throw toTerminalCommandError("TERMINAL_CAPTURE_FAILED", "capture terminal output", err);
   } finally {
-    await client.close().catch(() => {});
+    await close().catch(() => {});
   }
 }
 
@@ -87,8 +80,8 @@ function parseLineNumber(flag: string, value?: string): number | undefined {
     return undefined;
   }
 
-  const parsed = Number.parseInt(value, 10);
-  if (!Number.isInteger(parsed)) {
+  const parsed = parseSafeInteger(value, { signed: true });
+  if (parsed === undefined) {
     throw {
       code: "INVALID_LINE_NUMBER",
       message: `Invalid ${flag} value: ${value}`,

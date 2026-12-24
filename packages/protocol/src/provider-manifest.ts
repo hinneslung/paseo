@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { AgentMode } from "./agent-types.js";
+import type { AgentMode, AgentModePermissionTier } from "./agent-types.js";
 
 export type AgentModeColorTier = "safe" | "moderate" | "dangerous" | "planning" | `#${string}`;
 // Open string by design: the client looks icons up in a registry and falls back
@@ -14,9 +14,12 @@ export interface AgentModeVisuals {
 
 export type AgentProviderModeDefinition = Omit<AgentMode, "icon" | "colorTier"> &
   AgentModeVisuals & {
+    permissionTier?: AgentModePermissionTier;
     // Marks the provider's most-permissioned no-prompt mode. Selecting it means tools run without approval; the runtime mechanism is provider-specific.
     isUnattended?: boolean;
   };
+
+export type ProviderCatalogRefreshMode = "background" | "on_demand";
 
 // TODO: `modes` should not be static. Providers (especially ACP) report their
 // own modes at runtime via session/new. We should fetch modes from the provider
@@ -25,7 +28,10 @@ export interface AgentProviderDefinition {
   id: string;
   label: string;
   description: string;
+  /** The page that helps users set up and troubleshoot this provider. */
+  docsUrl?: string;
   enabledByDefault?: boolean;
+  catalogRefresh?: ProviderCatalogRefreshMode;
   defaultModeId: string | null;
   modes: AgentProviderModeDefinition[];
   voice?: {
@@ -37,39 +43,44 @@ export interface AgentProviderDefinition {
 
 const CLAUDE_MODES: AgentProviderModeDefinition[] = [
   {
+    id: "plan",
+    label: "Plan Mode",
+    description: "Analyze the codebase without executing tools or edits",
+    icon: "ShieldEllipsis",
+    colorTier: "planning",
+    permissionTier: "planning",
+  },
+  {
     id: "default",
     label: "Always Ask",
     description: "Prompts for permission the first time a tool is used",
-    icon: "ShieldCheck",
+    icon: "Shield",
     colorTier: "safe",
-  },
-  {
-    id: "auto",
-    label: "Auto mode",
-    description: "Uses a model classifier to review permission prompts automatically",
-    icon: "ShieldQuestionMark",
-    colorTier: "moderate",
+    permissionTier: "safe",
   },
   {
     id: "acceptEdits",
     label: "Accept File Edits",
     description: "Automatically approves edit-focused tools without prompting",
-    icon: "ShieldAlert",
+    icon: "ShieldPlus",
     colorTier: "moderate",
+    permissionTier: "moderate",
   },
   {
-    id: "plan",
-    label: "Plan Mode",
-    description: "Analyze the codebase without executing tools or edits",
+    id: "auto",
+    label: "Auto mode",
+    description: "Uses a model classifier to review permission prompts automatically",
     icon: "ShieldCheck",
-    colorTier: "planning",
+    colorTier: "moderate",
+    permissionTier: "moderate",
   },
   {
     id: "bypassPermissions",
     label: "Bypass",
     description: "Skip all permission prompts (use with caution)",
-    icon: "ShieldAlert",
+    icon: "ShieldOff",
     colorTier: "dangerous",
+    permissionTier: "dangerous",
     isUnattended: true,
   },
 ];
@@ -79,23 +90,26 @@ const CODEX_MODES: AgentProviderModeDefinition[] = [
     id: "auto",
     label: "Default Permissions",
     description: "Edit files and run commands with Codex's default approval flow.",
-    icon: "ShieldAlert",
+    icon: "Shield",
     colorTier: "moderate",
+    permissionTier: "moderate",
   },
   {
     id: "auto-review",
     label: "Auto-review",
     description:
       "Same workspace-write permissions as Default, but eligible `on-request` approvals are routed through the auto-reviewer subagent.",
-    icon: "ShieldQuestionMark",
+    icon: "ShieldCheck",
     colorTier: "moderate",
+    permissionTier: "moderate",
   },
   {
     id: "full-access",
     label: "Full Access",
     description: "Edit files, run commands, and access the network without additional prompts.",
-    icon: "ShieldAlert",
+    icon: "ShieldOff",
     colorTier: "dangerous",
+    permissionTier: "dangerous",
     isUnattended: true,
   },
 ];
@@ -105,15 +119,17 @@ const COPILOT_MODES: AgentProviderModeDefinition[] = [
     id: "https://agentclientprotocol.com/protocol/session-modes#agent",
     label: "Agent",
     description: "Default agent mode for conversational interactions",
-    icon: "ShieldAlert",
+    icon: "Shield",
     colorTier: "moderate",
+    permissionTier: "moderate",
   },
   {
     id: "https://agentclientprotocol.com/protocol/session-modes#plan",
     label: "Plan",
     description: "Plan mode for creating and executing multi-step plans",
-    icon: "ShieldCheck",
+    icon: "ShieldEllipsis",
     colorTier: "planning",
+    permissionTier: "planning",
   },
   {
     id: "allow-all",
@@ -121,6 +137,7 @@ const COPILOT_MODES: AgentProviderModeDefinition[] = [
     description: "Automatically approves all Copilot tool, path, and URL requests.",
     icon: "ShieldOff",
     colorTier: "dangerous",
+    permissionTier: "dangerous",
     isUnattended: true,
   },
 ];
@@ -130,15 +147,45 @@ const OPENCODE_MODES: AgentProviderModeDefinition[] = [
     id: "build",
     label: "Build",
     description: "Allows edits and tool execution for implementation work",
-    icon: "Bot",
+    icon: "Shield",
     colorTier: "moderate",
+    permissionTier: "moderate",
   },
   {
     id: "plan",
     label: "Plan",
     description: "Read-only planning mode that avoids file edits",
-    icon: "Bot",
+    icon: "ShieldEllipsis",
     colorTier: "planning",
+    permissionTier: "planning",
+  },
+];
+
+export const OMP_MODES: AgentProviderModeDefinition[] = [
+  {
+    id: "full",
+    label: "Full Access",
+    description: "Launches OMP with yolo approval mode so tools run without prompts.",
+    icon: "ShieldOff",
+    colorTier: "dangerous",
+    permissionTier: "dangerous",
+    isUnattended: true,
+  },
+  {
+    id: "write",
+    label: "Write Approval",
+    description: "Launches OMP with write approval mode — reads are free, writes require approval.",
+    icon: "ShieldAlert",
+    colorTier: "moderate",
+    permissionTier: "moderate",
+  },
+  {
+    id: "ask",
+    label: "Always Ask",
+    description: "Launches OMP with always-ask approval mode for write and exec tools.",
+    icon: "ShieldCheck",
+    colorTier: "safe",
+    permissionTier: "safe",
   },
 ];
 
@@ -149,6 +196,15 @@ const MOCK_LOAD_TEST_MODES: AgentProviderModeDefinition[] = [
     description: "Streams repeated markdown, reasoning, and tool calls for app stress testing",
     icon: "ShieldOff",
     colorTier: "dangerous",
+    permissionTier: "dangerous",
+  },
+  {
+    id: "approval-test",
+    label: "Approval Test",
+    description: "Alternate development-only permission mode for preference tests",
+    icon: "ShieldCheck",
+    colorTier: "safe",
+    permissionTier: "safe",
   },
 ];
 
@@ -159,6 +215,7 @@ const MOCK_SLOW_MODES: AgentProviderModeDefinition[] = [
     description: "Dev-only mode for the mock slow provider",
     icon: "ShieldOff",
     colorTier: "dangerous",
+    permissionTier: "dangerous",
   },
 ];
 
@@ -167,7 +224,8 @@ export const AGENT_PROVIDER_DEFINITIONS: AgentProviderDefinition[] = [
     id: "claude",
     label: "Claude",
     description: "Anthropic's multi-tool assistant with MCP support, streaming, and deep reasoning",
-    defaultModeId: "default",
+    docsUrl: "https://paseo.sh/docs/supported-providers/claude-code",
+    defaultModeId: "auto",
     modes: CLAUDE_MODES,
     voice: {
       enabled: true,
@@ -179,7 +237,8 @@ export const AGENT_PROVIDER_DEFINITIONS: AgentProviderDefinition[] = [
     id: "codex",
     label: "Codex",
     description: "OpenAI's Codex workspace agent with sandbox controls and optional network access",
-    defaultModeId: "auto",
+    docsUrl: "https://paseo.sh/docs/supported-providers/codex",
+    defaultModeId: "auto-review",
     modes: CODEX_MODES,
     voice: {
       enabled: true,
@@ -191,6 +250,8 @@ export const AGENT_PROVIDER_DEFINITIONS: AgentProviderDefinition[] = [
     id: "copilot",
     label: "Copilot",
     description: "GitHub Copilot via Agent Client Protocol with dynamic modes and session support",
+    docsUrl: "https://paseo.sh/docs/supported-providers/github-copilot",
+    catalogRefresh: "on_demand",
     defaultModeId: "https://agentclientprotocol.com/protocol/session-modes#agent",
     modes: COPILOT_MODES,
   },
@@ -198,7 +259,11 @@ export const AGENT_PROVIDER_DEFINITIONS: AgentProviderDefinition[] = [
     id: "opencode",
     label: "OpenCode",
     description: "Open-source coding assistant with multi-provider model support",
-    defaultModeId: "build",
+    docsUrl: "https://paseo.sh/docs/supported-providers/opencode",
+    // No static default: OpenCode users can rename or delete any agent,
+    // including "build". Leaving this unset means the daemon and OpenCode
+    // itself decide (see normalizeOpenCodeModeId in opencode-agent.ts).
+    defaultModeId: null,
     modes: OPENCODE_MODES,
     voice: {
       enabled: true,
@@ -209,16 +274,18 @@ export const AGENT_PROVIDER_DEFINITIONS: AgentProviderDefinition[] = [
     id: "pi",
     label: "Pi",
     description: "Minimal terminal-based coding agent with multi-provider LLM support",
+    docsUrl: "https://paseo.sh/docs/supported-providers/pi",
     defaultModeId: null,
     modes: [],
   },
   {
     id: "omp",
-    label: "OMP",
-    description: "Pi-compatible coding agent distributed as Oh My Pi",
+    label: "Oh My Pi",
+    description: "Multi-provider coding agent with native approvals, host tools, and subagents",
+    docsUrl: "https://paseo.sh/docs/supported-providers/omp",
     enabledByDefault: false,
-    defaultModeId: null,
-    modes: [],
+    defaultModeId: "full",
+    modes: OMP_MODES,
   },
 ];
 

@@ -2,9 +2,9 @@ import { parseHostPort } from "@getpaseo/protocol/daemon-endpoints";
 import type { WorkspaceScriptPayload } from "@getpaseo/protocol/messages";
 import type { ActiveConnection } from "@/runtime/host-runtime";
 
-export interface ResolvedWorkspaceScriptLink {
-  openUrl: string | null;
-  labelUrl: string | null;
+export interface WorkspaceScriptLinkTarget {
+  label: string;
+  url: string;
 }
 
 function isLoopbackHost(host: string): boolean {
@@ -14,78 +14,42 @@ function isLoopbackHost(host: string): boolean {
   );
 }
 
-function isLocalOnlyUrl(url: string | null | undefined): boolean {
-  if (!url) {
-    return true;
-  }
-  try {
-    const parsed = new URL(url);
-    const hostname = parsed.hostname.toLowerCase();
-    return isLoopbackHost(hostname) || hostname.endsWith(".localhost");
-  } catch {
-    return true;
-  }
+export function stripUrlProtocol(url: string): string {
+  return url.replace(/^https?:\/\//, "");
 }
 
-function buildDirectServiceUrl(endpoint: string, port: number): string | null {
+function buildLocalServiceUrl(
+  activeConnection: ActiveConnection | null,
+  port: number | null,
+): string | null {
+  if (port === null) return null;
+  if (activeConnection?.type !== "directTcp") {
+    return `http://localhost:${port}`;
+  }
   try {
-    const { host, isIpv6 } = parseHostPort(endpoint);
-    const base = isIpv6 ? `[${host}]` : host;
+    const { host, isIpv6 } = parseHostPort(activeConnection.endpoint);
+    let base = host;
+    if (isLoopbackHost(host)) {
+      base = "localhost";
+    } else if (isIpv6) {
+      base = `[${host}]`;
+    }
     return `http://${base}:${port}`;
   } catch {
-    return null;
+    return `http://localhost:${port}`;
   }
 }
 
 export function resolveWorkspaceScriptLink(input: {
   script: WorkspaceScriptPayload;
   activeConnection: ActiveConnection | null;
-}): ResolvedWorkspaceScriptLink {
+}): WorkspaceScriptLinkTarget | null {
   const { script, activeConnection } = input;
   if (script.type !== "service" || script.lifecycle !== "running") {
-    return { openUrl: null, labelUrl: null };
+    return null;
   }
 
-  if (!activeConnection) {
-    return { openUrl: null, labelUrl: script.proxyUrl };
-  }
-
-  const localProxyUrl = script.localProxyUrl ?? script.proxyUrl;
-  const publicProxyUrl =
-    script.publicProxyUrl ?? (!isLocalOnlyUrl(script.proxyUrl) ? script.proxyUrl : null);
-  const preferredProxyUrl = publicProxyUrl ?? localProxyUrl ?? script.proxyUrl;
-
-  if (activeConnection.type === "relay") {
-    return {
-      openUrl: publicProxyUrl,
-      labelUrl: publicProxyUrl ?? localProxyUrl ?? script.proxyUrl,
-    };
-  }
-
-  if (activeConnection.type === "directSocket" || activeConnection.type === "directPipe") {
-    return { openUrl: localProxyUrl, labelUrl: localProxyUrl };
-  }
-
-  try {
-    const { host } = parseHostPort(activeConnection.endpoint);
-    if (isLoopbackHost(host)) {
-      return { openUrl: localProxyUrl, labelUrl: localProxyUrl };
-    }
-  } catch {
-    return { openUrl: null, labelUrl: preferredProxyUrl };
-  }
-
-  if (publicProxyUrl) {
-    return { openUrl: publicProxyUrl, labelUrl: publicProxyUrl };
-  }
-
-  if (script.port === null) {
-    return { openUrl: null, labelUrl: script.proxyUrl };
-  }
-
-  const directUrl = buildDirectServiceUrl(activeConnection.endpoint, script.port);
-  return {
-    openUrl: directUrl,
-    labelUrl: directUrl ?? preferredProxyUrl,
-  };
+  const url = buildLocalServiceUrl(activeConnection, script.port);
+  if (!url) return null;
+  return { label: stripUrlProtocol(url), url };
 }

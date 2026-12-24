@@ -5,6 +5,8 @@ import {
   extractHostPortFromWebSocketUrl,
   normalizeHostPort,
   parseConnectionUri,
+  parseRelayConnectionUri,
+  serializeRelayConnectionUri,
   parseHostPort,
   serializeConnectionUri,
   serializeConnectionUriForStorage,
@@ -22,6 +24,8 @@ export {
   extractHostPortFromWebSocketUrl,
   normalizeHostPort,
   parseConnectionUri,
+  parseRelayConnectionUri,
+  serializeRelayConnectionUri,
   parseHostPort,
   serializeConnectionUri,
   serializeConnectionUriForStorage,
@@ -31,6 +35,7 @@ export {
 export function buildRelayWebSocketUrl(params: {
   endpoint: string;
   serverId: string;
+  routeId?: string;
   useTls: boolean;
 }): string {
   return buildSharedRelayWebSocketUrl({ ...params, role: "client" });
