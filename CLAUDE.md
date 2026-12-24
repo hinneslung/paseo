@@ -47,6 +47,9 @@ At the start of non-trivial work, list `docs/` and skim anything relevant to the
 | [docs/website-i18n.md](docs/website-i18n.md)                         | Website languages: locale URLs, translated Markdown pairs, `{#id}` anchors, Chinese style                                       |
 | [docs/relay-endpoint-security.md](docs/relay-endpoint-security.md)   | Relay E2EE modes: Noise NK mapping, record framing, negotiation, the `requireProtectedSecurity` flag, close codes               |
 | [docs/development.md](docs/development.md)                           | Dev server, build sync gotchas, CLI reference, agent state, Playwright MCP                                                      |
+| [docs/vscode-extension.md](docs/vscode-extension.md)                 | VS Code extension install, daemon discovery, bridge security, limitations, and debugging                                        |
+| [docs/vscode-ci.md](docs/vscode-ci.md)                               | VS Code extension CI: `vscode.yml` shape, the regression map, e2e layers (smoke, bridge, CDP) and the Windows VM CUA smoke      |
+| [docs/vscode-v0.22.4-plan.md](docs/vscode-v0.22.4-plan.md)           | VS Code maintenance proposal, daemon compatibility results, rebase risks and file estimates                                     |
 | [docs/rpc-namespacing.md](docs/rpc-namespacing.md)                   | WebSocket RPC naming convention — dotted namespaces and `.request`/`.response` pairs                                            |
 | [docs/protocol-compatibility.md](docs/protocol-compatibility.md)     | Why app/daemon versions drift, protocol vs feature contract, capability gating, COMPAT tagging                                  |
 | [docs/protocol-validation.md](docs/protocol-validation.md)           | zod-aot generated inbound WebSocket validation, patched compiler regressions, schema-purity rules                               |
