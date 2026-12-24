@@ -6,11 +6,11 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
+  allFrames,
   answerPasswordPrompt,
   launchVsCode,
   openPaseo,
   sleep,
-  waitForAppFrame,
   waitForCdp,
   waitForWorkbench,
 } from "./lib/cdp-harness.mjs";
@@ -90,6 +90,31 @@ async function waitForWorkspace(frame, timeoutMs) {
   );
 }
 
+// The activity view and editor panel share a route, but use different navigation
+// controls. Check the real overlay before exercising the editor's tab strip.
+async function checkSidebarAndGetEditor(browser, workbench) {
+  const views = await waitForProbe("sidebar and editor webviews", async () => {
+    let sidebar;
+    let editor;
+    for (const frame of allFrames(browser)) {
+      if (await frame.getByTestId("compact-shell").isVisible()) sidebar = frame;
+      if (await frame.getByTestId("wide-shell").isVisible()) editor = frame;
+    }
+    return sidebar && editor ? { ready: true, sidebar, editor } : { ready: false };
+  });
+  const { sidebar, editor } = views;
+  await waitForWorkspace(sidebar, 30_000);
+  const { serverId, workspaceId } = parseWorkspaceRoute(sidebar.url());
+  await sidebar.getByTestId("menu-button").click();
+  const row = sidebar.getByTestId(`sidebar-workspace-row-${serverId}:${workspaceId}`);
+  await row.waitFor({ state: "visible", timeout: 10_000 });
+  await screenshot(workbench, "sidebar-open-success");
+  await row.click();
+  await sidebar.getByTestId("menu-button").click({ trial: true, timeout: 10_000 });
+  log("sidebar workspace navigation passed");
+  return editor;
+}
+
 async function readMessageInputState(frame) {
   return frame.evaluate(() => {
     const textarea = Array.from(
@@ -134,6 +159,14 @@ async function waitForMessageInputState(frame, timeoutMs, predicate, label) {
 async function runEditingShortcutsProbe(appFrame) {
   const probeText = `paseo edit probe ${Date.now()}`;
   const textarea = appFrame.locator('[data-testid="message-input-root"] textarea:visible').first();
+  // On first open, the view that created the workspace gets the composer.
+  // The other view can land on the new tab launcher for that same workspace.
+  const launchAgent = appFrame
+    .getByText("Agent", { exact: true })
+    .filter({ visible: true })
+    .first();
+  await textarea.or(launchAgent).first().waitFor({ state: "visible", timeout: 15_000 });
+  if (await launchAgent.isVisible()) await launchAgent.click();
   await textarea.click();
   await waitForMessageInputState(appFrame, 10_000, (s) => s.present && s.focused, "composer focus");
 
@@ -509,9 +542,8 @@ async function runWorkspaceOpenSpec() {
 
     browser = await chromium.connectOverCDP(`http://127.0.0.1:${cdpPort}`);
     workbench = await waitForWorkbench(browser, 30_000);
-    if (runHeadless) {
-      await workbench.setViewportSize({ width: 1440, height: 900 });
-    }
+    // Keep the editor above the docking breakpoint with both VS Code sidebars open.
+    await workbench.setViewportSize({ width: 1440, height: 900 });
     workbench.on("console", (message) => {
       const text = message.text();
       log(`workbench:${message.type()}`, text);
@@ -521,9 +553,13 @@ async function runWorkspaceOpenSpec() {
     });
     workbench.on("pageerror", (error) => log("workbench pageerror", error.message));
 
+    await workbench.locator('.activitybar [aria-label*="Paseo"]').first().waitFor({
+      state: "visible",
+      timeout: 30_000,
+    });
     await openPaseo(workbench);
     await answerPasswordPrompt(workbench, password, { log });
-    const appFrame = await waitForAppFrame(browser, 45_000, { artifactDir });
+    const appFrame = await checkSidebarAndGetEditor(browser, workbench);
     const state = await waitForWorkspace(appFrame, 45_000);
 
     log("workspace-open passed", JSON.stringify(state));

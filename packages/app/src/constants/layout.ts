@@ -1,5 +1,5 @@
 import { bySizing, controlSizingForLayout, TOUCH_TARGET } from "@/components/ui/control-sizing";
-import { getIsVscode, isWeb } from "@/constants/platform";
+import { isWeb } from "@/constants/platform";
 import { useIsCompactViewport } from "@/shell-layout/viewport-context";
 
 export const FOOTER_HEIGHT = 75;
@@ -53,26 +53,12 @@ export function isCompactBreakpoint(breakpoint: string | undefined): boolean {
   return breakpoint === "xs" || breakpoint === "sm";
 }
 
-interface CompactFormFactorInput {
-  breakpoint: string | undefined;
-  isVscode: boolean;
-}
-
-export function resolveIsCompactFormFactor(input: CompactFormFactorInput): boolean {
-  if (input.isVscode) {
-    return false;
-  }
-  return isCompactBreakpoint(input.breakpoint);
-}
-
 /**
  * Reactive hook — re-renders the component when the atomic viewport crosses the 600pt boundary.
  * Always use this instead of reading UnistylesRuntime.breakpoint directly.
  */
 export function useIsCompactFormFactor(): boolean {
-  const isCompactViewport = useIsCompactViewport();
-  // The VS Code sidebar panel is always narrow; compact layout would overlay the workspace.
-  return getIsVscode() ? false : isCompactViewport;
+  return useIsCompactViewport();
 }
 
 // SplitContainer relies on dnd-kit and DOM-backed accessibility helpers.
