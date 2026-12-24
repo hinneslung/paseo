@@ -1,3 +1,5 @@
+import { getPanelRegistration, type PanelPresentation } from "@/panels/panel-registry";
+
 export const PRIMARY_LAUNCH_ORDER = [
   "agent",
   "terminal",
@@ -23,7 +25,6 @@ export type BuiltInLaunchItemId = (typeof PRIMARY_LAUNCH_ORDER)[number];
 export function getBuiltInLaunchOrder(purpose: "primary" | "supporting") {
   return purpose === "supporting" ? SUPPORTING_LAUNCH_ORDER : PRIMARY_LAUNCH_ORDER;
 }
-import { getPanelRegistration, type PanelPresentation } from "@/panels/panel-registry";
 
 export function resolveRegisteredLaunchPresentations(
   resolve: typeof getPanelRegistration = getPanelRegistration,
